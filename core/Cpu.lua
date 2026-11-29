@@ -779,7 +779,15 @@ function Cpu.read8(self: Cpu, addr: number, supervisor: boolean?): number
 	if self.aborting then
 		return 0
 	end
-	return self.mem:read8(phys)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 0 < 0xA0000 or (phys >= 0x100000 and phys + 0 < mem.size))
+	then
+		return buffer.readu8(mem.buf, phys)
+	end
+	return mem:read8(phys)
 end
 
 function Cpu.read16(self: Cpu, addr: number, supervisor: boolean?): number
@@ -799,7 +807,15 @@ function Cpu.read16(self: Cpu, addr: number, supervisor: boolean?): number
 	if self.aborting then
 		return 0
 	end
-	return self.mem:read16(phys)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 1 < 0xA0000 or (phys >= 0x100000 and phys + 1 < mem.size))
+	then
+		return buffer.readu16(mem.buf, phys)
+	end
+	return mem:read16(phys)
 end
 
 function Cpu.read32(self: Cpu, addr: number, supervisor: boolean?): number
@@ -818,7 +834,15 @@ function Cpu.read32(self: Cpu, addr: number, supervisor: boolean?): number
 	if self.aborting then
 		return 0
 	end
-	return self.mem:read32(phys)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 3 < 0xA0000 or (phys >= 0x100000 and phys + 3 < mem.size))
+	then
+		return buffer.readu32(mem.buf, phys)
+	end
+	return mem:read32(phys)
 end
 
 function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?): ()
@@ -1738,6 +1762,26 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 end
 
 function Cpu.linear(self: Cpu, reg: string, off: number, size: number): number
+	-- Fast path: a loaded selector, real mode or an in-limit access to a normal
+	-- (not expand-down) segment. Everything else takes the full checks below.
+	if self.segSel[reg] == (self :: any)[reg] then
+		if band(self.cr0, 1) == 0 or size <= 0 then
+			return self.segBase[reg] + off
+		end
+		const last = off + size - 1
+		const limit = self.segLimit[reg]
+		if band(self.segAccess[reg], 0x1C) ~= 0x14 then
+			if last <= limit then
+				return self.segBase[reg] + off
+			end
+		elseif
+			off > limit
+			and last <= (if band(self.segFlags[reg], 0x40) ~= 0 then 0xFFFFFFFF else 0xFFFF)
+		then
+			-- Expand-down (Win9x stacks): valid from limit+1 up to the top.
+			return self.segBase[reg] + off
+		end
+	end
 	local selector
 	if reg == "es" then
 		selector = self.es
@@ -3090,6 +3134,90 @@ H[0xA3] = function(cpu: any)
 end
 
 -- string ops: 0 MOVS, 1 CMPS, 2 STOS, 3 LODS, 4 SCAS
+-- Plain module-level helpers (no per-instruction closures): string moves are
+-- hot in Windows' copy and fill loops.
+local function strIndex(cpu: any, index: number, a32: boolean): number
+	return if a32 then C_rr32(cpu, index) else C_rr(cpu, index)
+end
+
+local function strSetIndex(cpu: any, index: number, value: number, a32: boolean)
+	if a32 then
+		C_wr32(cpu, index, value)
+	else
+		C_wr(cpu, index, value)
+	end
+end
+
+local function strRead(cpu: any, addr: number, sz: number): number
+	if sz == 4 then
+		return C_read32(cpu, addr)
+	elseif sz == 2 then
+		return C_read16(cpu, addr)
+	end
+	return C_read8(cpu, addr)
+end
+
+local function strWrite(cpu: any, addr: number, value: number, sz: number)
+	if sz == 4 then
+		C_write32(cpu, addr, value)
+	elseif sz == 2 then
+		C_write16(cpu, addr, value)
+	else
+		C_write8(cpu, addr, value)
+	end
+end
+
+local function strAcc(cpu: any, sz: number): number
+	return if sz == 4 then C_rr32(cpu, 0) elseif sz == 2 then C_rr(cpu, 0) else C_rb(cpu, 0)
+end
+
+local function stringStep(
+	cpu: any,
+	id: number,
+	sz: number,
+	a32: boolean,
+	mask: number,
+	delta: number,
+	sReg: string,
+	flagWidth: any
+)
+	if id == 0 then
+		const value = strRead(cpu, C_linear(cpu, sReg, strIndex(cpu, 6, a32), sz), sz)
+		strWrite(cpu, C_linear(cpu, "es", strIndex(cpu, 7, a32), sz), value, sz)
+		strSetIndex(cpu, 6, band(strIndex(cpu, 6, a32) + delta, mask), a32)
+		strSetIndex(cpu, 7, band(strIndex(cpu, 7, a32) + delta, mask), a32)
+	elseif id == 1 then
+		const a = strRead(cpu, C_linear(cpu, sReg, strIndex(cpu, 6, a32), sz), sz)
+		const b = strRead(cpu, C_linear(cpu, "es", strIndex(cpu, 7, a32), sz), sz)
+		doALU(cpu, 5, a, b, flagWidth)
+		strSetIndex(cpu, 6, band(strIndex(cpu, 6, a32) + delta, mask), a32)
+		strSetIndex(cpu, 7, band(strIndex(cpu, 7, a32) + delta, mask), a32)
+	elseif id == 2 then
+		strWrite(cpu, C_linear(cpu, "es", strIndex(cpu, 7, a32), sz), strAcc(cpu, sz), sz)
+		strSetIndex(cpu, 7, band(strIndex(cpu, 7, a32) + delta, mask), a32)
+	elseif id == 3 then
+		const value = strRead(cpu, C_linear(cpu, sReg, strIndex(cpu, 6, a32), sz), sz)
+		if sz == 4 then
+			C_wr32(cpu, 0, value)
+		elseif sz == 2 then
+			C_wr(cpu, 0, value)
+		else
+			C_wb(cpu, 0, value)
+		end
+		strSetIndex(cpu, 6, band(strIndex(cpu, 6, a32) + delta, mask), a32)
+	else
+		const value = strAcc(cpu, sz)
+		doALU(
+			cpu,
+			5,
+			value,
+			strRead(cpu, C_linear(cpu, "es", strIndex(cpu, 7, a32), sz), sz),
+			flagWidth
+		)
+		strSetIndex(cpu, 7, band(strIndex(cpu, 7, a32) + delta, mask), a32)
+	end
+end
+
 local function stringOp(cpu: any, id: number, width: number)
 	const sz = width
 	-- doALU's width argument is the flag-width vocabulary (32/16/true/8), not the
@@ -3097,85 +3225,17 @@ local function stringOp(cpu: any, id: number, width: number)
 	-- flags and make CMPS/SCAS judge 16/32-bit compares by the low byte only.
 	const flagWidth = if width == 4 then 32 elseif width == 2 then 16 else false
 	const delta = if C_getF(cpu, DFF) then -sz else sz
-	const mask = if cpu.address32 then 0xFFFFFFFF else 0xFFFF
+	const a32 = cpu.address32 and true or false
+	const mask = if a32 then 0xFFFFFFFF else 0xFFFF
 	const sReg = cpu.osegReg or "ds"
-	local function indexValue(index: number): number
-		return if cpu.address32 then C_rr32(cpu, index) else C_rr(cpu, index)
-	end
-	local function setIndex(index: number, value: number)
-		if cpu.address32 then
-			C_wr32(cpu, index, value)
-		else
-			C_wr(cpu, index, value)
-		end
-	end
-	local function srcAddr(): number
-		return C_linear(cpu, sReg, indexValue(6), sz)
-	end
-	local function dstAddr(): number
-		return C_linear(cpu, "es", indexValue(7), sz)
-	end
-	local function readMem(addr: number): number
-		if sz == 4 then
-			return C_read32(cpu, addr)
-		elseif sz == 2 then
-			return C_read16(cpu, addr)
-		end
-		return C_read8(cpu, addr)
-	end
-	local function writeMem(addr: number, value: number)
-		if sz == 4 then
-			C_write32(cpu, addr, value)
-		elseif sz == 2 then
-			C_write16(cpu, addr, value)
-		else
-			C_write8(cpu, addr, value)
-		end
-	end
-
-	local function step()
-		if id == 0 then
-			writeMem(dstAddr(), readMem(srcAddr()))
-			setIndex(6, band(indexValue(6) + delta, mask))
-			setIndex(7, band(indexValue(7) + delta, mask))
-		elseif id == 1 then
-			doALU(cpu, 5, readMem(srcAddr()), readMem(dstAddr()), flagWidth)
-			setIndex(6, band(indexValue(6) + delta, mask))
-			setIndex(7, band(indexValue(7) + delta, mask))
-		elseif id == 2 then
-			writeMem(
-				dstAddr(),
-				if sz == 4 then C_rr32(cpu, 0) elseif sz == 2 then C_rr(cpu, 0) else C_rb(cpu, 0)
-			)
-			setIndex(7, band(indexValue(7) + delta, mask))
-		elseif id == 3 then
-			const value = readMem(srcAddr())
-			if sz == 4 then
-				C_wr32(cpu, 0, value)
-			elseif sz == 2 then
-				C_wr(cpu, 0, value)
-			else
-				C_wb(cpu, 0, value)
-			end
-			setIndex(6, band(indexValue(6) + delta, mask))
-		else
-			const value = if sz == 4
-				then C_rr32(cpu, 0)
-				elseif sz == 2 then C_rr(cpu, 0)
-				else C_rb(cpu, 0)
-			doALU(cpu, 5, value, readMem(dstAddr()), flagWidth)
-			setIndex(7, band(indexValue(7) + delta, mask))
-		end
-	end
-
 	if not cpu.rep then
-		step()
+		stringStep(cpu, id, sz, a32, mask, delta, sReg, flagWidth)
 		return
 	end
 	const isCmp = (id == 1 or id == 4)
-	while indexValue(1) ~= 0 do
-		step()
-		setIndex(1, band(indexValue(1) - 1, mask))
+	while strIndex(cpu, 1, a32) ~= 0 do
+		stringStep(cpu, id, sz, a32, mask, delta, sReg, flagWidth)
+		strSetIndex(cpu, 1, band(strIndex(cpu, 1, a32) - 1, mask), a32)
 		if isCmp then
 			const zf = C_getF(cpu, ZF)
 			if cpu.rep == 1 and not zf then
