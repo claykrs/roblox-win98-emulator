@@ -870,6 +870,48 @@ if opts.hist then
 end
 
 -- --bench N: time N raw executeStep calls (no device/IRQ loop) and exit.
+-- --bench-parts N: time N instruction fetches, N paged data reads and N bare
+-- executeStep calls on the loaded state (state is restored between parts).
+if opts.benchParts then
+	local n = tonumber(opts.benchParts) :: number
+	local cpu = m.cpu :: any
+	const ip0, cs0 = cpu.ip, cpu.cs
+	local function part(name: string, f: () -> ())
+		local t0 = os.clock()
+		f()
+		local dt = os.clock() - t0
+		print(("part %-12s %.3f us/call"):format(name, dt / n * 1e6))
+	end
+	part("fetch8", function()
+		for i = 1, n do
+			if i % 8 == 0 then
+				cpu.ip = ip0
+			end
+			cpu:fetch8()
+		end
+		cpu.ip = ip0
+	end)
+	const lin = cpu.segBase.ss + cpu:rr32(4)
+	part("read32", function()
+		for _ = 1, n do
+			cpu:read32(lin)
+		end
+	end)
+	part("linear", function()
+		for _ = 1, n do
+			cpu:linear("ss", cpu:rr32(4), 4)
+		end
+	end)
+	part("mem.read8", function()
+		local mem = m.mem
+		for _ = 1, n do
+			mem:read8(0x1000)
+		end
+	end)
+	print(("at %04X:%08X"):format(cs0, ip0))
+	process.exit(0)
+end
+
 if opts.bench then
 	local n = tonumber(opts.bench) :: number
 	local t0 = os.clock()

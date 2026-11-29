@@ -593,6 +593,27 @@ T("tlb_flush_on_cr3_reload_and_invlpg", function(expect)
 	expect(cpu:read32(0x400000) == 0x22222222, "INVLPG did not drop the entry")
 end)
 
+T("fetch_window_follows_code_remaps_and_writes", function(expect)
+	-- Instruction fetch runs from a cached code-page window; a remapped code
+	-- page and a store into the running code must both be seen.
+	const m = pagedMachine()
+	const cpu = m.cpu
+	putCode(m, 0x900000, { 0xB8, 0x11, 0x11, 0x11, 0x11 }) -- MOV EAX, 11111111
+	putCode(m, 0xA00000, { 0xB8, 0x22, 0x22, 0x22, 0x22 }) -- MOV EAX, 22222222
+	cpu.ip = 0x400000
+	cpu:step()
+	expect(cpu:rr32(0) == 0x11111111, string.format("first frame eax=%08X", cpu:rr32(0)))
+	m.mem:write32(0x5000, 0x00A00007)
+	cpu:flushTlbPage(0x400000)
+	cpu.ip = 0x400000
+	cpu:step()
+	expect(cpu:rr32(0) == 0x22222222, string.format("remapped frame eax=%08X", cpu:rr32(0)))
+	cpu:write32(0x400001, 0x33333333)
+	cpu.ip = 0x400000
+	cpu:step()
+	expect(cpu:rr32(0) == 0x33333333, string.format("modified code eax=%08X", cpu:rr32(0)))
+end)
+
 T("tlb_hit_rechecks_protection_bits", function(expect)
 	const m = pagedMachine()
 	const cpu = m.cpu

@@ -1,3 +1,4 @@
+--!native
 --!strict
 -- Memory.lua -- 32-bit physical memory for a 486/Pentium-class PC.
 --

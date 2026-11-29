@@ -1,3 +1,4 @@
+--!native
 --!strict
 -- Machine.lua -- 486/Pentium-class PC skeleton for RVPC.
 --

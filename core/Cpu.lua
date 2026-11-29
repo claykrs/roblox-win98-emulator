@@ -1,3 +1,4 @@
+--!native
 --!strict
 -- Cpu.lua -- 8086/286/386/486 integer core (bit32 only, no native bitwise ops).
 -- r[1..8] = AX CX DX BX SP BP SI DI; SP is r[5]; 8-bit reg i<4 low / i>=4 high.
@@ -183,6 +184,18 @@ export type Cpu = {
 	-- One-page code-fetch cache for paged mode: the TLB entry it was filled
 	-- from, so any TLB change (flush, epoch bump, dirty/PTE invalidation) misses.
 	fetchPage: number,
+	fwLo: number,
+	fwHi: number,
+	fwDelta: number,
+	fwMask: number,
+	fwSel: number,
+	fwCr0: number,
+	fwBase: number,
+	fwEpoch: number,
+	fwA20: boolean,
+	fwPage: number,
+	fwEntry: number,
+	fwOk: boolean,
 	fetchPhys: number,
 	fetchEntry: number,
 	fetchEpoch: number,
@@ -320,6 +333,9 @@ end
 
 local Cpu = {}
 Cpu.__index = Cpu
+-- Hot internal calls go straight to these locals instead of a method lookup
+-- through the metatable (assigned at the end of the module).
+local C_wr32: any, C_setbits: any, C_read16: any, C_modrm: any, C_loadSeg: any, C_linear: any, C_wr: any, C_rr32: any, C_rb: any, C_fetch8: any, C_rr: any, C_write16: any, C_wb: any, C_getF: any, C_read32: any, C_pop16: any, C_fetch16: any, C_write32: any, C_pop32: any, C_rrw: any, C_readRM16: any, C_read8: any, C_readRM8: any, C_pushValue: any, C_getSP: any, C_fetch32: any, C_setSP: any, C_ipMask: any, C_wrw: any, C_write8: any, C_push16: any, C_isProtected: any, C_isV86: any, C_writeRM8: any, C_readRM32: any, C_readRM: any, C_writeRM16: any, C_push32: any, C_stack32: any, C_popValue: any, C_writeRM: any, C_baseOf: any, C_translatePage: any, C_writeRM32: any, C_setSZP: any, C_cpl: any, C_pageFault: any
 
 function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	local self = setmetatable({}, Cpu) :: any
@@ -366,6 +382,18 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 		{ mod = 0, reg = 0, rm = 0, off = nil, addr = nil, seg = nil, spBase = false }
 	self.halted = false
 	self.fetchPage = -1
+	self.fwLo = 1
+	self.fwHi = 0
+	self.fwDelta = 0
+	self.fwMask = 0xFFFF
+	self.fwSel = -1
+	self.fwCr0 = -1
+	self.fwBase = -1
+	self.fwEpoch = -1
+	self.fwA20 = false
+	self.fwPage = -1
+	self.fwEntry = 0
+	self.fwOk = false
 	self.fetchPhys = 0
 	self.fetchEntry = -1
 	self.fetchEpoch = -1
@@ -440,16 +468,16 @@ function Cpu.isProtected(self: Cpu): boolean
 end
 
 function Cpu.isV86(self: Cpu): boolean
-	return self:isProtected() and band(self.flags, VM) ~= 0
+	return C_isProtected(self) and band(self.flags, VM) ~= 0
 end
 
 -- Current privilege level. V86 always executes at ring 3 even though no
 -- protected-mode selector is loaded.
 function Cpu.cpl(self: Cpu): number
-	if self:isV86() then
+	if C_isV86(self) then
 		return 3
 	end
-	if self:isProtected() then
+	if C_isProtected(self) then
 		return band(self.cs, 3)
 	end
 	return 0
@@ -458,14 +486,14 @@ end
 -- CS.D controls the default operand/address size and EIP width. Real mode and
 -- V86 are 16-bit unless the V86 CS descriptor set D=1.
 function Cpu.code32(self: Cpu): boolean
-	if not self:isProtected() then
+	if not C_isProtected(self) then
 		return false
 	end
 	return band(self.segFlags.cs or 0, 0x40) ~= 0
 end
 
 function Cpu.stack32(self: Cpu): boolean
-	return self:isProtected() and band(self.segFlags.ss or 0, 0x40) ~= 0
+	return C_isProtected(self) and band(self.segFlags.ss or 0, 0x40) ~= 0
 end
 
 function Cpu.ipMask(self: Cpu): number
@@ -641,14 +669,14 @@ function Cpu.translatePage(
 			tlb[vpn] = 0
 		else
 			if user and band(entry, TLB_US) == 0 then
-				self:pageFault(addr, write, user, false, fetch or false, true)
+				C_pageFault(self, addr, write, user, false, fetch or false, true)
 			end
 			if write and band(entry, TLB_RW) == 0 and (user or band(self.cr0, CR0_WP) ~= 0) then
-				self:pageFault(addr, write, user, false, fetch or false, true)
+				C_pageFault(self, addr, write, user, false, fetch or false, true)
 			end
 			if band(entry, TLB_4M) ~= 0 then
 				if band(addr, 0x3FF000) ~= 0 and band(entry, TLB_PAT) ~= 0 then
-					self:pageFault(addr, write, user, true, fetch or false, true)
+					C_pageFault(self, addr, write, user, true, fetch or false, true)
 				end
 				return lshift(band(entry, TLB_FRAME_4M), 21) + band(addr, 0x3FFFFF)
 			end
@@ -660,15 +688,15 @@ function Cpu.translatePage(
 	const pdeAddr = dirBase + dirIndex * 4
 	const pde = self.mem:read32(pdeAddr)
 	if band(pde, 1) == 0 then
-		self:pageFault(addr, write, user, false, fetch or false)
+		C_pageFault(self, addr, write, user, false, fetch or false)
 	end
 	const userPage = band(pde, 4) ~= 0
 	const writable = band(pde, 2) ~= 0
 	if user and not userPage then
-		self:pageFault(addr, write, user, false, fetch or false, true)
+		C_pageFault(self, addr, write, user, false, fetch or false, true)
 	end
 	if write and not writable and (user or band(self.cr0, CR0_WP) ~= 0) then
-		self:pageFault(addr, write, user, false, fetch or false, true)
+		C_pageFault(self, addr, write, user, false, fetch or false, true)
 	end
 	local entryBits = 0
 	if userPage then
@@ -679,7 +707,7 @@ function Cpu.translatePage(
 	end
 	if band(pde, 0x80) ~= 0 then -- 4 MiB page (PSE)
 		if band(addr, 0x3FF000) ~= 0 and band(pde, 0x40000000) ~= 0 then
-			self:pageFault(addr, write, user, true, fetch or false, true)
+			C_pageFault(self, addr, write, user, true, fetch or false, true)
 		end
 		self:trackPageFrame(dirBase, 1)
 		tlb[vpn] = bor(
@@ -696,13 +724,13 @@ function Cpu.translatePage(
 	const pteAddr = tableBase + band(rshift(addr, 12), 0x3FF) * 4
 	const pte = self.mem:read32(pteAddr)
 	if band(pte, 1) == 0 then
-		self:pageFault(addr, write, user, false, fetch or false)
+		C_pageFault(self, addr, write, user, false, fetch or false)
 	end
 	if user and band(pte, 4) == 0 then
-		self:pageFault(addr, write, user, false, fetch or false, true)
+		C_pageFault(self, addr, write, user, false, fetch or false, true)
 	end
 	if write and band(pte, 2) == 0 and (user or band(self.cr0, CR0_WP) ~= 0) then
-		self:pageFault(addr, write, user, false, fetch or false, true)
+		C_pageFault(self, addr, write, user, false, fetch or false, true)
 	end
 	-- Accessed/dirty bookkeeping, as a real 486 does. The PDE accessed bit is
 	-- left alone, exactly as the old uncached walk did.
@@ -747,7 +775,7 @@ function Cpu.read8(self: Cpu, addr: number, supervisor: boolean?): number
 		return self.mem:read8(addr)
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, false, user, false)
+	const phys = C_translatePage(self, addr, false, user, false)
 	if self.aborting then
 		return 0
 	end
@@ -760,14 +788,14 @@ function Cpu.read16(self: Cpu, addr: number, supervisor: boolean?): number
 	end
 	if band(addr, 0xFFF) == 0xFFF then
 		-- Crosses a page boundary: each byte translates on its own.
-		const lo = self:read8(addr, supervisor)
+		const lo = C_read8(self, addr, supervisor)
 		if self.aborting then
 			return 0
 		end
-		return lo + self:read8(addr + 1, supervisor) * 256
+		return lo + C_read8(self, addr + 1, supervisor) * 256
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, false, user, false)
+	const phys = C_translatePage(self, addr, false, user, false)
 	if self.aborting then
 		return 0
 	end
@@ -779,14 +807,14 @@ function Cpu.read32(self: Cpu, addr: number, supervisor: boolean?): number
 		return self.mem:read32(addr)
 	end
 	if band(addr, 0xFFF) > 0xFFC then
-		const lo = self:read16(addr, supervisor)
+		const lo = C_read16(self, addr, supervisor)
 		if self.aborting then
 			return 0
 		end
-		return lo + self:read16(addr + 2, supervisor) * 65536
+		return lo + C_read16(self, addr + 2, supervisor) * 65536
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, false, user, false)
+	const phys = C_translatePage(self, addr, false, user, false)
 	if self.aborting then
 		return 0
 	end
@@ -799,7 +827,7 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 		return
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, true, user, false)
+	const phys = C_translatePage(self, addr, true, user, false)
 	if self.aborting then
 		return
 	end
@@ -815,14 +843,14 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 		return
 	end
 	if band(addr, 0xFFF) == 0xFFF then
-		self:write8(addr, band(value, 0xFF), supervisor)
+		C_write8(self, addr, band(value, 0xFF), supervisor)
 		if not self.aborting then
-			self:write8(addr + 1, band(rshift(value, 8), 0xFF), supervisor)
+			C_write8(self, addr + 1, band(rshift(value, 8), 0xFF), supervisor)
 		end
 		return
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, true, user, false)
+	const phys = C_translatePage(self, addr, true, user, false)
 	if self.aborting then
 		return
 	end
@@ -838,14 +866,14 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 		return
 	end
 	if band(addr, 0xFFF) > 0xFFC then
-		self:write16(addr, band(value, 0xFFFF), supervisor)
+		C_write16(self, addr, band(value, 0xFFFF), supervisor)
 		if not self.aborting then
-			self:write16(addr + 2, band(rshift(value, 16), 0xFFFF), supervisor)
+			C_write16(self, addr + 2, band(rshift(value, 16), 0xFFFF), supervisor)
 		end
 		return
 	end
 	const user = not supervisor and isUser(self)
-	const phys = self:translatePage(addr, true, user, false)
+	const phys = C_translatePage(self, addr, true, user, false)
 	if self.aborting then
 		return
 	end
@@ -901,6 +929,18 @@ end
 
 function Cpu.reset(self: Cpu)
 	self.fetchPage = -1
+	self.fwLo = 1
+	self.fwHi = 0
+	self.fwDelta = 0
+	self.fwMask = 0xFFFF
+	self.fwSel = -1
+	self.fwCr0 = -1
+	self.fwBase = -1
+	self.fwEpoch = -1
+	self.fwA20 = false
+	self.fwPage = -1
+	self.fwEntry = 0
+	self.fwOk = false
 	self.fetchPhys = 0
 	self.fetchEntry = -1
 	self.fetchEpoch = -1
@@ -976,12 +1016,12 @@ local function readDescriptor(cpu: any, selector: number): Descriptor?
 		return nil
 	end
 	const addr = base + index * 8
-	const limitLow = cpu:read16(addr, true)
-	const baseLow = cpu:read16(addr + 2, true)
-	const baseMid = cpu:read8(addr + 4, true)
-	const access = cpu:read8(addr + 5, true)
-	const flags = cpu:read8(addr + 6, true)
-	const baseHigh = cpu:read8(addr + 7, true)
+	const limitLow = C_read16(cpu, addr, true)
+	const baseLow = C_read16(cpu, addr + 2, true)
+	const baseMid = C_read8(cpu, addr + 4, true)
+	const access = C_read8(cpu, addr + 5, true)
+	const flags = C_read8(cpu, addr + 6, true)
+	const baseHigh = C_read8(cpu, addr + 7, true)
 	local descLimit = bor(limitLow, lshift(band(flags, 0x0F), 16))
 	if band(flags, 0x80) ~= 0 then
 		descLimit = bor(lshift(descLimit, 12), 0xFFF)
@@ -994,7 +1034,7 @@ local function readDescriptor(cpu: any, selector: number): Descriptor?
 		raw0 = limitLow,
 		raw2 = baseLow,
 		raw4 = baseMid,
-		raw6 = cpu:read16(addr + 6, true), -- gate offset high word
+		raw6 = C_read16(cpu, addr + 6, true), -- gate offset high word
 	}
 end
 
@@ -1051,16 +1091,16 @@ function Cpu.ensureSeg(self: Cpu, reg: string)
 	if self.segSel[reg] == selector then
 		return
 	end
-	if not self:isProtected() or self:isV86() then
+	if not C_isProtected(self) or C_isV86(self) then
 		cacheReal(self, reg, selector)
 		return
 	end
-	self:loadSeg(reg, selector)
+	C_loadSeg(self, reg, selector)
 end
 
 function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 	selector = band(selector, 0xFFFF)
-	if not self:isProtected() or self:isV86() then
+	if not C_isProtected(self) or C_isV86(self) then
 		setSeg(self, reg, selector)
 		cacheReal(self, reg, selector)
 		return true
@@ -1151,7 +1191,7 @@ end
 -- whose low bits are not a privilege level.
 local function transferCpl(cpu: any, desc: Descriptor): number
 	if band(desc.access, 0x04) ~= 0 then
-		return cpu:cpl()
+		return C_cpl(cpu)
 	end
 	return band(rshift(desc.access, 5), 3)
 end
@@ -1186,7 +1226,7 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	selector = band(selector, 0xFFFF)
 	offset = band(offset, 0xFFFFFFFF)
 	const nearWidth = if self.operand32 then 4 else 2
-	if not self:isProtected() or self:isV86() then
+	if not C_isProtected(self) or C_isV86(self) then
 		if self.traceEnabled and isCall then
 			self.lastFarCall = {
 				fromCs = self.cs,
@@ -1194,14 +1234,14 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 				toCs = selector,
 				toIp = offset,
 				ss = self.ss,
-				sp = self:getSP(),
+				sp = C_getSP(self),
 			}
 		end
 		if isCall then
-			self:pushValue(self.cs, nearWidth)
-			self:pushValue(self.ip, nearWidth)
+			C_pushValue(self, self.cs, nearWidth)
+			C_pushValue(self, self.ip, nearWidth)
 		end
-		self:loadSeg("cs", selector)
+		C_loadSeg(self, "cs", selector)
 		self.ip = offset
 		return
 	end
@@ -1242,11 +1282,11 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 			)
 		end
 		if isCall then
-			self:pushValue(self.cs, nearWidth)
-			self:pushValue(self.ip, nearWidth)
+			C_pushValue(self, self.cs, nearWidth)
+			C_pushValue(self, self.ip, nearWidth)
 		end
 		-- The loaded CS.RPL becomes the CPL (unchanged by a direct transfer).
-		self:loadSeg("cs", bor(band(selector, 0xFFFC), transferCpl(self, desc)))
+		C_loadSeg(self, "cs", bor(band(selector, 0xFFFC), transferCpl(self, desc)))
 		self.ip = offset
 		return
 	end
@@ -1254,7 +1294,7 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	const gate32 = gateType == 0x0C
 	const gateWidth = if gate32 then 4 else 2
 	const gateDpl = band(rshift(desc.access, 5), 3)
-	const cpl = self:cpl()
+	const cpl = C_cpl(self)
 	const rpl = band(selector, 3)
 	if gateDpl < math.max(cpl, rpl) then
 		error(("#GP: call gate %04X DPL%d below CPL%d/RPL%d"):format(selector, gateDpl, cpl, rpl))
@@ -1281,10 +1321,10 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	if not isCall or targetRing >= cpl then
 		-- Same/outer ring or JMP through a gate: no stack switch.
 		if isCall then
-			self:pushValue(self.cs, gateWidth)
-			self:pushValue(self.ip, gateWidth)
+			C_pushValue(self, self.cs, gateWidth)
+			C_pushValue(self, self.ip, gateWidth)
 		end
-		self:loadSeg("cs", bor(band(targetSelector, 0xFFFC), transferCpl(self, targetDesc)))
+		C_loadSeg(self, "cs", bor(band(targetSelector, 0xFFFC), transferCpl(self, targetDesc)))
 		self.ip = targetOffset
 		return
 	end
@@ -1313,58 +1353,58 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 		)
 	end
 	const newSp0 = if self.tr32
-		then self:read32(self.trBase + spOff, true)
-		else self:read16(self.trBase + spOff, true)
-	const newSs = self:read16(self.trBase + ssOff, true)
+		then C_read32(self, self.trBase + spOff, true)
+		else C_read16(self, self.trBase + spOff, true)
+	const newSs = C_read16(self, self.trBase + ssOff, true)
 	const ssDesc = readDescriptor(self, newSs)
 	if not ssDesc or not descriptorIsWritableData(ssDesc) then
 		error(("#TS: TSS stack selector %04X invalid for ring %d"):format(newSs, targetRing))
 	end
 	const oldSs = self.ss
-	const oldSp = self:getSP()
-	const oldBase = self:baseOf("ss")
-	const oldMask = if self:stack32() then 0xFFFFFFFF else 0xFFFF
+	const oldSp = C_getSP(self)
+	const oldBase = C_baseOf(self, "ss")
+	const oldMask = if C_stack32(self) then 0xFFFFFFFF else 0xFFFF
 	const newBase = ssDesc.base
 	const newStack32 = band(ssDesc.flags, 0x40) ~= 0
 	const newMask = if newStack32 then 0xFFFFFFFF else 0xFFFF
 	-- Inner frame, top down: old SS, old SP, the copied parameters, CS, IP.
 	local newSp = band(newSp0 - 2 * gateWidth, newMask)
 	if gateWidth == 4 then
-		self:write32(newBase + band(newSp + 4, newMask), oldSs, true)
-		self:write32(newBase + newSp, oldSp, true)
+		C_write32(self, newBase + band(newSp + 4, newMask), oldSs, true)
+		C_write32(self, newBase + newSp, oldSp, true)
 	else
-		self:write16(newBase + band(newSp + 2, newMask), oldSs, true)
-		self:write16(newBase + newSp, oldSp, true)
+		C_write16(self, newBase + band(newSp + 2, newMask), oldSs, true)
+		C_write16(self, newBase + newSp, oldSp, true)
 	end
 	newSp = band(newSp - paramCount * gateWidth, newMask)
 	for index = 0, paramCount - 1 do
 		const offsetInFrame = band(oldSp + index * gateWidth, oldMask)
 		const value = if gateWidth == 4
-			then self:read32(oldBase + offsetInFrame)
-			else self:read16(oldBase + offsetInFrame)
+			then C_read32(self, oldBase + offsetInFrame)
+			else C_read16(self, oldBase + offsetInFrame)
 		if gateWidth == 4 then
-			self:write32(newBase + band(newSp + index * 4, newMask), value, true)
+			C_write32(self, newBase + band(newSp + index * 4, newMask), value, true)
 		else
-			self:write16(newBase + band(newSp + index * 2, newMask), value, true)
+			C_write16(self, newBase + band(newSp + index * 2, newMask), value, true)
 		end
 	end
 	-- A 286/386 CALL through a call gate pushes the old SS:SP and the return
 	-- CS:IP only; unlike an interrupt gate it does not push FLAGS.
 	if gateWidth == 4 then
 		newSp = band(newSp - 4, newMask)
-		self:write32(newBase + newSp, self.cs, true)
+		C_write32(self, newBase + newSp, self.cs, true)
 		newSp = band(newSp - 4, newMask)
-		self:write32(newBase + newSp, self.ip, true)
+		C_write32(self, newBase + newSp, self.ip, true)
 	else
 		newSp = band(newSp - 2, newMask)
-		self:write16(newBase + newSp, self.cs, true)
+		C_write16(self, newBase + newSp, self.cs, true)
 		newSp = band(newSp - 2, newMask)
-		self:write16(newBase + newSp, self.ip, true)
+		C_write16(self, newBase + newSp, self.ip, true)
 	end
-	self:loadSeg("ss", newSs)
-	self:setSP(newSp)
+	C_loadSeg(self, "ss", newSs)
+	C_setSP(self, newSp)
 	-- CS.RPL is forced to the new CPL; the gate's target selector RPL is ignored.
-	self:loadSeg("cs", bor(band(targetSelector, 0xFFFC), targetRing))
+	C_loadSeg(self, "cs", bor(band(targetSelector, 0xFFFC), targetRing))
 	self.ip = targetOffset
 end
 
@@ -1413,35 +1453,35 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 	-- (it is suspended and still linked) and clears for JMP/IRET exits.
 	const oldTss = self.trBase
 	if self.tr32 then
-		self:write32(oldTss + 0x1C, self.cr3, true)
-		self:write32(oldTss + 0x20, band(self.ip, self:ipMask()), true)
-		self:write32(oldTss + 0x24, self.flags, true)
+		C_write32(self, oldTss + 0x1C, self.cr3, true)
+		C_write32(self, oldTss + 0x20, band(self.ip, C_ipMask(self)), true)
+		C_write32(self, oldTss + 0x24, self.flags, true)
 		for i = 0, 7 do
-			self:write32(oldTss + 0x28 + i * 4, self:rr32(i), true)
+			C_write32(self, oldTss + 0x28 + i * 4, C_rr32(self, i), true)
 		end
-		self:write32(oldTss + 0x48, self.es, true)
-		self:write32(oldTss + 0x4C, self.cs, true)
-		self:write32(oldTss + 0x50, self.ss, true)
-		self:write32(oldTss + 0x54, self.ds, true)
-		self:write32(oldTss + 0x58, self.fs, true)
-		self:write32(oldTss + 0x5C, self.gs, true)
+		C_write32(self, oldTss + 0x48, self.es, true)
+		C_write32(self, oldTss + 0x4C, self.cs, true)
+		C_write32(self, oldTss + 0x50, self.ss, true)
+		C_write32(self, oldTss + 0x54, self.ds, true)
+		C_write32(self, oldTss + 0x58, self.fs, true)
+		C_write32(self, oldTss + 0x5C, self.gs, true)
 	else
-		self:write16(oldTss + 0x1A, band(self.ip, 0xFFFF), true)
-		self:write16(oldTss + 0x1C, band(self.flags, 0xFFFF), true)
+		C_write16(self, oldTss + 0x1A, band(self.ip, 0xFFFF), true)
+		C_write16(self, oldTss + 0x1C, band(self.flags, 0xFFFF), true)
 		for i = 0, 7 do
-			self:write16(oldTss + 0x1E + i * 2, self:rr(i), true)
+			C_write16(self, oldTss + 0x1E + i * 2, C_rr(self, i), true)
 		end
-		self:write16(oldTss + 0x2E, self.es, true)
-		self:write16(oldTss + 0x30, self.cs, true)
-		self:write16(oldTss + 0x32, self.ss, true)
-		self:write16(oldTss + 0x34, self.ds, true)
+		C_write16(self, oldTss + 0x2E, self.es, true)
+		C_write16(self, oldTss + 0x30, self.cs, true)
+		C_write16(self, oldTss + 0x32, self.ss, true)
+		C_write16(self, oldTss + 0x34, self.ds, true)
 	end
 	local oldDescAddr = if band(self.tr, 4) ~= 0
 		then self.ldtrBase + band(self.tr, 0xFFF8)
 		else self.gdtr.base + band(self.tr, 0xFFF8)
 	if kind == "jmp" or kind == "iret" then
-		local oldAccess = self:read8(oldDescAddr + 5, true)
-		self:write8(oldDescAddr + 5, band(oldAccess, 0xFD), true)
+		local oldAccess = C_read8(self, oldDescAddr + 5, true)
+		C_write8(self, oldDescAddr + 5, band(oldAccess, 0xFD), true)
 	end
 
 	-- Read the new task's register image. segs follows the 32-bit TSS order
@@ -1451,37 +1491,37 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 	local newCr3: number? = nil
 	local segs: { number }
 	if newIs32 then
-		newCr3 = band(self:read32(t + 0x1C, true), 0xFFFFF000)
-		newIp = self:read32(t + 0x20, true)
-		newFlags = self:read32(t + 0x24, true)
+		newCr3 = band(C_read32(self, t + 0x1C, true), 0xFFFFF000)
+		newIp = C_read32(self, t + 0x20, true)
+		newFlags = C_read32(self, t + 0x24, true)
 		for i = 0, 7 do
-			self:wr32(i, self:read32(t + 0x28 + i * 4, true))
+			C_wr32(self, i, C_read32(self, t + 0x28 + i * 4, true))
 		end
 		segs = {
-			self:read32(t + 0x48, true),
-			self:read32(t + 0x4C, true),
-			self:read32(t + 0x50, true),
-			self:read32(t + 0x54, true),
-			self:read32(t + 0x58, true),
-			self:read32(t + 0x5C, true),
+			C_read32(self, t + 0x48, true),
+			C_read32(self, t + 0x4C, true),
+			C_read32(self, t + 0x50, true),
+			C_read32(self, t + 0x54, true),
+			C_read32(self, t + 0x58, true),
+			C_read32(self, t + 0x5C, true),
 		}
 	else
-		newIp = self:read16(t + 0x1A, true)
-		newFlags = self:read16(t + 0x1C, true)
+		newIp = C_read16(self, t + 0x1A, true)
+		newFlags = C_read16(self, t + 0x1C, true)
 		for i = 0, 7 do
-			self:wr(i, self:read16(t + 0x1E + i * 2, true))
+			C_wr(self, i, C_read16(self, t + 0x1E + i * 2, true))
 		end
 		segs = {
-			self:read16(t + 0x2E, true),
-			self:read16(t + 0x30, true),
-			self:read16(t + 0x32, true),
-			self:read16(t + 0x34, true),
+			C_read16(self, t + 0x2E, true),
+			C_read16(self, t + 0x30, true),
+			C_read16(self, t + 0x32, true),
+			C_read16(self, t + 0x34, true),
 			0,
 			0,
 		}
 	end
 	if kind == "call" or kind == "int" then
-		self:write16(t + 0x00, self.tr, true)
+		C_write16(self, t + 0x00, self.tr, true)
 		newFlags = bor(newFlags, NT)
 	end
 
@@ -1490,8 +1530,8 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 		then self.ldtrBase + band(newSelector, 0xFFF8)
 		else self.gdtr.base + band(newSelector, 0xFFF8)
 	if not newBusy then
-		local newAccess = self:read8(newDescAddr + 5, true)
-		self:write8(newDescAddr + 5, bor(newAccess, 2), true)
+		local newAccess = C_read8(self, newDescAddr + 5, true)
+		C_write8(self, newDescAddr + 5, bor(newAccess, 2), true)
 	end
 	self.tr = newSelector
 	self.trBase = t
@@ -1505,19 +1545,19 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 
 	-- Segment loads: data segments first, then SS so the stored SP applies
 	-- with the new stack width, then CS last so ipMask follows the new D bit.
-	self:loadSeg("es", segs[1])
-	self:loadSeg("ds", segs[4])
-	self:loadSeg("fs", segs[5])
-	self:loadSeg("gs", segs[6])
-	self:loadSeg("ss", segs[3])
+	C_loadSeg(self, "es", segs[1])
+	C_loadSeg(self, "ds", segs[4])
+	C_loadSeg(self, "fs", segs[5])
+	C_loadSeg(self, "gs", segs[6])
+	C_loadSeg(self, "ss", segs[3])
 	if newIs32 then
-		self:setSP(self:read32(t + 0x38, true))
+		C_setSP(self, C_read32(self, t + 0x38, true))
 	else
-		self:setSP(self:read16(t + 0x26, true))
+		C_setSP(self, C_read16(self, t + 0x26, true))
 	end
-	self:loadSeg("cs", segs[2])
+	C_loadSeg(self, "cs", segs[2])
 	self.flags = bor(band(newFlags, self.flagMask), self.fixedFlags)
-	self.ip = band(newIp, self:ipMask())
+	self.ip = band(newIp, C_ipMask(self))
 end
 
 -- Protected-mode interrupt/trap gate delivery. INT n and exceptions use the
@@ -1537,10 +1577,10 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		)
 	end
 	const addr = idt.base + gateOffset
-	const offsetLow = self:read16(addr, true)
-	const targetSelector = self:read16(addr + 2, true)
-	const access = self:read8(addr + 5, true)
-	const offsetHigh = self:read16(addr + 6, true)
+	const offsetLow = C_read16(self, addr, true)
+	const targetSelector = C_read16(self, addr + 2, true)
+	const access = C_read8(self, addr + 5, true)
+	const offsetHigh = C_read16(self, addr + 6, true)
 	const gateType = band(access, 0x1F)
 	if band(access, 0x80) == 0 then
 		error(("#NP: INT %02X gate %d not present"):format(n, n))
@@ -1549,7 +1589,7 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		-- Task gate: the DPL check still applies to software INTs, then
 		-- delivery is a nested task switch to the gate's TSS selector.
 		const gateDpl = band(rshift(access, 5), 3)
-		if software and gateDpl < self:cpl() then
+		if software and gateDpl < C_cpl(self) then
 			self:fault(13, bor(lshift(n, 3), 2)) -- #GP(vector*8+2): IDT-referenced
 			return
 		end
@@ -1561,7 +1601,7 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	end
 	const gate32 = gateType == 0x0E or gateType == 0x0F
 	const frameWidth = if gate32 then 4 else 2
-	const cpl = self:cpl()
+	const cpl = C_cpl(self)
 	const gateDpl = band(rshift(access, 5), 3)
 	if software and gateDpl < cpl then
 		-- INT n through a gate whose DPL is below CPL is a guest #GP, which the
@@ -1586,7 +1626,7 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	const targetOffset = if gate32
 		then band(bor(offsetLow, lshift(offsetHigh, 16)), 0xFFFFFFFF)
 		else band(offsetLow, 0xFFFF)
-	const v86 = self:isV86()
+	const v86 = C_isV86(self)
 	const savedFlags = self.flags
 	-- Synchronous exceptions restart at the faulting instruction. Software
 	-- INTs and hardware IRQs save the next instruction. IRET must be able to
@@ -1625,15 +1665,15 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 			)
 		end
 		const newSp0 = if self.tr32
-			then self:read32(self.trBase + spOff, true)
-			else self:read16(self.trBase + spOff, true)
-		const newSs = self:read16(self.trBase + ssOff, true)
+			then C_read32(self, self.trBase + spOff, true)
+			else C_read16(self, self.trBase + spOff, true)
+		const newSs = C_read16(self, self.trBase + ssOff, true)
 		const ssDesc = readDescriptor(self, newSs)
 		if not ssDesc or not descriptorIsWritableData(ssDesc) then
 			error(("#TS: INT %02X stack selector %04X invalid"):format(n, newSs))
 		end
 		const oldSs = self.ss
-		const oldSp = self:getSP()
+		const oldSp = C_getSP(self)
 		const newBase = ssDesc.base
 		const newStack32 = band(ssDesc.flags, 0x40) ~= 0
 		const newMask = if newStack32 then 0xFFFFFFFF else 0xFFFF
@@ -1642,9 +1682,9 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		const writeStack = function(value: number)
 			newSp = band(newSp - pushWidth, newMask)
 			if pushWidth == 4 then
-				self:write32(newBase + newSp, value, true)
+				C_write32(self, newBase + newSp, value, true)
 			else
-				self:write16(newBase + newSp, value, true)
+				C_write16(self, newBase + newSp, value, true)
 			end
 		end
 		-- Virtual-8086 frames additionally preserve the four data segments.
@@ -1662,36 +1702,36 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		if errorCode ~= nil then
 			writeStack(errorCode)
 		end
-		self:loadSeg("ss", newSs)
-		self:setSP(newSp)
-		self:loadSeg("cs", targetSelector)
+		C_loadSeg(self, "ss", newSs)
+		C_setSP(self, newSp)
+		C_loadSeg(self, "cs", targetSelector)
 		self.ip = targetOffset
 		-- Leaving V86 loads null into the data segments (their V86 values live
 		-- in the frame). Win98's VMM pushes and pops ES in IRQs that can arrive
 		-- before it reloads its selectors; a stale V86 value made POP ES #GP.
 		if v86 then
-			self:loadSeg("es", 0)
-			self:loadSeg("ds", 0)
-			self:loadSeg("fs", 0)
-			self:loadSeg("gs", 0)
+			C_loadSeg(self, "es", 0)
+			C_loadSeg(self, "ds", 0)
+			C_loadSeg(self, "fs", 0)
+			C_loadSeg(self, "gs", 0)
 		end
 	else
-		self:pushValue(savedFlags, frameWidth)
-		self:pushValue(savedCS, frameWidth)
-		self:pushValue(savedIP, frameWidth)
+		C_pushValue(self, savedFlags, frameWidth)
+		C_pushValue(self, savedCS, frameWidth)
+		C_pushValue(self, savedIP, frameWidth)
 		if errorCode ~= nil then
-			self:pushValue(errorCode, frameWidth)
+			C_pushValue(self, errorCode, frameWidth)
 		end
-		self:loadSeg("cs", targetSelector)
+		C_loadSeg(self, "cs", targetSelector)
 		self.ip = targetOffset
 	end
 	-- Interrupt and trap gates clear VM, NT, RF and TF. A ring-3 NT left set
 	-- would turn the handler's IRET into a task return (#TS); Win98's VMM
 	-- recursed on that until its ring-0 stack overflowed and the PC reset.
 	self.flags = band(self.flags, bnot(bor(VM, NT, RF)))
-	self:setbits(TF, false)
+	C_setbits(self, TF, false)
 	if gateType == 0x06 or gateType == 0x0E then
-		self:setbits(IFF, false)
+		C_setbits(self, IFF, false)
 	end
 	self.faultIP = nil
 	self.faultCS = nil
@@ -1716,7 +1756,7 @@ function Cpu.linear(self: Cpu, reg: string, off: number, size: number): number
 	end
 	local base = self.segBase[reg]
 	if self.segSel[reg] ~= selector then
-		base = self:baseOf(reg)
+		base = C_baseOf(self, reg)
 	end
 	if band(self.cr0, 1) ~= 0 and size > 0 then
 		const limit = self.segLimit[reg]
@@ -1824,8 +1864,8 @@ local function codePhys(self: Cpu, lin: number): number?
 	then
 		return self.fetchPhys + band(lin, 0xFFF)
 	end
-	const user = self:cpl() == 3
-	const phys = self:translatePage(lin, false, user, false)
+	const user = C_cpl(self) == 3
+	const phys = C_translatePage(self, lin, false, user, false)
 	if self.aborting then
 		return nil
 	end
@@ -1840,8 +1880,91 @@ local function codePhys(self: Cpu, lin: number): number?
 	return phys
 end
 
+-- Fetch window: the run of IPs on the current code page that maps straight
+-- to plain RAM, so a fetch is a few compares and one buffer read. It is keyed
+-- on everything that could remap it (CS selector and base, CR0, the TLB epoch
+-- and entry, the A20 gate) and refilled by the slow path when any changes.
+local function fetchWindowValid(self: Cpu, ip: number, last: number): boolean
+	return ip >= self.fwLo
+		and last <= self.fwHi
+		and self.fwSel == self.cs
+		and self.fwCr0 == self.cr0
+		and self.fwBase == self.segBase.cs
+		and self.fwEpoch == self.tlbEpoch
+		and self.fwA20 == self.mem.a20
+		and (self.fwPage < 0 or (self.tlb :: { [number]: number })[self.fwPage] == self.fwEntry)
+end
+
+local function fillFetchWindow(self: Cpu, ip: number): boolean
+	const mem = self.mem :: any
+	if mem.protectStart ~= nil or self.segSel.cs ~= self.cs then
+		return false
+	end
+	const cr0 = self.cr0
+	const pe = band(cr0, CR0_PE) ~= 0
+	const mask = if pe and band(self.segFlags.cs or 0, 0x40) ~= 0 then 0xFFFFFFFF else 0xFFFF
+	if ip > mask or (pe and ip > self.segLimit.cs) then
+		return false
+	end
+	const base = self.segBase.cs
+	const lin = band(base + ip, 0xFFFFFFFF)
+	local phys: number
+	local page = -1
+	local entry = 0
+	if band(cr0, CR0_PG) ~= 0 then
+		const p = codePhys(self, lin)
+		if p == nil or self.aborting then
+			return false
+		end
+		page = rshift(lin, 12)
+		entry = (self.tlb :: { [number]: number })[page] or 0
+		if entry == 0 then
+			return false
+		end
+		phys = p
+	else
+		phys = lin
+		if not mem.a20 then
+			phys = band(phys, bnot(0x100000))
+		end
+	end
+	const off = band(lin, 0xFFF)
+	const pageStart = phys - off
+	if
+		not (
+			pageStart + 0xFFF < 0xA0000 or (pageStart >= 0x100000 and pageStart + 0xFFF < mem.size)
+		)
+	then
+		return false
+	end
+	local hi = ip + (0xFFF - off)
+	if hi > mask then
+		hi = mask
+	end
+	if pe and hi > self.segLimit.cs then
+		hi = self.segLimit.cs
+	end
+	self.fwLo = math.max(ip - off, 0)
+	self.fwHi = hi
+	self.fwDelta = phys - ip
+	self.fwMask = mask
+	self.fwSel = self.cs
+	self.fwCr0 = cr0
+	self.fwBase = base
+	self.fwEpoch = self.tlbEpoch
+	self.fwA20 = mem.a20
+	self.fwPage = page
+	self.fwEntry = entry
+	self.fwOk = true
+	return true
+end
+
 function Cpu.fetch8(self: Cpu): number
 	local ip = self.ip
+	if (self.fwOk and ip >= self.fwLo and ip <= self.fwHi) or fillFetchWindow(self, ip) then
+		self.ip = band(ip + 1, self.fwMask)
+		return buffer.readu8((self.mem :: any).buf, ip + self.fwDelta)
+	end
 	-- Unpaged code fetch: avoid the generic segment/page/abort wrappers. The
 	-- selector check preserves ensureSeg's lazy real-mode reload behavior.
 	if self.segSel.cs == self.cs and band(self.cr0, CR0_PG) == 0 then
@@ -1863,8 +1986,8 @@ function Cpu.fetch8(self: Cpu): number
 			return self.mem:read8(phys)
 		end
 	end
-	local b = self:read8(self:linear("cs", ip, 1))
-	self.ip = band(ip + 1, self:ipMask())
+	local b = C_read8(self, C_linear(self, "cs", ip, 1))
+	self.ip = band(ip + 1, C_ipMask(self))
 	if self.aborting then
 		return 0
 	end
@@ -1873,6 +1996,10 @@ end
 
 function Cpu.fetch16(self: Cpu): number
 	local ip = self.ip
+	if self.fwOk and ip >= self.fwLo and ip + 1 <= self.fwHi then
+		self.ip = band(ip + 2, self.fwMask)
+		return buffer.readu16((self.mem :: any).buf, ip + self.fwDelta)
+	end
 	if self.segSel.cs == self.cs and band(self.cr0, CR0_PG) == 0 then
 		const protectedMode = band(self.cr0, CR0_PE) ~= 0
 		const mask = if protectedMode and band(self.segFlags.cs or 0, 0x40) ~= 0
@@ -1895,12 +2022,16 @@ function Cpu.fetch16(self: Cpu): number
 			end
 		end
 	end
-	const lo = self:fetch8()
-	return bor(lo, lshift(self:fetch8(), 8))
+	const lo = C_fetch8(self)
+	return bor(lo, lshift(C_fetch8(self), 8))
 end
 
 function Cpu.fetch32(self: Cpu): number
 	local ip = self.ip
+	if self.fwOk and ip >= self.fwLo and ip + 3 <= self.fwHi then
+		self.ip = band(ip + 4, self.fwMask)
+		return buffer.readu32((self.mem :: any).buf, ip + self.fwDelta)
+	end
 	if self.segSel.cs == self.cs and band(self.cr0, CR0_PG) == 0 then
 		const protectedMode = band(self.cr0, CR0_PE) ~= 0
 		const mask = if protectedMode and band(self.segFlags.cs or 0, 0x40) ~= 0
@@ -1923,51 +2054,51 @@ function Cpu.fetch32(self: Cpu): number
 			end
 		end
 	end
-	const lo = self:fetch16()
-	return bor(lo, lshift(self:fetch16(), 16))
+	const lo = C_fetch16(self)
+	return bor(lo, lshift(C_fetch16(self), 16))
 end
 
 function Cpu.getSP(self: Cpu): number
-	return if self:stack32() then self:rr32(4) else self.r[5]
+	return if C_stack32(self) then C_rr32(self, 4) else self.r[5]
 end
 
 function Cpu.setSP(self: Cpu, value: number)
-	if self:stack32() then
-		self:wr32(4, value)
+	if C_stack32(self) then
+		C_wr32(self, 4, value)
 	else
 		self.r[5] = band(value, 0xFFFF)
 	end
 end
 
 function Cpu.pushValue(self: Cpu, v: number, width: number)
-	const mask = if self:stack32() then 0xFFFFFFFF else 0xFFFF
-	const sp = band(self:getSP() - width, mask)
+	const mask = if C_stack32(self) then 0xFFFFFFFF else 0xFFFF
+	const sp = band(C_getSP(self) - width, mask)
 	-- Write before committing SP: a push whose store faults (#PF on a stack
 	-- guard page, #SS) must leave ESP unchanged so the restarted instruction
 	-- pushes once. Win9x grows thread stacks exactly this way; decrementing
 	-- first left every faulting push 4 bytes off and later RETs popped garbage.
 	if width == 4 then
-		self:write32(self:linear("ss", sp, 4), v)
+		C_write32(self, C_linear(self, "ss", sp, 4), v)
 	elseif width == 2 then
-		self:write16(self:linear("ss", sp, 2), v)
+		C_write16(self, C_linear(self, "ss", sp, 2), v)
 	else
-		self:write8(self:linear("ss", sp, 1), v)
+		C_write8(self, C_linear(self, "ss", sp, 1), v)
 	end
-	self:setSP(sp)
+	C_setSP(self, sp)
 end
 
 function Cpu.popValue(self: Cpu, width: number): number
-	const mask = if self:stack32() then 0xFFFFFFFF else 0xFFFF
-	const sp = self:getSP()
+	const mask = if C_stack32(self) then 0xFFFFFFFF else 0xFFFF
+	const sp = C_getSP(self)
 	local value
 	if width == 4 then
-		value = self:read32(self:linear("ss", sp, 4))
+		value = C_read32(self, C_linear(self, "ss", sp, 4))
 	elseif width == 2 then
-		value = self:read16(self:linear("ss", sp, 2))
+		value = C_read16(self, C_linear(self, "ss", sp, 2))
 	else
-		value = self:read8(self:linear("ss", sp, 1))
+		value = C_read8(self, C_linear(self, "ss", sp, 1))
 	end
-	self:setSP(band(sp + width, mask))
+	C_setSP(self, band(sp + width, mask))
 	return value
 end
 
@@ -1981,7 +2112,7 @@ function Cpu.push16(self: Cpu, v: number)
 		self.mem:write16(self.segBase.ss + sp, v)
 		return
 	end
-	self:pushValue(v, 2)
+	C_pushValue(self, v, 2)
 end
 
 function Cpu.pop16(self: Cpu): number
@@ -1991,15 +2122,15 @@ function Cpu.pop16(self: Cpu): number
 		self.r[5] = band(sp + 2, 0xFFFF)
 		return value
 	end
-	return self:popValue(2)
+	return C_popValue(self, 2)
 end
 
 function Cpu.push32(self: Cpu, v: number)
-	self:pushValue(v, 4)
+	C_pushValue(self, v, 4)
 end
 
 function Cpu.pop32(self: Cpu): number
-	return self:popValue(4)
+	return C_popValue(self, 4)
 end
 
 function Cpu.setbits(self: Cpu, mask: number, on: boolean)
@@ -2033,7 +2164,7 @@ function Cpu.modrm(self: Cpu): ModRM
 	-- Reused because no handler retains a decoded ModRM across another decode.
 	-- This removes a small table allocation from every memory/register operand.
 	local e = self.modrmScratch
-	local m = self:fetch8()
+	local m = C_fetch8(self)
 	const mod = rshift(m, 6)
 	const reg = band(rshift(m, 3), 7)
 	const rm = band(m, 7)
@@ -2054,17 +2185,17 @@ function Cpu.modrm(self: Cpu): ModRM
 		local scale = 1
 		segReg = "ds"
 		if rm == 4 then
-			const sib = self:fetch8()
+			const sib = C_fetch8(self)
 			scale = lshift(1, rshift(sib, 6))
 			const indexField = band(rshift(sib, 3), 7)
 			const baseField = band(sib, 7)
 			if indexField ~= 4 then
-				index = self:rr32(indexField)
+				index = C_rr32(self, indexField)
 			end
 			if mod == 0 and baseField == 5 then
-				off = self:fetch32()
+				off = C_fetch32(self)
 			else
-				base = self:rr32(baseField)
+				base = C_rr32(self, baseField)
 				if baseField == 4 or baseField == 5 then
 					segReg = "ss"
 				end
@@ -2073,9 +2204,9 @@ function Cpu.modrm(self: Cpu): ModRM
 				end
 			end
 		elseif mod == 0 and rm == 5 then
-			off = self:fetch32()
+			off = C_fetch32(self)
 		else
-			base = self:rr32(rm)
+			base = C_rr32(self, rm)
 			if rm == 5 then
 				segReg = "ss"
 			end
@@ -2083,9 +2214,9 @@ function Cpu.modrm(self: Cpu): ModRM
 		if off == nil then
 			local displacement = 0
 			if mod == 1 then
-				displacement = sign8(self:fetch8())
+				displacement = sign8(C_fetch8(self))
 			elseif mod == 2 then
-				displacement = self:fetch32()
+				displacement = C_fetch32(self)
 			end
 			off = band((base or 0) + displacement, 0xFFFFFFFF)
 		end
@@ -2094,7 +2225,7 @@ function Cpu.modrm(self: Cpu): ModRM
 		end
 	else
 		if mod == 0 and rm == 6 then
-			off, segReg = self:fetch16(), "ds"
+			off, segReg = C_fetch16(self), "ds"
 		else
 			const r = self.r
 			if rm == 0 then
@@ -2115,9 +2246,9 @@ function Cpu.modrm(self: Cpu): ModRM
 				off, segReg = r[4], "ds"
 			end
 			if mod == 1 then
-				off += sign8(self:fetch8())
+				off += sign8(C_fetch8(self))
 			elseif mod == 2 then
-				off += self:fetch16()
+				off += C_fetch16(self)
 			end
 			off = band(off, 0xFFFF)
 		end
@@ -2127,53 +2258,53 @@ function Cpu.modrm(self: Cpu): ModRM
 	end
 	const offValue = off :: number
 	e.off = offValue
-	e.addr = self:baseOf(segReg) + offValue
+	e.addr = C_baseOf(self, segReg) + offValue
 	e.seg = segReg
 	return e
 end
 
 function Cpu.readRM8(self: Cpu, e: ModRM): number
 	if e.mod == 3 then
-		return self:rb(e.rm)
+		return C_rb(self, e.rm)
 	end
-	return self:read8(self:linear(e.seg :: string, e.off :: number, 1))
+	return C_read8(self, C_linear(self, e.seg :: string, e.off :: number, 1))
 end
 
 function Cpu.writeRM8(self: Cpu, e: ModRM, v: number)
 	if e.mod == 3 then
-		self:wb(e.rm, v)
+		C_wb(self, e.rm, v)
 	else
-		self:write8(self:linear(e.seg :: string, e.off :: number, 1), v)
+		C_write8(self, C_linear(self, e.seg :: string, e.off :: number, 1), v)
 	end
 end
 
 function Cpu.readRM16(self: Cpu, e: ModRM): number
 	if e.mod == 3 then
-		return self:rr(e.rm)
+		return C_rr(self, e.rm)
 	end
-	return self:read16(self:linear(e.seg :: string, e.off :: number, 2))
+	return C_read16(self, C_linear(self, e.seg :: string, e.off :: number, 2))
 end
 
 function Cpu.writeRM16(self: Cpu, e: ModRM, v: number)
 	if e.mod == 3 then
-		self:wr(e.rm, v)
+		C_wr(self, e.rm, v)
 	else
-		self:write16(self:linear(e.seg :: string, e.off :: number, 2), v)
+		C_write16(self, C_linear(self, e.seg :: string, e.off :: number, 2), v)
 	end
 end
 
 function Cpu.readRM32(self: Cpu, e: ModRM): number
 	if e.mod == 3 then
-		return self:rr32(e.rm)
+		return C_rr32(self, e.rm)
 	end
-	return self:read32(self:linear(e.seg :: string, e.off :: number, 4))
+	return C_read32(self, C_linear(self, e.seg :: string, e.off :: number, 4))
 end
 
 function Cpu.writeRM32(self: Cpu, e: ModRM, v: number)
 	if e.mod == 3 then
-		self:wr32(e.rm, v)
+		C_wr32(self, e.rm, v)
 	else
-		self:write32(self:linear(e.seg :: string, e.off :: number, 4), v)
+		C_write32(self, C_linear(self, e.seg :: string, e.off :: number, 4), v)
 	end
 end
 
@@ -2186,11 +2317,11 @@ function Cpu.readRM(self: Cpu, e: ModRM): number
 		end
 		return self.r[e.rm + 1]
 	end
-	const addr = self:linear(e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
+	const addr = C_linear(self, e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
 	if self.operand32 then
-		return self:read32(addr)
+		return C_read32(self, addr)
 	end
-	return self:read16(addr)
+	return C_read16(self, addr)
 end
 
 function Cpu.writeRM(self: Cpu, e: ModRM, v: number)
@@ -2206,11 +2337,11 @@ function Cpu.writeRM(self: Cpu, e: ModRM, v: number)
 		end
 		return
 	end
-	const addr = self:linear(e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
+	const addr = C_linear(self, e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
 	if self.operand32 then
-		self:write32(addr, v)
+		C_write32(self, addr, v)
 	else
-		self:write16(addr, v)
+		C_write16(self, addr, v)
 	end
 end
 
@@ -2243,7 +2374,7 @@ local function doALU(cpu: any, op: number, a: number, b: number, w: any): number
 	local res, cf, of
 	if op == 0 or op == 2 then
 		local c = 0
-		if op == 2 and cpu:getF(CF) then
+		if op == 2 and C_getF(cpu, CF) then
 			c = 1
 		end
 		res = a + b + c
@@ -2251,7 +2382,7 @@ local function doALU(cpu: any, op: number, a: number, b: number, w: any): number
 		of = band(band(bnot(bxor(a, b)), bxor(a, res)), signv) ~= 0
 	elseif op == 3 or op == 5 or op == 7 then
 		local c = 0
-		if op == 3 and cpu:getF(CF) then
+		if op == 3 and C_getF(cpu, CF) then
 			c = 1
 		end
 		res = a - b - c
@@ -2310,7 +2441,7 @@ local function doShift(cpu: any, op: number, v: number, cnt: number, w: any): nu
 			return band(v, maxv)
 		end
 	end
-	local cf = cpu:getF(CF)
+	local cf = C_getF(cpu, CF)
 	local res, of = band(v, maxv), false
 
 	if op == 4 or op == 6 then
@@ -2370,7 +2501,7 @@ local function doShift(cpu: any, op: number, v: number, cnt: number, w: any): nu
 			end
 			-- A 33-bit rotate leaves the original CF after a full turn.
 			if cnt % 33 == 0 then
-				cf = cpu:getF(CF)
+				cf = C_getF(cpu, CF)
 			end
 		else
 			const rotWidth = bits + 1
@@ -2395,7 +2526,7 @@ local function doShift(cpu: any, op: number, v: number, cnt: number, w: any): nu
 				cf = nextCf
 			end
 			if cnt % 33 == 0 then
-				cf = cpu:getF(CF)
+				cf = C_getF(cpu, CF)
 			end
 		else
 			const rotWidth = bits + 1
@@ -2413,10 +2544,10 @@ local function doShift(cpu: any, op: number, v: number, cnt: number, w: any): nu
 		of = cnt == 1 and ((band(res, msb) ~= 0) ~= (band(res, rshift(msb, 1)) ~= 0)) or false
 	end
 
-	cpu:setbits(CF, cf)
-	cpu:setbits(OFLG, of)
+	C_setbits(cpu, CF, cf)
+	C_setbits(cpu, OFLG, of)
 	if op == 4 or op == 5 or op == 6 or op == 7 then
-		cpu:setSZP(res, width)
+		C_setSZP(cpu, res, width)
 	end
 	return res
 end
@@ -2428,39 +2559,39 @@ const H: { [number]: any } = {}
 for aluOp = 0, 7 do
 	local base = aluOp * 8
 	H[base + 0] = function(cpu: any)
-		local e = cpu:modrm()
-		local res = doALU(cpu, aluOp, cpu:readRM8(e), cpu:rb(e.reg), false)
+		local e = C_modrm(cpu)
+		local res = doALU(cpu, aluOp, C_readRM8(cpu, e), C_rb(cpu, e.reg), false)
 		if aluOp ~= 7 then
-			cpu:writeRM8(e, res)
+			C_writeRM8(cpu, e, res)
 		end
 	end
 	H[base + 1] = function(cpu: any)
-		local e = cpu:modrm()
+		local e = C_modrm(cpu)
 		const width = if cpu.operand32 then 32 else 16
-		local res = doALU(cpu, aluOp, cpu:readRM(e), cpu:rrw(e.reg), width)
+		local res = doALU(cpu, aluOp, C_readRM(cpu, e), C_rrw(cpu, e.reg), width)
 		if aluOp ~= 7 then
-			cpu:writeRM(e, res)
+			C_writeRM(cpu, e, res)
 		end
 	end
 	H[base + 2] = function(cpu: any)
-		local e = cpu:modrm()
-		local res = doALU(cpu, aluOp, cpu:rb(e.reg), cpu:readRM8(e), false)
+		local e = C_modrm(cpu)
+		local res = doALU(cpu, aluOp, C_rb(cpu, e.reg), C_readRM8(cpu, e), false)
 		if aluOp ~= 7 then
-			cpu:wb(e.reg, res)
+			C_wb(cpu, e.reg, res)
 		end -- CMP r8,r/m8 (0x38) must not write
 	end
 	H[base + 3] = function(cpu: any)
-		local e = cpu:modrm()
+		local e = C_modrm(cpu)
 		const width = if cpu.operand32 then 32 else 16
-		local res = doALU(cpu, aluOp, cpu:rrw(e.reg), cpu:readRM(e), width)
+		local res = doALU(cpu, aluOp, C_rrw(cpu, e.reg), C_readRM(cpu, e), width)
 		if aluOp ~= 7 then
-			cpu:wrw(e.reg, res)
+			C_wrw(cpu, e.reg, res)
 		end -- CMP r16,r/m16 (0x39) must not write
 	end
 	H[base + 4] = function(cpu: any)
-		local res = doALU(cpu, aluOp, cpu:rb(0), cpu:fetch8(), false)
+		local res = doALU(cpu, aluOp, C_rb(cpu, 0), C_fetch8(cpu), false)
 		if aluOp ~= 7 then
-			cpu:wb(0, res)
+			C_wb(cpu, 0, res)
 		end -- CMP AL,imm8 (0x3C) must not write
 	end
 	H[base + 5] = function(cpu: any)
@@ -2468,12 +2599,12 @@ for aluOp = 0, 7 do
 		local res = doALU(
 			cpu,
 			aluOp,
-			cpu:rrw(0),
-			if width == 32 then cpu:fetch32() else cpu:fetch16(),
+			C_rrw(cpu, 0),
+			if width == 32 then C_fetch32(cpu) else C_fetch16(cpu),
 			width
 		)
 		if aluOp ~= 7 then
-			cpu:wrw(0, res)
+			C_wrw(cpu, 0, res)
 		end -- CMP AX,imm16 (0x3D) must not write
 	end
 end
@@ -2483,19 +2614,19 @@ end
 -- code that saves DS/ES around a handler keeps its stack aligned.
 local function pushSeg(cpu: any, value: number)
 	if cpu.operand32 then
-		cpu:push32(value)
+		C_push32(cpu, value)
 	else
-		cpu:push16(value)
+		C_push16(cpu, value)
 	end
 end
 local function popSeg(cpu: any): number
-	return if cpu.operand32 then cpu:pop32() else cpu:pop16()
+	return if cpu.operand32 then C_pop32(cpu) else C_pop16(cpu)
 end
 H[0x06] = function(cpu: any)
 	pushSeg(cpu, cpu.es)
 end
 H[0x07] = function(cpu: any)
-	cpu:loadSeg("es", popSeg(cpu))
+	C_loadSeg(cpu, "es", popSeg(cpu))
 end
 H[0x0E] = function(cpu: any)
 	pushSeg(cpu, cpu.cs)
@@ -2504,13 +2635,13 @@ H[0x0F] = function(cpu: any)
 	if cpu.config.popCS == false then
 		error("opcode 0F (POP CS) disabled; reserved for 386 two-byte escape")
 	end
-	cpu.cs = cpu:pop16()
+	cpu.cs = C_pop16(cpu)
 end
 H[0x16] = function(cpu: any)
 	pushSeg(cpu, cpu.ss)
 end
 H[0x17] = function(cpu: any)
-	if cpu:loadSeg("ss", popSeg(cpu)) then
+	if C_loadSeg(cpu, "ss", popSeg(cpu)) then
 		cpu.irqDelay = 1 -- POP SS inhibits interrupts for one instruction
 	end
 end
@@ -2518,101 +2649,101 @@ H[0x1E] = function(cpu: any)
 	pushSeg(cpu, cpu.ds)
 end
 H[0x1F] = function(cpu: any)
-	cpu:loadSeg("ds", popSeg(cpu))
+	C_loadSeg(cpu, "ds", popSeg(cpu))
 end
 
 -- BCD adjust
 H[0x27] = function(cpu: any) -- DAA
-	local al = cpu:rb(0)
-	local oldal, oldcf = al, cpu:getF(CF)
+	local al = C_rb(cpu, 0)
+	local oldal, oldcf = al, C_getF(cpu, CF)
 	local cf = false
-	if band(al, 0x0F) > 9 or cpu:getF(AF) then
+	if band(al, 0x0F) > 9 or C_getF(cpu, AF) then
 		cf = (al + 6 > 0xFF) or oldcf
 		al = band(al + 6, 0xFF)
-		cpu:setbits(AF, true)
+		C_setbits(cpu, AF, true)
 	else
-		cpu:setbits(AF, false)
+		C_setbits(cpu, AF, false)
 	end
 	if oldal > 0x99 or oldcf then
 		al = band(al + 0x60, 0xFF)
 		cf = true
 	end
-	cpu:wb(0, al)
-	cpu:setbits(CF, cf)
-	cpu:setSZP(al, false)
+	C_wb(cpu, 0, al)
+	C_setbits(cpu, CF, cf)
+	C_setSZP(cpu, al, false)
 end
 H[0x2F] = function(cpu: any) -- DAS
-	local al = cpu:rb(0)
-	local oldal, oldcf = al, cpu:getF(CF)
+	local al = C_rb(cpu, 0)
+	local oldal, oldcf = al, C_getF(cpu, CF)
 	local cf = false
-	if band(al, 0x0F) > 9 or cpu:getF(AF) then
+	if band(al, 0x0F) > 9 or C_getF(cpu, AF) then
 		cf = (al < 6) or oldcf
 		al = band(al - 6, 0xFF)
-		cpu:setbits(AF, true)
+		C_setbits(cpu, AF, true)
 	else
-		cpu:setbits(AF, false)
+		C_setbits(cpu, AF, false)
 	end
 	if oldal > 0x99 or oldcf then
 		al = band(al - 0x60, 0xFF)
 		cf = true
 	end
-	cpu:wb(0, al)
-	cpu:setbits(CF, cf)
-	cpu:setSZP(al, false)
+	C_wb(cpu, 0, al)
+	C_setbits(cpu, CF, cf)
+	C_setSZP(cpu, al, false)
 end
 H[0x37] = function(cpu: any) -- AAA
-	if band(cpu:rb(0), 0x0F) > 9 or cpu:getF(AF) then
+	if band(C_rb(cpu, 0), 0x0F) > 9 or C_getF(cpu, AF) then
 		cpu.r[1] = band(cpu.r[1] + 0x106, 0xFFFF)
-		cpu:setbits(AF, true)
-		cpu:setbits(CF, true)
+		C_setbits(cpu, AF, true)
+		C_setbits(cpu, CF, true)
 	else
-		cpu:setbits(AF, false)
-		cpu:setbits(CF, false)
+		C_setbits(cpu, AF, false)
+		C_setbits(cpu, CF, false)
 	end
-	cpu:wb(0, band(cpu:rb(0), 0x0F))
+	C_wb(cpu, 0, band(C_rb(cpu, 0), 0x0F))
 end
 H[0x3F] = function(cpu: any) -- AAS
-	if band(cpu:rb(0), 0x0F) > 9 or cpu:getF(AF) then
+	if band(C_rb(cpu, 0), 0x0F) > 9 or C_getF(cpu, AF) then
 		cpu.r[1] = band(cpu.r[1] - 6, 0xFFFF)
-		cpu:wb(4, cpu:rb(4) - 1)
-		cpu:setbits(AF, true)
-		cpu:setbits(CF, true)
+		C_wb(cpu, 4, C_rb(cpu, 4) - 1)
+		C_setbits(cpu, AF, true)
+		C_setbits(cpu, CF, true)
 	else
-		cpu:setbits(AF, false)
-		cpu:setbits(CF, false)
+		C_setbits(cpu, AF, false)
+		C_setbits(cpu, CF, false)
 	end
-	cpu:wb(0, band(cpu:rb(0), 0x0F))
+	C_wb(cpu, 0, band(C_rb(cpu, 0), 0x0F))
 end
 
 -- INC/DEC/PUSH/POP r16 (reg index i)
 for i = 0, 7 do
 	H[0x40 + i] = function(cpu: any)
-		local cf = cpu:getF(CF)
+		local cf = C_getF(cpu, CF)
 		const width = if cpu.operand32 then 32 else 16
-		cpu:wrw(i, doALU(cpu, 0, cpu:rrw(i), 1, width))
-		cpu:setbits(CF, cf)
+		C_wrw(cpu, i, doALU(cpu, 0, C_rrw(cpu, i), 1, width))
+		C_setbits(cpu, CF, cf)
 	end
 	H[0x48 + i] = function(cpu: any)
-		local cf = cpu:getF(CF)
+		local cf = C_getF(cpu, CF)
 		const width = if cpu.operand32 then 32 else 16
-		cpu:wrw(i, doALU(cpu, 5, cpu:rrw(i), 1, width))
-		cpu:setbits(CF, cf)
+		C_wrw(cpu, i, doALU(cpu, 5, C_rrw(cpu, i), 1, width))
+		C_setbits(cpu, CF, cf)
 	end
 	H[0x50 + i] = function(cpu: any)
 		if cpu.operand32 then
-			cpu:push32(cpu:rr32(i))
+			C_push32(cpu, C_rr32(cpu, i))
 		elseif i == 4 and cpu.level == CPU_8086 then
 			-- 8086 quirk: PUSH SP pushes the DECREMENTED value.
-			cpu:push16(band(cpu.r[5] - 2, 0xFFFF))
+			C_push16(cpu, band(cpu.r[5] - 2, 0xFFFF))
 		else
-			cpu:push16(cpu:rr(i))
+			C_push16(cpu, C_rr(cpu, i))
 		end
 	end
 	H[0x58 + i] = function(cpu: any)
 		if cpu.operand32 then
-			cpu:wr32(i, cpu:pop32())
+			C_wr32(cpu, i, C_pop32(cpu))
 		else
-			cpu:wr(i, cpu:pop16())
+			C_wr(cpu, i, C_pop16(cpu))
 		end
 	end
 end
@@ -2676,12 +2807,12 @@ const COND: { (flags: number) -> boolean } = {
 }
 for i = 0, 15 do
 	H[0x70 + i] = function(cpu: any)
-		local d = cpu:fetch8()
+		local d = C_fetch8(cpu)
 		if d >= 0x80 then
 			d -= 0x100
 		end
 		if COND[i + 1](cpu.flags) then
-			cpu.ip = band(cpu.ip + d, cpu:ipMask())
+			cpu.ip = band(cpu.ip + d, C_ipMask(cpu))
 		end
 	end
 	H[0x60 + i] = H[0x70 + i]
@@ -2689,30 +2820,30 @@ end
 
 -- group 1: 80/81/82/83
 local function group1(cpu: any, width: number, signExtImm: boolean)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	local op = e.reg
-	local a = if width == 8 then cpu:readRM8(e) else cpu:readRM(e)
+	local a = if width == 8 then C_readRM8(cpu, e) else C_readRM(cpu, e)
 	local b
 	if width ~= 8 and signExtImm then
-		b = sign8(cpu:fetch8())
+		b = sign8(C_fetch8(cpu))
 		if width == 32 then
 			b = band(b, 0xFFFFFFFF)
 		else
 			b = band(b, 0xFFFF)
 		end
 	elseif width == 32 then
-		b = cpu:fetch32()
+		b = C_fetch32(cpu)
 	elseif width == 16 then
-		b = cpu:fetch16()
+		b = C_fetch16(cpu)
 	else
-		b = cpu:fetch8()
+		b = C_fetch8(cpu)
 	end
 	local res = doALU(cpu, op, a, b, width)
 	if op ~= 7 then
 		if width == 8 then
-			cpu:writeRM8(e, res)
+			C_writeRM8(cpu, e, res)
 		else
-			cpu:writeRM(e, res)
+			C_writeRM(cpu, e, res)
 		end
 	end
 end
@@ -2729,79 +2860,79 @@ end
 
 -- TEST r/m,reg
 H[0x84] = function(cpu: any)
-	local e = cpu:modrm()
-	doALU(cpu, 4, cpu:readRM8(e), cpu:rb(e.reg), false)
+	local e = C_modrm(cpu)
+	doALU(cpu, 4, C_readRM8(cpu, e), C_rb(cpu, e.reg), false)
 end
 H[0x85] = function(cpu: any)
-	local e = cpu:modrm()
-	doALU(cpu, 4, cpu:readRM(e), cpu:rrw(e.reg), if cpu.operand32 then 32 else 16)
+	local e = C_modrm(cpu)
+	doALU(cpu, 4, C_readRM(cpu, e), C_rrw(cpu, e.reg), if cpu.operand32 then 32 else 16)
 end
 
 -- XCHG r/m,reg
 H[0x86] = function(cpu: any)
-	local e = cpu:modrm()
-	local a, b = cpu:readRM8(e), cpu:rb(e.reg)
-	cpu:writeRM8(e, b)
-	cpu:wb(e.reg, a)
+	local e = C_modrm(cpu)
+	local a, b = C_readRM8(cpu, e), C_rb(cpu, e.reg)
+	C_writeRM8(cpu, e, b)
+	C_wb(cpu, e.reg, a)
 end
 H[0x87] = function(cpu: any)
-	local e = cpu:modrm()
-	local a, b = cpu:readRM(e), cpu:rrw(e.reg)
-	cpu:writeRM(e, b)
-	cpu:wrw(e.reg, a)
+	local e = C_modrm(cpu)
+	local a, b = C_readRM(cpu, e), C_rrw(cpu, e.reg)
+	C_writeRM(cpu, e, b)
+	C_wrw(cpu, e.reg, a)
 end
 
 -- MOV family
 H[0x88] = function(cpu: any)
-	local e = cpu:modrm()
-	cpu:writeRM8(e, cpu:rb(e.reg))
+	local e = C_modrm(cpu)
+	C_writeRM8(cpu, e, C_rb(cpu, e.reg))
 end
 H[0x89] = function(cpu: any)
-	local e = cpu:modrm()
-	cpu:writeRM(e, cpu:rrw(e.reg))
+	local e = C_modrm(cpu)
+	C_writeRM(cpu, e, C_rrw(cpu, e.reg))
 end
 H[0x8A] = function(cpu: any)
-	local e = cpu:modrm()
-	cpu:wb(e.reg, cpu:readRM8(e))
+	local e = C_modrm(cpu)
+	C_wb(cpu, e.reg, C_readRM8(cpu, e))
 end
 H[0x8B] = function(cpu: any)
-	local e = cpu:modrm()
-	cpu:wrw(e.reg, cpu:readRM(e))
+	local e = C_modrm(cpu)
+	C_wrw(cpu, e.reg, C_readRM(cpu, e))
 end
 
 local SEGREG = { "es", "cs", "ss", "ds", "fs", "gs" }
 H[0x8C] = function(cpu: any)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	const value = cpu[SEGREG[e.reg + 1]]
 	if e.mod == 3 and cpu.level >= CPU_386 and cpu.operand32 then
 		-- MOV r32,Sreg zero-extends the 16-bit selector into the 32-bit
 		-- destination (386+). The memory form always stores 16 bits.
-		cpu:wr32(e.rm, value)
+		C_wr32(cpu, e.rm, value)
 	else
-		cpu:writeRM16(e, value)
+		C_writeRM16(cpu, e, value)
 	end
 end
 H[0x8D] = function(cpu: any)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	if e.mod == 3 then
 		error("LEA with register operand")
 	end
-	cpu:wrw(e.reg, e.off)
+	C_wrw(cpu, e.reg, e.off)
 end
 H[0x8E] = function(cpu: any)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if e.reg == 1 then
 		error("MOV CS, r/m is reserved")
 	end
 	const reg = SEGREG[e.reg + 1]
-	if cpu:loadSeg(reg, cpu:readRM16(e)) and reg == "ss" then
+	if C_loadSeg(cpu, reg, C_readRM16(cpu, e)) and reg == "ss" then
 		cpu.irqDelay = 1 -- MOV SS inhibits interrupts for one instruction
 	end
 end
 H[0x8F] = function(cpu: any)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	const width = if cpu.operand32 then 4 else 2
-	const value = if width == 4 then cpu:pop32() else cpu:pop16()
+	const value = if width == 4 then C_pop32(cpu) else C_pop16(cpu)
 	if e.spBase then
 		-- POP m addressed through ESP uses ESP as it is after the pop
 		-- (Win98's 16->32 thunk does POP DWORD [ESP+8] before its RETF).
@@ -2809,40 +2940,40 @@ H[0x8F] = function(cpu: any)
 		e.addr = (e.addr :: number) + width
 	end
 	if width == 4 then
-		cpu:writeRM32(e, value)
+		C_writeRM32(cpu, e, value)
 	else
-		cpu:writeRM16(e, value)
+		C_writeRM16(cpu, e, value)
 	end
 end
 
 H[0x90] = function() end -- NOP
 for i = 1, 7 do
 	H[0x90 + i] = function(cpu: any) -- XCHG eAX,r
-		const a = cpu:rrw(0)
-		cpu:wrw(0, cpu:rrw(i))
-		cpu:wrw(i, a)
+		const a = C_rrw(cpu, 0)
+		C_wrw(cpu, 0, C_rrw(cpu, i))
+		C_wrw(cpu, i, a)
 	end
 end
 
 H[0x98] = function(cpu: any) -- CBW / CWDE
 	if cpu.operand32 then
-		const ax = cpu:rr(0)
-		cpu:wr32(0, if ax >= 0x8000 then bor(0xFFFF0000, ax) else ax)
+		const ax = C_rr(cpu, 0)
+		C_wr32(cpu, 0, if ax >= 0x8000 then bor(0xFFFF0000, ax) else ax)
 	else
-		local al = cpu:rb(0)
-		cpu:wr(0, al >= 0x80 and bor(0xFF00, al) or al)
+		local al = C_rb(cpu, 0)
+		C_wr(cpu, 0, al >= 0x80 and bor(0xFF00, al) or al)
 	end
 end
 H[0x99] = function(cpu: any) -- CWD / CDQ
 	if cpu.operand32 then
-		cpu:wr32(2, if cpu:rr32(0) >= 0x80000000 then 0xFFFFFFFF else 0)
+		C_wr32(cpu, 2, if C_rr32(cpu, 0) >= 0x80000000 then 0xFFFFFFFF else 0)
 	else
-		cpu:wr(2, cpu:rr(0) >= 0x8000 and 0xFFFF or 0)
+		C_wr(cpu, 2, C_rr(cpu, 0) >= 0x8000 and 0xFFFF or 0)
 	end
 end
 H[0x9A] = function(cpu: any) -- CALL far imm
-	const ip = if cpu.operand32 then cpu:fetch32() else cpu:fetch16()
-	const cs = cpu:fetch16()
+	const ip = if cpu.operand32 then C_fetch32(cpu) else C_fetch16(cpu)
+	const cs = C_fetch16(cpu)
 	cpu:farCall(cs, ip, true)
 end
 H[0x9B] = function(cpu: any) -- WAIT/FWAIT observes a pending x87 #MF
@@ -2854,7 +2985,7 @@ end
 -- they raise #GP(0) unless IOPL is 3, which is how the Win9x VMM traps and
 -- virtualizes them; in protected mode only CLI/STI check CPL against IOPL.
 local function v86Sensitive(cpu: any): boolean
-	if cpu:isV86() and band(rshift(cpu.flags, 12), 3) < 3 then
+	if C_isV86(cpu) and band(rshift(cpu.flags, 12), 3) < 3 then
 		cpu:fault(13, 0)
 		return true
 	end
@@ -2862,13 +2993,13 @@ local function v86Sensitive(cpu: any): boolean
 end
 
 local function ifChangeDenied(cpu: any): boolean
-	if not cpu:isProtected() then
+	if not C_isProtected(cpu) then
 		return false
 	end
-	if cpu:isV86() then
+	if C_isV86(cpu) then
 		return v86Sensitive(cpu)
 	end
-	if cpu:cpl() > band(rshift(cpu.flags, 12), 3) then
+	if C_cpl(cpu) > band(rshift(cpu.flags, 12), 3) then
 		cpu:fault(13, 0)
 		return true
 	end
@@ -2880,19 +3011,19 @@ H[0x9C] = function(cpu: any) -- PUSHF / PUSHFD
 		return
 	end
 	if cpu.operand32 then
-		cpu:push32(bor(cpu.flags, ALWAYS))
+		C_push32(cpu, bor(cpu.flags, ALWAYS))
 	else
-		cpu:push16(cpu.flags)
+		C_push16(cpu, cpu.flags)
 	end
 end
 -- POPF/IRET privilege rules in protected mode: only CPL 0 changes IOPL, and IF
 -- changes only when CPL <= IOPL; otherwise those bits keep their old value
 -- (no fault). Real mode and V86 are handled by the callers' own checks.
 local function privilegedFlags(cpu: any, newFlags: number): number
-	if not cpu:isProtected() or cpu:isV86() then
+	if not C_isProtected(cpu) or C_isV86(cpu) then
 		return newFlags
 	end
-	const cpl = cpu:cpl()
+	const cpl = C_cpl(cpu)
 	const old = cpu.flags
 	if cpl > 0 then
 		newFlags = bor(band(newFlags, bnot(0x3000)), band(old, 0x3000))
@@ -2907,54 +3038,54 @@ H[0x9D] = function(cpu: any) -- POPF / POPFD
 	if v86Sensitive(cpu) then
 		return
 	end
-	const wasEnabled = cpu:getF(IFF)
+	const wasEnabled = C_getF(cpu, IFF)
 	local value
 	if cpu.operand32 then
-		value = cpu:pop32()
+		value = C_pop32(cpu)
 		-- POPFD never changes VM, RF, VIF or VIP.
 		value = bor(band(value, bnot(0x1B0000)), band(cpu.flags, 0x1B0000))
 	else
-		value = cpu:pop16()
+		value = C_pop16(cpu)
 		-- A 16-bit POPF leaves the upper half (VM, RF, AC...) alone: V86 code
 		-- that runs POPF must not drop out of virtual-8086 mode.
 		value = bor(band(cpu.flags, 0xFFFF0000), band(value, 0xFFFF))
 	end
 	cpu.flags = bor(band(privilegedFlags(cpu, value), cpu.flagMask), cpu.fixedFlags)
-	if not wasEnabled and cpu:getF(IFF) then
+	if not wasEnabled and C_getF(cpu, IFF) then
 		cpu.irqDelay = 1 -- interrupt shadow after POPF
 	end
 end
 H[0x9E] = function(cpu: any) -- SAHF
-	local ah = cpu:rb(4)
+	local ah = C_rb(cpu, 4)
 	cpu.flags = bor(band(cpu.flags, bnot(0xD5)), band(ah, 0xD5), ALWAYS)
 end
 H[0x9F] = function(cpu: any) -- LAHF
-	cpu:wb(4, bor(band(cpu.flags, 0xD5), ALWAYS))
+	C_wb(cpu, 4, bor(band(cpu.flags, 0xD5), ALWAYS))
 end
 
 -- MOV AL/AX/EAX <-> moffs (address-size prefix controls the offset width).
 local function moffs(cpu: any, size: number)
-	const off = if cpu.address32 then cpu:fetch32() else cpu:fetch16()
-	return cpu:linear(cpu.osegReg or "ds", off, size)
+	const off = if cpu.address32 then C_fetch32(cpu) else C_fetch16(cpu)
+	return C_linear(cpu, cpu.osegReg or "ds", off, size)
 end
 H[0xA0] = function(cpu: any)
-	cpu:wb(0, cpu:read8(moffs(cpu, 1)))
+	C_wb(cpu, 0, C_read8(cpu, moffs(cpu, 1)))
 end
 H[0xA1] = function(cpu: any)
 	if cpu.operand32 then
-		cpu:wr32(0, cpu:read32(moffs(cpu, 4)))
+		C_wr32(cpu, 0, C_read32(cpu, moffs(cpu, 4)))
 	else
-		cpu:wr(0, cpu:read16(moffs(cpu, 2)))
+		C_wr(cpu, 0, C_read16(cpu, moffs(cpu, 2)))
 	end
 end
 H[0xA2] = function(cpu: any)
-	cpu:write8(moffs(cpu, 1), cpu:rb(0))
+	C_write8(cpu, moffs(cpu, 1), C_rb(cpu, 0))
 end
 H[0xA3] = function(cpu: any)
 	if cpu.operand32 then
-		cpu:write32(moffs(cpu, 4), cpu:rr32(0))
+		C_write32(cpu, moffs(cpu, 4), C_rr32(cpu, 0))
 	else
-		cpu:write16(moffs(cpu, 2), cpu:rr(0))
+		C_write16(cpu, moffs(cpu, 2), C_rr(cpu, 0))
 	end
 end
 
@@ -2965,40 +3096,40 @@ local function stringOp(cpu: any, id: number, width: number)
 	-- byte count; a raw byte count of 2/4 would silently fall through to 8-bit
 	-- flags and make CMPS/SCAS judge 16/32-bit compares by the low byte only.
 	const flagWidth = if width == 4 then 32 elseif width == 2 then 16 else false
-	const delta = if cpu:getF(DFF) then -sz else sz
+	const delta = if C_getF(cpu, DFF) then -sz else sz
 	const mask = if cpu.address32 then 0xFFFFFFFF else 0xFFFF
 	const sReg = cpu.osegReg or "ds"
 	local function indexValue(index: number): number
-		return if cpu.address32 then cpu:rr32(index) else cpu:rr(index)
+		return if cpu.address32 then C_rr32(cpu, index) else C_rr(cpu, index)
 	end
 	local function setIndex(index: number, value: number)
 		if cpu.address32 then
-			cpu:wr32(index, value)
+			C_wr32(cpu, index, value)
 		else
-			cpu:wr(index, value)
+			C_wr(cpu, index, value)
 		end
 	end
 	local function srcAddr(): number
-		return cpu:linear(sReg, indexValue(6), sz)
+		return C_linear(cpu, sReg, indexValue(6), sz)
 	end
 	local function dstAddr(): number
-		return cpu:linear("es", indexValue(7), sz)
+		return C_linear(cpu, "es", indexValue(7), sz)
 	end
 	local function readMem(addr: number): number
 		if sz == 4 then
-			return cpu:read32(addr)
+			return C_read32(cpu, addr)
 		elseif sz == 2 then
-			return cpu:read16(addr)
+			return C_read16(cpu, addr)
 		end
-		return cpu:read8(addr)
+		return C_read8(cpu, addr)
 	end
 	local function writeMem(addr: number, value: number)
 		if sz == 4 then
-			cpu:write32(addr, value)
+			C_write32(cpu, addr, value)
 		elseif sz == 2 then
-			cpu:write16(addr, value)
+			C_write16(cpu, addr, value)
 		else
-			cpu:write8(addr, value)
+			C_write8(cpu, addr, value)
 		end
 	end
 
@@ -3014,21 +3145,24 @@ local function stringOp(cpu: any, id: number, width: number)
 		elseif id == 2 then
 			writeMem(
 				dstAddr(),
-				if sz == 4 then cpu:rr32(0) elseif sz == 2 then cpu:rr(0) else cpu:rb(0)
+				if sz == 4 then C_rr32(cpu, 0) elseif sz == 2 then C_rr(cpu, 0) else C_rb(cpu, 0)
 			)
 			setIndex(7, band(indexValue(7) + delta, mask))
 		elseif id == 3 then
 			const value = readMem(srcAddr())
 			if sz == 4 then
-				cpu:wr32(0, value)
+				C_wr32(cpu, 0, value)
 			elseif sz == 2 then
-				cpu:wr(0, value)
+				C_wr(cpu, 0, value)
 			else
-				cpu:wb(0, value)
+				C_wb(cpu, 0, value)
 			end
 			setIndex(6, band(indexValue(6) + delta, mask))
 		else
-			const value = if sz == 4 then cpu:rr32(0) elseif sz == 2 then cpu:rr(0) else cpu:rb(0)
+			const value = if sz == 4
+				then C_rr32(cpu, 0)
+				elseif sz == 2 then C_rr(cpu, 0)
+				else C_rb(cpu, 0)
 			doALU(cpu, 5, value, readMem(dstAddr()), flagWidth)
 			setIndex(7, band(indexValue(7) + delta, mask))
 		end
@@ -3043,7 +3177,7 @@ local function stringOp(cpu: any, id: number, width: number)
 		step()
 		setIndex(1, band(indexValue(1) - 1, mask))
 		if isCmp then
-			const zf = cpu:getF(ZF)
+			const zf = C_getF(cpu, ZF)
 			if cpu.rep == 1 and not zf then
 				break
 			end
@@ -3085,22 +3219,22 @@ H[0xAF] = function(cpu: any)
 end
 
 H[0xA8] = function(cpu: any)
-	doALU(cpu, 4, cpu:rb(0), cpu:fetch8(), false)
+	doALU(cpu, 4, C_rb(cpu, 0), C_fetch8(cpu), false)
 end
 H[0xA9] = function(cpu: any)
 	const width = if cpu.operand32 then 32 else 16
-	doALU(cpu, 4, cpu:rrw(0), if width == 32 then cpu:fetch32() else cpu:fetch16(), width)
+	doALU(cpu, 4, C_rrw(cpu, 0), if width == 32 then C_fetch32(cpu) else C_fetch16(cpu), width)
 end
 
 for i = 0, 7 do
 	H[0xB0 + i] = function(cpu: any)
-		cpu:wb(i, cpu:fetch8())
+		C_wb(cpu, i, C_fetch8(cpu))
 	end
 	H[0xB8 + i] = function(cpu: any)
 		if cpu.operand32 then
-			cpu:wr32(i, cpu:fetch32())
+			C_wr32(cpu, i, C_fetch32(cpu))
 		else
-			cpu:wr(i, cpu:fetch16())
+			C_wr(cpu, i, C_fetch16(cpu))
 		end
 	end
 end
@@ -3111,78 +3245,78 @@ end
 -- its FF00xxxx callback stubs.
 local function checkNearTarget(cpu: any, target: number)
 	if target > cpu.segLimit.cs and band(cpu.cr0, CR0_PE) ~= 0 then
-		cpu:linear("cs", target, 1)
+		C_linear(cpu, "cs", target, 1)
 	end
 end
 
 H[0xC2] = function(cpu: any) -- RET imm16
-	const n = cpu:fetch16()
-	const sp = cpu:getSP()
-	const target = if cpu.operand32 then cpu:pop32() else cpu:pop16()
+	const n = C_fetch16(cpu)
+	const sp = C_getSP(cpu)
+	const target = if cpu.operand32 then C_pop32(cpu) else C_pop16(cpu)
 	if target > cpu.segLimit.cs then
-		cpu:setSP(sp)
+		C_setSP(cpu, sp)
 		checkNearTarget(cpu, target)
 	end
 	cpu.ip = target
-	const mask = if cpu:stack32() then 0xFFFFFFFF else 0xFFFF
-	cpu:setSP(band(cpu:getSP() + n, mask))
+	const mask = if C_stack32(cpu) then 0xFFFFFFFF else 0xFFFF
+	C_setSP(cpu, band(C_getSP(cpu) + n, mask))
 end
 H[0xC3] = function(cpu: any)
-	const sp = cpu:getSP()
-	const target = if cpu.operand32 then cpu:pop32() else cpu:pop16()
+	const sp = C_getSP(cpu)
+	const target = if cpu.operand32 then C_pop32(cpu) else C_pop16(cpu)
 	if target > cpu.segLimit.cs then
-		cpu:setSP(sp)
+		C_setSP(cpu, sp)
 		checkNearTarget(cpu, target)
 	end
 	cpu.ip = target
 end
 
 H[0xC4] = function(cpu: any) -- LES r, m16:16 / m16:32
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if cpu.operand32 then
-		const addr = cpu:linear(e.seg :: string, e.off :: number, 6)
-		cpu:loadSeg("es", cpu:read16(addr + 4))
-		cpu:wr32(e.reg, cpu:read32(addr))
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
+		C_loadSeg(cpu, "es", C_read16(cpu, addr + 4))
+		C_wr32(cpu, e.reg, C_read32(cpu, addr))
 	else
-		const addr = cpu:linear(e.seg :: string, e.off :: number, 4)
-		cpu:loadSeg("es", cpu:read16(addr + 2))
-		cpu:wr(e.reg, cpu:read16(addr))
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
+		C_loadSeg(cpu, "es", C_read16(cpu, addr + 2))
+		C_wr(cpu, e.reg, C_read16(cpu, addr))
 	end
 end
 H[0xC5] = function(cpu: any) -- LDS r, m16:16 / m16:32
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if cpu.operand32 then
-		const addr = cpu:linear(e.seg :: string, e.off :: number, 6)
-		cpu:loadSeg("ds", cpu:read16(addr + 4))
-		cpu:wr32(e.reg, cpu:read32(addr))
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
+		C_loadSeg(cpu, "ds", C_read16(cpu, addr + 4))
+		C_wr32(cpu, e.reg, C_read32(cpu, addr))
 	else
-		const addr = cpu:linear(e.seg :: string, e.off :: number, 4)
-		cpu:loadSeg("ds", cpu:read16(addr + 2))
-		cpu:wr(e.reg, cpu:read16(addr))
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
+		C_loadSeg(cpu, "ds", C_read16(cpu, addr + 2))
+		C_wr(cpu, e.reg, C_read16(cpu, addr))
 	end
 end
 
 H[0xC6] = function(cpu: any)
-	local e = cpu:modrm()
-	cpu:writeRM8(e, cpu:fetch8())
+	local e = C_modrm(cpu)
+	C_writeRM8(cpu, e, C_fetch8(cpu))
 end
 H[0xC7] = function(cpu: any)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	if cpu.operand32 then
-		cpu:writeRM32(e, cpu:fetch32())
+		C_writeRM32(cpu, e, C_fetch32(cpu))
 	else
-		cpu:writeRM16(e, cpu:fetch16())
+		C_writeRM16(cpu, e, C_fetch16(cpu))
 	end
 end
 
 local function retf(cpu: any, extra: number)
 	const width = if cpu.operand32 then 4 else 2
 	if cpu.traceEnabled then
-		const ssBase = cpu:baseOf("ss")
-		const sp = cpu:getSP()
+		const ssBase = C_baseOf(cpu, "ss")
+		const sp = C_getSP(cpu)
 		cpu.lastRetf = {
 			fromCs = cpu.cs,
-			fromIp = band(cpu.ip - 1, cpu:ipMask()),
+			fromIp = band(cpu.ip - 1, C_ipMask(cpu)),
 			ss = cpu.ss,
 			sp = sp,
 			s0 = cpu.mem:read16(ssBase + band(sp, 0xFFFF)),
@@ -3193,47 +3327,47 @@ local function retf(cpu: any, extra: number)
 			s5 = cpu.mem:read16(ssBase + band(sp + 10, 0xFFFF)),
 		}
 	end
-	const ip = cpu:popValue(width)
-	const csSel = band(if width == 4 then cpu:pop32() else cpu:pop16(), 0xFFFF)
+	const ip = C_popValue(cpu, width)
+	const csSel = band(if width == 4 then C_pop32(cpu) else C_pop16(cpu), 0xFFFF)
 	if cpu.lastRetf then
 		cpu.lastRetf.ip = ip
 		cpu.lastRetf.cs = csSel
-		cpu.lastRetf.afterSp = cpu:getSP()
+		cpu.lastRetf.afterSp = C_getSP(cpu)
 	end
 	local outerSp, outerSs
-	if cpu:isProtected() and not cpu:isV86() and band(csSel, 3) > cpu:cpl() then
+	if C_isProtected(cpu) and not C_isV86(cpu) and band(csSel, 3) > C_cpl(cpu) then
 		-- Outer return: release the copied gate parameters on the inner stack
 		-- before popping SS:SP; the imm16 is applied again on the outer stack.
 		if extra ~= 0 then
-			const innerMask = if cpu:stack32() then 0xFFFFFFFF else 0xFFFF
-			cpu:setSP(band(cpu:getSP() + extra, innerMask))
+			const innerMask = if C_stack32(cpu) then 0xFFFFFFFF else 0xFFFF
+			C_setSP(cpu, band(C_getSP(cpu) + extra, innerMask))
 		end
-		outerSp = cpu:popValue(width)
-		outerSs = band(if width == 4 then cpu:pop32() else cpu:pop16(), 0xFFFF)
+		outerSp = C_popValue(cpu, width)
+		outerSs = band(if width == 4 then C_pop32(cpu) else C_pop16(cpu), 0xFFFF)
 	end
 	cpu.ip = ip
-	if cpu:loadSeg("cs", csSel) == false then
+	if C_loadSeg(cpu, "cs", csSel) == false then
 		return -- #NP delivered: the handler's frame/SP must stay as built
 	end
 	if outerSs then
-		cpu:loadSeg("ss", outerSs)
+		C_loadSeg(cpu, "ss", outerSs)
 		if width == 4 then
 			-- IRETD loads all of ESP even when SS is a 16-bit stack (V86, 16-bit
 			-- PM): the upper half must not keep the monitor's old value, or
 			-- 32-bit addressing off ESP in the returned-to code leaves the limit.
-			cpu:wr32(4, outerSp :: number)
+			C_wr32(cpu, 4, outerSp :: number)
 		else
-			cpu:setSP(outerSp :: number)
+			C_setSP(cpu, outerSp :: number)
 		end
 	end
 	if extra ~= 0 then
-		const mask = if cpu:stack32() then 0xFFFFFFFF else 0xFFFF
-		cpu:setSP(band(cpu:getSP() + extra, mask))
+		const mask = if C_stack32(cpu) then 0xFFFFFFFF else 0xFFFF
+		C_setSP(cpu, band(C_getSP(cpu) + extra, mask))
 	end
 end
 
 H[0xCA] = function(cpu: any) -- RETF imm16
-	retf(cpu, cpu:fetch16())
+	retf(cpu, C_fetch16(cpu))
 end
 H[0xCB] = function(cpu: any)
 	retf(cpu, 0)
@@ -3243,14 +3377,14 @@ H[0xCC] = function(cpu: any)
 	cpu:interrupt(3, nil, true)
 end
 H[0xCD] = function(cpu: any)
-	const vector = cpu:fetch8()
+	const vector = C_fetch8(cpu)
 	if v86Sensitive(cpu) then
 		return
 	end
 	cpu:interrupt(vector, nil, true)
 end
 H[0xCE] = function(cpu: any)
-	if cpu:getF(OFLG) then
+	if C_getF(cpu, OFLG) then
 		cpu:interrupt(4, nil, true)
 	end
 end
@@ -3258,20 +3392,20 @@ H[0xCF] = function(cpu: any) -- IRET / IRETD
 	if v86Sensitive(cpu) then
 		return
 	end
-	if cpu:isProtected() and not cpu:isV86() and band(cpu.flags, NT) ~= 0 then
+	if C_isProtected(cpu) and not C_isV86(cpu) and band(cpu.flags, NT) ~= 0 then
 		-- Nested-task return: no frame is popped; the switch follows the
 		-- back-link stored at offset 0 of the current task's TSS.
-		const backLink = cpu:read16(cpu.trBase, true)
+		const backLink = C_read16(cpu, cpu.trBase, true)
 		cpu:taskSwitch(backLink, "iret")
 		return
 	end
 	const width = if cpu.operand32 then 4 else 2
-	const ip = if width == 4 then cpu:pop32() else cpu:pop16()
-	const csSel = band(if width == 4 then cpu:pop32() else cpu:pop16(), 0xFFFF)
-	local newFlags = if width == 4 then cpu:pop32() else cpu:pop16()
+	const ip = if width == 4 then C_pop32(cpu) else C_pop16(cpu)
+	const csSel = band(if width == 4 then C_pop32(cpu) else C_pop16(cpu), 0xFFFF)
+	local newFlags = if width == 4 then C_pop32(cpu) else C_pop16(cpu)
 	if cpu.traceEnabled then
-		const ssBase = cpu:baseOf("ss")
-		const sp = cpu:getSP()
+		const ssBase = C_baseOf(cpu, "ss")
+		const sp = C_getSP(cpu)
 		cpu.lastIret = {
 			ip = ip,
 			cs = csSel,
@@ -3288,61 +3422,61 @@ H[0xCF] = function(cpu: any) -- IRET / IRETD
 		-- A 16-bit IRET only replaces the low half of EFLAGS.
 		newFlags = bor(band(cpu.flags, 0xFFFF0000), band(newFlags, 0xFFFF))
 	end
-	const wasEnabled = cpu:getF(IFF)
+	const wasEnabled = C_getF(cpu, IFF)
 	const targetV86 = band(newFlags, VM) ~= 0
 	local outerSp, outerSs
 	local outerSegs: { number }? = nil
-	if targetV86 and cpu:cpl() == 0 then
+	if targetV86 and C_cpl(cpu) == 0 then
 		-- A V86 frame stores ESP, SS, ES, DS, FS and GS as 32-bit slots even
 		-- when the monitor's IRET is 32-bit. CS/SS are 16-bit selectors in the
 		-- low half of their slot.
 		if width == 4 then
-			outerSp = cpu:pop32()
-			outerSs = band(cpu:pop32(), 0xFFFF)
-			outerSegs = { cpu:pop32(), cpu:pop32(), cpu:pop32(), cpu:pop32() } -- ES DS FS GS
+			outerSp = C_pop32(cpu)
+			outerSs = band(C_pop32(cpu), 0xFFFF)
+			outerSegs = { C_pop32(cpu), C_pop32(cpu), C_pop32(cpu), C_pop32(cpu) } -- ES DS FS GS
 		else
-			outerSp = cpu:pop16()
-			outerSs = band(cpu:pop16(), 0xFFFF)
-			outerSegs = { cpu:pop16(), cpu:pop16(), cpu:pop16(), cpu:pop16() }
+			outerSp = C_pop16(cpu)
+			outerSs = band(C_pop16(cpu), 0xFFFF)
+			outerSegs = { C_pop16(cpu), C_pop16(cpu), C_pop16(cpu), C_pop16(cpu) }
 		end
-	elseif cpu:isProtected() and not cpu:isV86() and band(csSel, 3) > cpu:cpl() then
-		outerSp = cpu:popValue(width)
-		outerSs = band(if width == 4 then cpu:pop32() else cpu:pop16(), 0xFFFF)
+	elseif C_isProtected(cpu) and not C_isV86(cpu) and band(csSel, 3) > C_cpl(cpu) then
+		outerSp = C_popValue(cpu, width)
+		outerSs = band(if width == 4 then C_pop32(cpu) else C_pop16(cpu), 0xFFFF)
 	end
 	cpu.flags = bor(band(privilegedFlags(cpu, newFlags), cpu.flagMask), cpu.fixedFlags)
 	cpu.ip = ip
-	cpu:loadSeg("cs", csSel)
+	C_loadSeg(cpu, "cs", csSel)
 	if outerSegs then
-		cpu:loadSeg("es", outerSegs[1])
-		cpu:loadSeg("ds", outerSegs[2])
-		cpu:loadSeg("fs", outerSegs[3])
-		cpu:loadSeg("gs", outerSegs[4])
+		C_loadSeg(cpu, "es", outerSegs[1])
+		C_loadSeg(cpu, "ds", outerSegs[2])
+		C_loadSeg(cpu, "fs", outerSegs[3])
+		C_loadSeg(cpu, "gs", outerSegs[4])
 	end
 	if outerSs then
-		cpu:loadSeg("ss", outerSs)
+		C_loadSeg(cpu, "ss", outerSs)
 		if width == 4 then
-			cpu:wr32(4, outerSp :: number) -- IRETD loads all of ESP (see RETF)
+			C_wr32(cpu, 4, outerSp :: number) -- IRETD loads all of ESP (see RETF)
 		else
-			cpu:setSP(outerSp :: number)
+			C_setSP(cpu, outerSp :: number)
 		end
 	end
-	if not wasEnabled and cpu:getF(IFF) then
+	if not wasEnabled and C_getF(cpu, IFF) then
 		cpu.irqDelay = 1 -- interrupt shadow after IRET
 	end
 end
 
 -- group 2: shifts/rotates
 local function group2(cpu: any, w: boolean, useCL: boolean)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	const width = if not w then 8 elseif cpu.operand32 then 32 else 16
-	const v = if w then cpu:readRM(e) else cpu:readRM8(e)
-	const cnt = useCL and cpu:rb(1) or 1
+	const v = if w then C_readRM(cpu, e) else C_readRM8(cpu, e)
+	const cnt = useCL and C_rb(cpu, 1) or 1
 	const res = doShift(cpu, e.reg, v, cnt, width)
 	if cnt > 0 then
 		if w then
-			cpu:writeRM(e, res)
+			C_writeRM(cpu, e, res)
 		else
-			cpu:writeRM8(e, res)
+			C_writeRM8(cpu, e, res)
 		end
 	end
 end
@@ -3363,16 +3497,16 @@ end
 -- r/m,imm8. Windows 3.0 real-mode code uses these even though an 8086 decodes
 -- C0/C1 as the undocumented RET/RET imm16 aliases.
 local function group2Imm(cpu: any, w: boolean)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	const width = if not w then 8 elseif cpu.operand32 then 32 else 16
-	const v = if w then cpu:readRM(e) else cpu:readRM8(e)
-	const cnt = cpu:fetch8()
+	const v = if w then C_readRM(cpu, e) else C_readRM8(cpu, e)
+	const cnt = C_fetch8(cpu)
 	const res = doShift(cpu, e.reg, v, cnt, width)
 	if cnt > 0 then
 		if w then
-			cpu:writeRM(e, res)
+			C_writeRM(cpu, e, res)
 		else
-			cpu:writeRM8(e, res)
+			C_writeRM8(cpu, e, res)
 		end
 	end
 end
@@ -3384,37 +3518,37 @@ H[0xC1] = function(cpu: any)
 end
 
 H[0xD4] = function(cpu: any) -- AAM imm
-	local base = cpu:fetch8()
+	local base = C_fetch8(cpu)
 	if base == 0 then
 		cpu:fault(0)
 		return
 	end
-	local al = cpu:rb(0)
-	cpu:wb(4, math.floor(al / base))
-	cpu:wb(0, al % base)
-	cpu:setSZP(cpu:rb(0), false)
+	local al = C_rb(cpu, 0)
+	C_wb(cpu, 4, math.floor(al / base))
+	C_wb(cpu, 0, al % base)
+	C_setSZP(cpu, C_rb(cpu, 0), false)
 end
 H[0xD5] = function(cpu: any) -- AAD imm
-	local base = cpu:fetch8()
-	local al = band(cpu:rb(0) + cpu:rb(4) * base, 0xFF)
-	cpu:wb(0, al)
-	cpu:wb(4, 0)
-	cpu:setSZP(al, false)
+	local base = C_fetch8(cpu)
+	local al = band(C_rb(cpu, 0) + C_rb(cpu, 4) * base, 0xFF)
+	C_wb(cpu, 0, al)
+	C_wb(cpu, 4, 0)
+	C_setSZP(cpu, al, false)
 end
 H[0xD6] = function(cpu: any)
-	cpu:wb(0, cpu:getF(CF) and 0xFF or 0)
+	C_wb(cpu, 0, C_getF(cpu, CF) and 0xFF or 0)
 end -- SALC
 H[0xD7] = function(cpu: any) -- XLAT
 	-- The address size picks BX or EBX (32-bit code uses EBX + AL).
 	const off = if cpu.address32
-		then band(cpu:rr32(3) + cpu:rb(0), 0xFFFFFFFF)
-		else band(cpu.r[4] + cpu:rb(0), 0xFFFF)
-	cpu:wb(0, cpu:read8(cpu:linear(cpu.osegReg or "ds", off, 1)))
+		then band(C_rr32(cpu, 3) + C_rb(cpu, 0), 0xFFFFFFFF)
+		else band(cpu.r[4] + C_rb(cpu, 0), 0xFFFF)
+	C_wb(cpu, 0, C_read8(cpu, C_linear(cpu, cpu.osegReg or "ds", off, 1)))
 end
 
 for i = 0, 7 do
 	H[0xD8 + i] = function(cpu: any)
-		const e = cpu:modrm()
+		const e = C_modrm(cpu)
 		if not cpu.fpu then
 			return
 		end
@@ -3427,28 +3561,28 @@ for i = 0, 7 do
 end
 
 local function loopCommon(cpu: any, mode: number)
-	local d = cpu:fetch8()
+	local d = C_fetch8(cpu)
 	if d >= 0x80 then
 		d -= 0x100
 	end
 	const mask = if cpu.address32 then 0xFFFFFFFF else 0xFFFF
-	const old = if cpu.address32 then cpu:rr32(1) else cpu:rr(1)
+	const old = if cpu.address32 then C_rr32(cpu, 1) else C_rr(cpu, 1)
 	const cx = band(old - 1, mask)
 	if cpu.address32 then
-		cpu:wr32(1, cx)
+		C_wr32(cpu, 1, cx)
 	else
-		cpu:wr(1, cx)
+		C_wr(cpu, 1, cx)
 	end
 	local take
 	if mode == 0 then
-		take = cx ~= 0 and not cpu:getF(ZF)
+		take = cx ~= 0 and not C_getF(cpu, ZF)
 	elseif mode == 1 then
-		take = cx ~= 0 and cpu:getF(ZF)
+		take = cx ~= 0 and C_getF(cpu, ZF)
 	else
 		take = cx ~= 0
 	end
 	if take then
-		cpu.ip = band(cpu.ip + d, cpu:ipMask())
+		cpu.ip = band(cpu.ip + d, C_ipMask(cpu))
 	end
 end
 H[0xE0] = function(cpu: any)
@@ -3461,13 +3595,13 @@ H[0xE2] = function(cpu: any)
 	loopCommon(cpu, 2)
 end
 H[0xE3] = function(cpu: any)
-	local d = cpu:fetch8()
+	local d = C_fetch8(cpu)
 	if d >= 0x80 then
 		d -= 0x100
 	end
-	const cx = if cpu.address32 then cpu:rr32(1) else cpu:rr(1)
+	const cx = if cpu.address32 then C_rr32(cpu, 1) else C_rr(cpu, 1)
 	if cx == 0 then
-		cpu.ip = band(cpu.ip + d, cpu:ipMask())
+		cpu.ip = band(cpu.ip + d, C_ipMask(cpu))
 	end
 end
 
@@ -3475,20 +3609,20 @@ end
 -- protected mode, CPL <= IOPL is sufficient; otherwise the 32-bit TSS I/O
 -- permission bitmap decides, with a missing/oversized bitmap denying access.
 local function ioAllowed(cpu: any, port: number, width: number): boolean
-	if not cpu:isProtected() then
+	if not C_isProtected(cpu) then
 		return true
 	end
 	const iopl = band(rshift(cpu.flags, 12), 3)
-	if cpu:isV86() then
+	if C_isV86(cpu) then
 		-- V86 ignores IOPL for IN/OUT: the permission bitmap is always consulted,
 		-- which is how the Win9x VMM traps and virtualizes device ports.
-	elseif cpu:cpl() <= iopl then
+	elseif C_cpl(cpu) <= iopl then
 		return true
 	end
 	if not cpu.tr32 or cpu.trLimit < 0x67 then
 		return false
 	end
-	const mapBase = cpu:read16(cpu.trBase + 0x66, true)
+	const mapBase = C_read16(cpu, cpu.trBase + 0x66, true)
 	if mapBase >= cpu.trLimit then
 		return false
 	end
@@ -3498,7 +3632,7 @@ local function ioAllowed(cpu: any, port: number, width: number): boolean
 		if byteOffset > cpu.trLimit then
 			return false
 		end
-		const mapByte = cpu:read8(cpu.trBase + byteOffset, true)
+		const mapByte = C_read8(cpu, cpu.trBase + byteOffset, true)
 		if band(mapByte, lshift(1, band(currentPort, 7))) ~= 0 then
 			return false
 		end
@@ -3565,93 +3699,93 @@ local function ioOut(cpu: any, port: number, width: number, value: number)
 end
 
 H[0xE4] = function(cpu: any)
-	local p = cpu:fetch8()
-	cpu:wb(0, ioIn(cpu, p, 1))
+	local p = C_fetch8(cpu)
+	C_wb(cpu, 0, ioIn(cpu, p, 1))
 end
 H[0xE5] = function(cpu: any)
-	local p = cpu:fetch8()
+	local p = C_fetch8(cpu)
 	const width = if cpu.operand32 then 4 else 2
 	if width == 4 then
-		cpu:wr32(0, ioIn(cpu, p, 4))
+		C_wr32(cpu, 0, ioIn(cpu, p, 4))
 	else
-		cpu:wr(0, ioIn(cpu, p, 2))
+		C_wr(cpu, 0, ioIn(cpu, p, 2))
 	end
 end
 H[0xE6] = function(cpu: any)
-	local p = cpu:fetch8()
-	ioOut(cpu, p, 1, cpu:rb(0))
+	local p = C_fetch8(cpu)
+	ioOut(cpu, p, 1, C_rb(cpu, 0))
 end
 H[0xE7] = function(cpu: any)
-	local p = cpu:fetch8()
+	local p = C_fetch8(cpu)
 	if cpu.operand32 then
-		ioOut(cpu, p, 4, cpu:rr32(0))
+		ioOut(cpu, p, 4, C_rr32(cpu, 0))
 	else
-		ioOut(cpu, p, 2, cpu:rr(0))
+		ioOut(cpu, p, 2, C_rr(cpu, 0))
 	end
 end
 
 H[0xE8] = function(cpu: any) -- CALL rel16/32
 	if cpu.operand32 then
-		const d = sign32(cpu:fetch32())
-		const target = band(cpu.ip + d, cpu:ipMask())
+		const d = sign32(C_fetch32(cpu))
+		const target = band(cpu.ip + d, C_ipMask(cpu))
 		checkNearTarget(cpu, target)
-		cpu:push32(cpu.ip)
+		C_push32(cpu, cpu.ip)
 		cpu.ip = target
 	else
-		const d = cpu:fetch16()
-		const target = band(cpu.ip + sign16(d), cpu:ipMask())
+		const d = C_fetch16(cpu)
+		const target = band(cpu.ip + sign16(d), C_ipMask(cpu))
 		checkNearTarget(cpu, target)
-		cpu:push16(cpu.ip)
+		C_push16(cpu, cpu.ip)
 		cpu.ip = target
 	end
 end
 H[0xE9] = function(cpu: any) -- JMP rel16/32
 	local target
 	if cpu.operand32 then
-		const d = sign32(cpu:fetch32())
-		target = band(cpu.ip + d, cpu:ipMask())
+		const d = sign32(C_fetch32(cpu))
+		target = band(cpu.ip + d, C_ipMask(cpu))
 	else
-		const d = cpu:fetch16()
-		target = band(cpu.ip + sign16(d), cpu:ipMask())
+		const d = C_fetch16(cpu)
+		target = band(cpu.ip + sign16(d), C_ipMask(cpu))
 	end
 	checkNearTarget(cpu, target)
 	cpu.ip = target
 end
 H[0xEA] = function(cpu: any)
-	const ip = if cpu.operand32 then cpu:fetch32() else cpu:fetch16()
-	const cs = cpu:fetch16()
+	const ip = if cpu.operand32 then C_fetch32(cpu) else C_fetch16(cpu)
+	const cs = C_fetch16(cpu)
 	cpu:farCall(cs, ip, false)
 end
 H[0xEB] = function(cpu: any)
-	local d = cpu:fetch8()
+	local d = C_fetch8(cpu)
 	if d >= 0x80 then
 		d -= 0x100
 	end
-	const target = band(cpu.ip + d, cpu:ipMask())
+	const target = band(cpu.ip + d, C_ipMask(cpu))
 	checkNearTarget(cpu, target)
 	cpu.ip = target
 end
 
 H[0xEC] = function(cpu: any)
-	cpu:wb(0, ioIn(cpu, cpu.r[3], 1))
+	C_wb(cpu, 0, ioIn(cpu, cpu.r[3], 1))
 end
 H[0xED] = function(cpu: any)
 	const p = cpu.r[3]
 	if cpu.operand32 then
-		cpu:wr32(0, ioIn(cpu, p, 4))
+		C_wr32(cpu, 0, ioIn(cpu, p, 4))
 	else
-		cpu:wr(0, ioIn(cpu, p, 2))
+		C_wr(cpu, 0, ioIn(cpu, p, 2))
 	end
 end
 H[0xEE] = function(cpu: any)
-	ioOut(cpu, cpu.r[3], 1, cpu:rb(0))
+	ioOut(cpu, cpu.r[3], 1, C_rb(cpu, 0))
 end
 H[0xEF] = function(cpu: any)
 	const p = cpu.r[3]
 	if cpu.operand32 then
-		ioOut(cpu, p, 4, cpu:rr32(0))
+		ioOut(cpu, p, 4, C_rr32(cpu, 0))
 	else
-		ioOut(cpu, p, 2, cpu:rr(0))
+		ioOut(cpu, p, 2, C_rr(cpu, 0))
 	end
 end
 
@@ -3710,32 +3844,32 @@ local function div64by32(hi: number, lo: number, divisor: number): (number, numb
 end
 
 local function group3(cpu: any, w: boolean)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	const op = e.reg
 	const width = if not w then 8 elseif cpu.operand32 then 32 else 16
 	const readOperand = function(): number
 		if width == 32 then
-			return cpu:readRM32(e)
+			return C_readRM32(cpu, e)
 		elseif width == 16 then
-			return cpu:readRM16(e)
+			return C_readRM16(cpu, e)
 		end
-		return cpu:readRM8(e)
+		return C_readRM8(cpu, e)
 	end
 	const writeOperand = function(value: number)
 		if width == 32 then
-			cpu:writeRM32(e, value)
+			C_writeRM32(cpu, e, value)
 		elseif width == 16 then
-			cpu:writeRM16(e, value)
+			C_writeRM16(cpu, e, value)
 		else
-			cpu:writeRM8(e, value)
+			C_writeRM8(cpu, e, value)
 		end
 	end
 	if op == 0 or op == 1 then
 		const a = readOperand()
 		const b = if width == 32
-			then cpu:fetch32()
-			elseif width == 16 then cpu:fetch16()
-			else cpu:fetch8()
+			then C_fetch32(cpu)
+			elseif width == 16 then C_fetch16(cpu)
+			else C_fetch8(cpu)
 		doALU(cpu, 4, a, b, width)
 	elseif op == 2 then
 		writeOperand(
@@ -3748,83 +3882,83 @@ local function group3(cpu: any, w: boolean)
 		writeOperand(doALU(cpu, 5, 0, readOperand(), width))
 	elseif op == 4 then
 		if width == 32 then
-			const lo, hi = mul32(cpu:rr32(0), cpu:readRM32(e))
-			cpu:wr32(0, lo)
-			cpu:wr32(2, hi)
-			cpu:setbits(bor(CF, OFLG), hi ~= 0)
+			const lo, hi = mul32(C_rr32(cpu, 0), C_readRM32(cpu, e))
+			C_wr32(cpu, 0, lo)
+			C_wr32(cpu, 2, hi)
+			C_setbits(cpu, bor(CF, OFLG), hi ~= 0)
 		elseif width == 16 then
-			const prod = cpu:rr(0) * cpu:readRM16(e)
-			cpu:wr(0, band(prod, 0xFFFF))
-			cpu:wr(2, band(rshift(prod, 16), 0xFFFF))
-			cpu:setbits(bor(CF, OFLG), prod > 0xFFFF)
+			const prod = C_rr(cpu, 0) * C_readRM16(cpu, e)
+			C_wr(cpu, 0, band(prod, 0xFFFF))
+			C_wr(cpu, 2, band(rshift(prod, 16), 0xFFFF))
+			C_setbits(cpu, bor(CF, OFLG), prod > 0xFFFF)
 		else
-			const prod = cpu:rb(0) * cpu:readRM8(e)
-			cpu:wr(0, band(prod, 0xFFFF))
-			cpu:setbits(bor(CF, OFLG), prod > 0xFF)
+			const prod = C_rb(cpu, 0) * C_readRM8(cpu, e)
+			C_wr(cpu, 0, band(prod, 0xFFFF))
+			C_setbits(cpu, bor(CF, OFLG), prod > 0xFF)
 		end
 	elseif op == 5 then
 		if width == 32 then
-			const a = sign32(cpu:rr32(0))
-			const b = sign32(cpu:readRM32(e))
+			const a = sign32(C_rr32(cpu, 0))
+			const b = sign32(C_readRM32(cpu, e))
 			const negative = (a < 0) ~= (b < 0)
 			local lo, hi = mul32(math.abs(a), math.abs(b))
 			if negative then
 				lo, hi = negate64(lo, hi)
 			end
-			cpu:wr32(0, lo)
-			cpu:wr32(2, hi)
+			C_wr32(cpu, 0, lo)
+			C_wr32(cpu, 2, hi)
 			const signExt = if band(lo, 0x80000000) ~= 0 then 0xFFFFFFFF else 0
-			cpu:setbits(bor(CF, OFLG), hi ~= signExt)
+			C_setbits(cpu, bor(CF, OFLG), hi ~= signExt)
 		elseif width == 16 then
-			const prod = sign16(cpu:rr(0)) * sign16(cpu:readRM16(e))
-			cpu:wr(0, band(prod, 0xFFFF))
-			cpu:wr(2, band(truncDiv(prod, 0x10000), 0xFFFF))
-			cpu:setbits(bor(CF, OFLG), prod < -0x8000 or prod > 0x7FFF)
+			const prod = sign16(C_rr(cpu, 0)) * sign16(C_readRM16(cpu, e))
+			C_wr(cpu, 0, band(prod, 0xFFFF))
+			C_wr(cpu, 2, band(truncDiv(prod, 0x10000), 0xFFFF))
+			C_setbits(cpu, bor(CF, OFLG), prod < -0x8000 or prod > 0x7FFF)
 		else
-			const prod = sign8(cpu:rb(0)) * sign8(cpu:readRM8(e))
-			cpu:wr(0, band(prod, 0xFFFF))
-			cpu:setbits(bor(CF, OFLG), prod < -0x80 or prod > 0x7F)
+			const prod = sign8(C_rb(cpu, 0)) * sign8(C_readRM8(cpu, e))
+			C_wr(cpu, 0, band(prod, 0xFFFF))
+			C_setbits(cpu, bor(CF, OFLG), prod < -0x80 or prod > 0x7F)
 		end
 	elseif op == 6 then
 		if width == 32 then
-			const dv = cpu:readRM32(e)
-			const hi = cpu:rr32(2)
-			const lo = cpu:rr32(0)
+			const dv = C_readRM32(cpu, e)
+			const hi = C_rr32(cpu, 2)
+			const lo = C_rr32(cpu, 0)
 			if dv == 0 or hi >= dv then
 				cpu:fault(0)
 				return
 			end
 			const q, rem = div64by32(hi, lo, dv)
-			cpu:wr32(0, q)
-			cpu:wr32(2, rem)
+			C_wr32(cpu, 0, q)
+			C_wr32(cpu, 2, rem)
 		elseif width == 16 then
-			const dv = cpu:readRM16(e)
-			const n = bor(lshift(cpu:rr(2), 16), cpu:rr(0))
+			const dv = C_readRM16(cpu, e)
+			const n = bor(lshift(C_rr(cpu, 2), 16), C_rr(cpu, 0))
 			if dv == 0 or n >= lshift(dv, 16) then
 				cpu:fault(0)
 				return
 			end
-			cpu:wr(0, math.floor(n / dv))
-			cpu:wr(2, n % dv)
+			C_wr(cpu, 0, math.floor(n / dv))
+			C_wr(cpu, 2, n % dv)
 		else
-			const dv = cpu:readRM8(e)
-			const n = cpu:rr(0)
+			const dv = C_readRM8(cpu, e)
+			const n = C_rr(cpu, 0)
 			if dv == 0 or n >= lshift(dv, 8) then
 				cpu:fault(0)
 				return
 			end
-			cpu:wb(0, math.floor(n / dv))
-			cpu:wb(4, n % dv)
+			C_wb(cpu, 0, math.floor(n / dv))
+			C_wb(cpu, 4, n % dv)
 		end
 	else
 		if width == 32 then
-			const dvSigned = sign32(cpu:readRM32(e))
+			const dvSigned = sign32(C_readRM32(cpu, e))
 			if dvSigned == 0 then
 				cpu:fault(0)
 				return
 			end
-			const nHi = cpu:rr32(2)
-			const nLo = cpu:rr32(0)
+			const nHi = C_rr32(cpu, 2)
+			const nLo = C_rr32(cpu, 0)
 			const negativeN = band(nHi, 0x80000000) ~= 0
 			const negativeD = dvSigned < 0
 			local magLo, magHi = nLo, nHi
@@ -3851,38 +3985,38 @@ local function group3(cpu: any, w: boolean)
 				cpu:fault(0)
 				return
 			end
-			cpu:wr32(0, q)
-			cpu:wr32(2, rem)
+			C_wr32(cpu, 0, q)
+			C_wr32(cpu, 2, rem)
 		elseif width == 16 then
-			const dv = sign16(cpu:readRM16(e))
+			const dv = sign16(C_readRM16(cpu, e))
 			if dv == 0 then
 				cpu:fault(0)
 				return
 			end
-			const n = sign32(bor(lshift(cpu:rr(2), 16), cpu:rr(0)))
+			const n = sign32(bor(lshift(C_rr(cpu, 2), 16), C_rr(cpu, 0)))
 			const q = truncDiv(n, dv)
 			const r = n - q * dv
 			if q < -0x8000 or q > 0x7FFF then
 				cpu:fault(0)
 				return
 			end
-			cpu:wr(0, band(q, 0xFFFF))
-			cpu:wr(2, band(r, 0xFFFF))
+			C_wr(cpu, 0, band(q, 0xFFFF))
+			C_wr(cpu, 2, band(r, 0xFFFF))
 		else
-			const dv = sign8(cpu:readRM8(e))
+			const dv = sign8(C_readRM8(cpu, e))
 			if dv == 0 then
 				cpu:fault(0)
 				return
 			end
-			const n = sign16(cpu:rr(0))
+			const n = sign16(C_rr(cpu, 0))
 			const q = truncDiv(n, dv)
 			const r = n - q * dv
 			if q < -0x80 or q > 0x7F then
 				cpu:fault(0)
 				return
 			end
-			cpu:wb(0, band(q, 0xFF))
-			cpu:wb(4, band(r, 0xFF))
+			C_wb(cpu, 0, band(q, 0xFF))
+			C_wb(cpu, 4, band(r, 0xFF))
 		end
 	end
 end
@@ -3894,29 +4028,29 @@ H[0xF7] = function(cpu: any)
 end
 
 H[0xF8] = function(cpu: any)
-	cpu:setbits(CF, false)
+	C_setbits(cpu, CF, false)
 end
 H[0xF9] = function(cpu: any)
-	cpu:setbits(CF, true)
+	C_setbits(cpu, CF, true)
 end
 H[0xFA] = function(cpu: any)
 	if ifChangeDenied(cpu) then
 		return
 	end
-	cpu:setbits(IFF, false)
+	C_setbits(cpu, IFF, false)
 end
 H[0xFB] = function(cpu: any)
 	if ifChangeDenied(cpu) then
 		return
 	end
-	cpu:setbits(IFF, true)
+	C_setbits(cpu, IFF, true)
 	cpu.irqDelay = 1 -- 8086 interrupt shadow after STI
 end
 H[0xFC] = function(cpu: any)
-	cpu:setbits(DFF, false)
+	C_setbits(cpu, DFF, false)
 end
 H[0xFD] = function(cpu: any)
-	cpu:setbits(DFF, true)
+	C_setbits(cpu, DFF, true)
 end
 
 -- An undefined encoding raises #UD. In protected mode and V86 it is delivered
@@ -3932,58 +4066,59 @@ local function invalidOpcode(cpu: any, message: string)
 end
 
 H[0xFE] = function(cpu: any)
-	local e = cpu:modrm()
-	local cf = cpu:getF(CF)
+	local e = C_modrm(cpu)
+	local cf = C_getF(cpu, CF)
 	local res
 	if e.reg == 0 then
-		res = doALU(cpu, 0, cpu:readRM8(e), 1, false)
+		res = doALU(cpu, 0, C_readRM8(cpu, e), 1, false)
 	elseif e.reg == 1 then
-		res = doALU(cpu, 5, cpu:readRM8(e), 1, false)
+		res = doALU(cpu, 5, C_readRM8(cpu, e), 1, false)
 	else
 		-- FE /2-7 are undefined: #UD in protected mode/V86 (see invalidOpcode).
 		invalidOpcode(cpu, ("bad FE /%d at %04X:%04X"):format(e.reg, cpu.cs, cpu.ip - 2))
 		return
 	end
-	cpu:writeRM8(e, res)
-	cpu:setbits(CF, cf)
+	C_writeRM8(cpu, e, res)
+	C_setbits(cpu, CF, cf)
 end
 H[0xFF] = function(cpu: any)
-	local e = cpu:modrm()
+	local e = C_modrm(cpu)
 	local reg = e.reg
 	const width = if cpu.operand32 then 4 else 2
 	if reg == 0 or reg == 1 then
-		const cf = cpu:getF(CF)
-		const res = doALU(cpu, reg == 0 and 0 or 5, cpu:readRM(e), 1, if width == 4 then 32 else 16)
-		cpu:writeRM(e, res)
-		cpu:setbits(CF, cf)
+		const cf = C_getF(cpu, CF)
+		const res =
+			doALU(cpu, reg == 0 and 0 or 5, C_readRM(cpu, e), 1, if width == 4 then 32 else 16)
+		C_writeRM(cpu, e, res)
+		C_setbits(cpu, CF, cf)
 	elseif reg == 2 then
-		const target = cpu:readRM(e)
+		const target = C_readRM(cpu, e)
 		checkNearTarget(cpu, target)
 		if width == 4 then
-			cpu:push32(cpu.ip)
+			C_push32(cpu, cpu.ip)
 		else
-			cpu:push16(cpu.ip)
+			C_push16(cpu, cpu.ip)
 		end
 		cpu.ip = target
 	elseif reg == 3 then
-		const addr = cpu:linear(e.seg :: string, e.off :: number, width + 2)
-		const ip = if width == 4 then cpu:read32(addr) else cpu:read16(addr)
-		const cs = cpu:read16(addr + width)
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, width + 2)
+		const ip = if width == 4 then C_read32(cpu, addr) else C_read16(cpu, addr)
+		const cs = C_read16(cpu, addr + width)
 		cpu:farCall(cs, ip, true)
 	elseif reg == 4 then
-		const target = cpu:readRM(e)
+		const target = C_readRM(cpu, e)
 		checkNearTarget(cpu, target)
 		cpu.ip = target
 	elseif reg == 5 then
-		const addr = cpu:linear(e.seg :: string, e.off :: number, width + 2)
-		const cs = cpu:read16(addr + width)
-		const ip = if width == 4 then cpu:read32(addr) else cpu:read16(addr)
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, width + 2)
+		const cs = C_read16(cpu, addr + width)
+		const ip = if width == 4 then C_read32(cpu, addr) else C_read16(cpu, addr)
 		cpu:farCall(cs, ip, false)
 	elseif reg == 6 then
 		if width == 4 then
-			cpu:push32(cpu:readRM32(e))
+			C_push32(cpu, C_readRM32(cpu, e))
 		else
-			cpu:push16(cpu:readRM16(e))
+			C_push16(cpu, C_readRM16(cpu, e))
 		end
 	else
 		invalidOpcode(cpu, ("bad FF /7 at %04X:%04X"):format(cpu.cs, cpu.ip - 2))
@@ -3997,47 +4132,47 @@ end
 -- guest, so implement the 80186 group-2 immediate forms instead.
 -- On 286+ C8/C9 are ENTER/LEAVE, so pick at runtime to keep 3.0a identical.
 local function enter(cpu: any)
-	const size = if cpu.operand32 then cpu:fetch16() else cpu:fetch16()
-	const nesting = band(cpu:fetch8(), 0x1F)
+	const size = if cpu.operand32 then C_fetch16(cpu) else C_fetch16(cpu)
+	const nesting = band(C_fetch8(cpu), 0x1F)
 	const width = if cpu.operand32 then 4 else 2
-	const mask = if cpu:stack32() then 0xFFFFFFFF else 0xFFFF
-	cpu:pushValue(cpu:rrw(5), width) -- BP
-	const frame = cpu:getSP()
+	const mask = if C_stack32(cpu) then 0xFFFFFFFF else 0xFFFF
+	C_pushValue(cpu, C_rrw(cpu, 5), width) -- BP
+	const frame = C_getSP(cpu)
 	if nesting > 0 then
-		local bp = cpu:rrw(5)
+		local bp = C_rrw(cpu, 5)
 		for _ = 1, nesting - 1 do
 			bp = band(bp - width, mask)
 			const value = if width == 4
-				then cpu:read32(cpu:linear("ss", bp, 4))
-				else cpu:read16(cpu:linear("ss", bp, 2))
-			cpu:pushValue(value, width)
+				then C_read32(cpu, C_linear(cpu, "ss", bp, 4))
+				else C_read16(cpu, C_linear(cpu, "ss", bp, 2))
+			C_pushValue(cpu, value, width)
 		end
-		cpu:pushValue(frame, width)
+		C_pushValue(cpu, frame, width)
 	end
-	cpu:wrw(5, frame)
-	cpu:setSP(band(cpu:getSP() - size, mask))
+	C_wrw(cpu, 5, frame)
+	C_setSP(cpu, band(C_getSP(cpu) - size, mask))
 end
 local function leave(cpu: any)
 	const width = if cpu.operand32 then 4 else 2
-	cpu:setSP(cpu:rrw(5))
-	cpu:wrw(5, cpu:popValue(width))
+	C_setSP(cpu, C_rrw(cpu, 5))
+	C_wrw(cpu, 5, C_popValue(cpu, width))
 end
 local function jccShort(cpu: any, index: number)
-	local d = cpu:fetch8()
+	local d = C_fetch8(cpu)
 	if d >= 0x80 then
 		d -= 0x100
 	end
 	if COND[index + 1](cpu.flags) then
-		cpu.ip = band(cpu.ip + d, cpu:ipMask())
+		cpu.ip = band(cpu.ip + d, C_ipMask(cpu))
 	end
 end
 H[0xC8] = function(cpu: any)
 	if cpu.level >= CPU_286 then
 		enter(cpu)
 	else
-		local n = cpu:fetch16()
-		cpu.ip = cpu:pop16()
-		cpu.cs = cpu:pop16()
+		local n = C_fetch16(cpu)
+		cpu.ip = C_pop16(cpu)
+		cpu.cs = C_pop16(cpu)
 		cpu.r[5] = band(cpu.r[5] + n, 0xFFFF)
 	end
 end
@@ -4045,61 +4180,61 @@ H[0xC9] = function(cpu: any)
 	if cpu.level >= CPU_286 then
 		leave(cpu)
 	else
-		cpu.ip = cpu:pop16()
-		cpu.cs = cpu:pop16()
+		cpu.ip = C_pop16(cpu)
+		cpu.cs = C_pop16(cpu)
 	end
 end
 
 -- 80186+ instructions that collide with the 8086 Jcc aliases at 60-6F.
 local function pusha(cpu: any)
 	const width = if cpu.operand32 then 4 else 2
-	const sp = cpu:rrw(4)
+	const sp = C_rrw(cpu, 4)
 	for _, i in ipairs({ 0, 1, 2, 3 }) do
-		cpu:pushValue(cpu:rrw(i), width)
+		C_pushValue(cpu, C_rrw(cpu, i), width)
 	end
-	cpu:pushValue(sp, width)
+	C_pushValue(cpu, sp, width)
 	for _, i in ipairs({ 5, 6, 7 }) do
-		cpu:pushValue(cpu:rrw(i), width)
+		C_pushValue(cpu, C_rrw(cpu, i), width)
 	end
 end
 local function popa(cpu: any)
 	const width = if cpu.operand32 then 4 else 2
 	for _, i in ipairs({ 7, 6, 5 }) do
-		cpu:wrw(i, cpu:popValue(width))
+		C_wrw(cpu, i, C_popValue(cpu, width))
 	end
-	cpu:popValue(width) -- discard saved SP
+	C_popValue(cpu, width) -- discard saved SP
 	for _, i in ipairs({ 3, 2, 1, 0 }) do
-		cpu:wrw(i, cpu:popValue(width))
+		C_wrw(cpu, i, C_popValue(cpu, width))
 	end
 end
 local function bound(cpu: any)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if e.mod == 3 then
 		error("BOUND with register operand")
 	end
-	const index = sign16(cpu:rr(e.reg))
-	const addr = cpu:linear(e.seg :: string, e.off :: number, 4)
-	const lower = sign16(cpu:read16(addr))
-	const upper = sign16(cpu:read16(addr + 2))
+	const index = sign16(C_rr(cpu, e.reg))
+	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
+	const lower = sign16(C_read16(cpu, addr))
+	const upper = sign16(C_read16(cpu, addr + 2))
 	if index < lower or index > upper then
 		cpu:fault(5)
 	end
 end
 local function imulImm(cpu: any, wide: boolean)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if cpu.operand32 then
-		const src = sign32(cpu:readRM32(e))
-		const imm = if wide then sign32(cpu:fetch32()) else sign8(cpu:fetch8())
+		const src = sign32(C_readRM32(cpu, e))
+		const imm = if wide then sign32(C_fetch32(cpu)) else sign8(C_fetch8(cpu))
 		const product = src * imm
-		cpu:wr32(e.reg, band(product, 0xFFFFFFFF))
-		cpu:setbits(bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
+		C_wr32(cpu, e.reg, band(product, 0xFFFFFFFF))
+		C_setbits(cpu, bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
 		return
 	end
-	const src = cpu:readRM16(e)
-	const imm = if wide then sign16(cpu:fetch16()) else sign8(cpu:fetch8())
+	const src = C_readRM16(cpu, e)
+	const imm = if wide then sign16(C_fetch16(cpu)) else sign8(C_fetch8(cpu))
 	const product = sign16(src) * imm
-	cpu:wr(e.reg, band(product, 0xFFFF))
-	cpu:setbits(bor(CF, OFLG), product < -0x8000 or product > 0x7FFF)
+	C_wr(cpu, e.reg, band(product, 0xFFFF))
+	C_setbits(cpu, bor(CF, OFLG), product < -0x8000 or product > 0x7FFF)
 end
 
 H[0x60] = function(cpu: any)
@@ -4130,26 +4265,26 @@ H[0x63] = function(cpu: any)
 		jccShort(cpu, 3)
 		return
 	end
-	if not cpu:isProtected() or cpu:isV86() then
+	if not C_isProtected(cpu) or C_isV86(cpu) then
 		cpu:fault(6, nil)
 		return
 	end
-	const e = cpu:modrm()
-	const dest = cpu:readRM16(e)
-	const src = cpu:rr(e.reg)
+	const e = C_modrm(cpu)
+	const dest = C_readRM16(cpu, e)
+	const src = C_rr(cpu, e.reg)
 	if band(dest, 3) < band(src, 3) then
-		cpu:writeRM16(e, bor(band(dest, 0xFFFC), band(src, 3)))
-		cpu:setbits(ZF, true)
+		C_writeRM16(cpu, e, bor(band(dest, 0xFFFC), band(src, 3)))
+		C_setbits(cpu, ZF, true)
 	else
-		cpu:setbits(ZF, false)
+		C_setbits(cpu, ZF, false)
 	end
 end
 H[0x68] = function(cpu: any)
 	if cpu.level >= CPU_286 then
 		if cpu.operand32 then
-			cpu:push32(cpu:fetch32())
+			C_push32(cpu, C_fetch32(cpu))
 		else
-			cpu:push16(cpu:fetch16())
+			C_push16(cpu, C_fetch16(cpu))
 		end
 	else
 		jccShort(cpu, 8)
@@ -4165,9 +4300,9 @@ end
 H[0x6A] = function(cpu: any)
 	if cpu.level >= CPU_286 then
 		if cpu.operand32 then
-			cpu:push32(band(sign8(cpu:fetch8()), 0xFFFFFFFF))
+			C_push32(cpu, band(sign8(C_fetch8(cpu)), 0xFFFFFFFF))
 		else
-			cpu:push16(band(sign8(cpu:fetch8()), 0xFFFF))
+			C_push16(cpu, band(sign8(C_fetch8(cpu)), 0xFFFF))
 		end
 	else
 		jccShort(cpu, 10)
@@ -4183,60 +4318,60 @@ end
 
 local function ioString(cpu: any, wide: boolean, input: boolean)
 	const size = if wide then (if cpu.operand32 then 4 else 2) else 1
-	const delta = if cpu:getF(DFF) then -size else size
+	const delta = if C_getF(cpu, DFF) then -size else size
 	const addrMask = if cpu.address32 then 0xFFFFFFFF else 0xFFFF
 	const port = cpu.r[3]
 	local count = 1
 	if cpu.rep then
-		count = if cpu.address32 then cpu:rr32(1) else cpu:rr(1)
+		count = if cpu.address32 then C_rr32(cpu, 1) else C_rr(cpu, 1)
 		if count == 0 then
 			return
 		end
 	end
 	if input and size >= 1 then
-		cpu.lastIoStringDest = if cpu.address32 then cpu:rr32(7) else cpu:rr(7)
+		cpu.lastIoStringDest = if cpu.address32 then C_rr32(cpu, 7) else C_rr(cpu, 7)
 		cpu.lastIoStringCount = count
 		cpu.lastIoStringPort = port
 	end
 	for _ = 1, count do
-		const di = if cpu.address32 then cpu:rr32(7) else cpu:rr(7)
-		const si = if cpu.address32 then cpu:rr32(6) else cpu:rr(6)
+		const di = if cpu.address32 then C_rr32(cpu, 7) else C_rr(cpu, 7)
+		const si = if cpu.address32 then C_rr32(cpu, 6) else C_rr(cpu, 6)
 		if input then
-			const dst = cpu:linear("es", di, size)
+			const dst = C_linear(cpu, "es", di, size)
 			if size == 4 then
-				cpu:write32(dst, ioIn(cpu, port, 4))
+				C_write32(cpu, dst, ioIn(cpu, port, 4))
 			elseif size == 2 then
-				cpu:write16(dst, ioIn(cpu, port, 2))
+				C_write16(cpu, dst, ioIn(cpu, port, 2))
 			else
-				cpu:write8(dst, ioIn(cpu, port, 1))
+				C_write8(cpu, dst, ioIn(cpu, port, 1))
 			end
 			const next = band(di + delta, addrMask)
 			if cpu.address32 then
-				cpu:wr32(7, next)
+				C_wr32(cpu, 7, next)
 			else
-				cpu:wr(7, next)
+				C_wr(cpu, 7, next)
 			end
 		else
-			const src = cpu:linear(cpu.osegReg or "ds", si, size)
+			const src = C_linear(cpu, cpu.osegReg or "ds", si, size)
 			if size == 4 then
-				ioOut(cpu, port, 4, cpu:read32(src))
+				ioOut(cpu, port, 4, C_read32(cpu, src))
 			elseif size == 2 then
-				ioOut(cpu, port, 2, cpu:read16(src))
+				ioOut(cpu, port, 2, C_read16(cpu, src))
 			else
-				ioOut(cpu, port, 1, cpu:read8(src))
+				ioOut(cpu, port, 1, C_read8(cpu, src))
 			end
 			const next = band(si + delta, addrMask)
 			if cpu.address32 then
-				cpu:wr32(6, next)
+				C_wr32(cpu, 6, next)
 			else
-				cpu:wr(6, next)
+				C_wr(cpu, 6, next)
 			end
 		end
 		if cpu.rep then
 			if cpu.address32 then
-				cpu:wr32(1, band(cpu:rr32(1) - 1, 0xFFFFFFFF))
+				C_wr32(cpu, 1, band(C_rr32(cpu, 1) - 1, 0xFFFFFFFF))
 			else
-				cpu:wr(1, band(cpu:rr(1) - 1, 0xFFFF))
+				C_wr(cpu, 1, band(C_rr(cpu, 1) - 1, 0xFFFF))
 			end
 		end
 	end
@@ -4278,13 +4413,13 @@ local function loadTable(cpu: any, e: ModRM, which: string)
 	if e.mod == 3 then
 		error("LGDT/LIDT with register operand")
 	end
-	const addr = cpu:linear(e.seg :: string, e.off :: number, 6)
-	const limit = cpu:read16(addr)
+	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
+	const limit = C_read16(cpu, addr)
 	local base
 	if cpu.operand32 then
-		base = bor(cpu:read16(addr + 2), lshift(cpu:read16(addr + 4), 16))
+		base = bor(C_read16(cpu, addr + 2), lshift(C_read16(cpu, addr + 4), 16))
 	else
-		base = bor(cpu:read16(addr + 2), lshift(cpu:read8(addr + 4), 16))
+		base = bor(C_read16(cpu, addr + 2), lshift(C_read8(cpu, addr + 4), 16))
 	end
 	if which == "gdt" then
 		cpu.gdtr = { base = base, limit = limit }
@@ -4306,7 +4441,7 @@ local function loadTable(cpu: any, e: ModRM, which: string)
 			-- once the compact table is live, keep it (real mode ignores IDTR).
 			if cpu.idtr.limit ~= 0x3F then
 				const compactBase = cpu.idtr.base + 0x470
-				const compactAccess = cpu:read8(compactBase + 3 * 8 + 5)
+				const compactAccess = C_read8(cpu, compactBase + 3 * 8 + 5)
 				const compactType = band(compactAccess, 0x1F)
 				if
 					compactType == 0x06
@@ -4315,11 +4450,11 @@ local function loadTable(cpu: any, e: ModRM, which: string)
 					or compactType == 0x0F
 				then
 					const gate = compactBase + 3 * 8
-					cpu:write16(gate, 0x0C63) -- real switch helper at 0078:0C63
-					cpu:write16(gate + 2, 0x0078)
-					cpu:write8(gate + 4, 0)
-					cpu:write8(gate + 5, bor(band(compactAccess, 0x60), 0x86))
-					cpu:write16(gate + 6, 0)
+					C_write16(cpu, gate, 0x0C63) -- real switch helper at 0078:0C63
+					C_write16(cpu, gate + 2, 0x0078)
+					C_write8(cpu, gate + 4, 0)
+					C_write8(cpu, gate + 5, bor(band(compactAccess, 0x60), 0x86))
+					C_write16(cpu, gate + 6, 0)
 					cpu.idtr = { base = compactBase, limit = 0x3F }
 				end
 			end
@@ -4333,26 +4468,26 @@ local function storeTable(cpu: any, e: ModRM, which: string)
 	if e.mod == 3 then
 		error("SGDT/SIDT with register operand")
 	end
-	const addr = cpu:linear(e.seg :: string, e.off :: number, 6)
+	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
 	const table = if which == "gdt" then cpu.gdtr else cpu.idtr
-	cpu:write16(addr, table.limit)
-	cpu:write16(addr + 2, band(table.base, 0xFFFF))
+	C_write16(cpu, addr, table.limit)
+	C_write16(cpu, addr + 2, band(table.base, 0xFFFF))
 	if cpu.operand32 then
-		cpu:write16(addr + 4, band(rshift(table.base, 16), 0xFFFF))
+		C_write16(cpu, addr + 4, band(rshift(table.base, 16), 0xFFFF))
 	else
-		cpu:write8(addr + 4, band(rshift(table.base, 16), 0xFF))
-		cpu:write8(addr + 5, 0)
+		C_write8(cpu, addr + 4, band(rshift(table.base, 16), 0xFF))
+		C_write8(cpu, addr + 5, 0)
 	end
 end
 
 local function larLsl(cpu: any, isLar: boolean)
-	const e = cpu:modrm()
-	const selector = cpu:readRM16(e)
+	const e = C_modrm(cpu)
+	const selector = C_readRM16(cpu, e)
 	const desc = readDescriptor(cpu, selector)
 	if not desc then
 		-- LAR/LSL report success with ZF=1 and leave the destination untouched;
 		-- ZF=0 means the selector/descriptor could not be read.
-		cpu:setbits(ZF, false)
+		C_setbits(cpu, ZF, false)
 		return
 	end
 	local value
@@ -4365,15 +4500,15 @@ local function larLsl(cpu: any, isLar: boolean)
 		value = desc.limit
 	end
 	if cpu.operand32 then
-		cpu:wr32(e.reg, value)
+		C_wr32(cpu, e.reg, value)
 	else
-		cpu:wr(e.reg, band(value, 0xFFFF))
+		C_wr(cpu, e.reg, band(value, 0xFFFF))
 	end
-	cpu:setbits(ZF, true)
+	C_setbits(cpu, ZF, true)
 end
 
 local function movControl(cpu: any, op: number)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if e.mod ~= 3 then
 		error("MOV CR/DR with memory operand")
 	end
@@ -4391,11 +4526,11 @@ local function movControl(cpu: any, op: number)
 			value = cpu.dr[e.reg] or 0
 		end
 		-- MOV from CRn/DRn always moves the full 32-bit register, with or without 0x66.
-		cpu:wr32(e.rm, value :: number)
+		C_wr32(cpu, e.rm, value :: number)
 	else
 		-- MOV to CRn/DRn reads the full 32-bit register regardless of operand size
 		-- (WIN.COM writes CR0 = 805B0001h from real mode with no 0x66 prefix).
-		local value = cpu:rr32(e.rm)
+		local value = C_rr32(cpu, e.rm)
 		if op == 0x22 then
 			if e.reg == 0 then
 				if cpu.fpu then
@@ -4421,29 +4556,29 @@ local function movControl(cpu: any, op: number)
 end
 
 local function movExtend(cpu: any, fromBits: number, signed: boolean)
-	const e = cpu:modrm()
-	const raw = if fromBits == 8 then cpu:readRM8(e) else cpu:readRM16(e)
+	const e = C_modrm(cpu)
+	const raw = if fromBits == 8 then C_readRM8(cpu, e) else C_readRM16(cpu, e)
 	local value = raw
 	if signed then
 		value = if fromBits == 8 then sign8(raw) else sign16(raw)
 	end
 	if cpu.operand32 then
-		cpu:wr32(e.reg, band(value, 0xFFFFFFFF))
+		C_wr32(cpu, e.reg, band(value, 0xFFFFFFFF))
 	else
-		cpu:wr(e.reg, band(value, 0xFFFF))
+		C_wr(cpu, e.reg, band(value, 0xFFFF))
 	end
 end
 
 local function bitScan(cpu: any, reverse: boolean)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	const width = if cpu.operand32 then 32 else 16
 	const mask = if width == 32 then 0xFFFFFFFF else 0xFFFF
-	const value = band(if width == 32 then cpu:readRM32(e) else cpu:readRM16(e), mask)
+	const value = band(if width == 32 then C_readRM32(cpu, e) else C_readRM16(cpu, e), mask)
 	if value == 0 then
-		cpu:setbits(ZF, true)
+		C_setbits(cpu, ZF, true)
 		return
 	end
-	cpu:setbits(ZF, false)
+	C_setbits(cpu, ZF, false)
 	local index = 0
 	if reverse then
 		for bit = width - 1, 0, -1 do
@@ -4461,22 +4596,22 @@ local function bitScan(cpu: any, reverse: boolean)
 		end
 	end
 	if width == 32 then
-		cpu:wr32(e.reg, index)
+		C_wr32(cpu, e.reg, index)
 	else
-		cpu:wr(e.reg, index)
+		C_wr(cpu, e.reg, index)
 	end
 end
 
 local function bitTest(cpu: any, operation: number, immediate: boolean?)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	const width = if cpu.operand32 then 32 else 16
 	local op = operation
 	local index
 	if immediate then -- 0F BA /4../7 r/m,imm8
 		op = e.reg - 4
-		index = band(cpu:fetch8(), width - 1)
+		index = band(C_fetch8(cpu), width - 1)
 	else
-		const raw = if width == 32 then cpu:rr32(e.reg) else cpu:rr(e.reg)
+		const raw = if width == 32 then C_rr32(cpu, e.reg) else C_rr(cpu, e.reg)
 		index = band(raw, width - 1)
 		if e.mod ~= 3 then
 			-- Register bit offsets reach past the operand: the signed offset
@@ -4488,9 +4623,9 @@ local function bitTest(cpu: any, operation: number, immediate: boolean?)
 			e.off = band((e.off :: number) + disp, mask)
 		end
 	end
-	const value = if width == 32 then cpu:readRM32(e) else cpu:readRM16(e)
+	const value = if width == 32 then C_readRM32(cpu, e) else C_readRM16(cpu, e)
 	const bit = band(rshift(value, index), 1)
-	cpu:setbits(CF, bit ~= 0)
+	C_setbits(cpu, CF, bit ~= 0)
 	if op == 0 then
 		return
 	end
@@ -4503,9 +4638,9 @@ local function bitTest(cpu: any, operation: number, immediate: boolean?)
 		updated = bxor(value, lshift(1, index))
 	end
 	if width == 32 then
-		cpu:writeRM32(e, updated)
+		C_writeRM32(cpu, e, updated)
 	else
-		cpu:writeRM16(e, band(updated, 0xFFFF))
+		C_writeRM16(cpu, e, band(updated, 0xFFFF))
 	end
 end
 
@@ -4513,36 +4648,36 @@ end
 -- set ZF from that compare; on ZF store the source register into r/m, else
 -- load r/m into the accumulator. The compare flags come from the ALU.
 local function cmpXchg(cpu: any, width: number)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	local acc, dest
 	if width == 8 then
-		acc = cpu:rb(0)
-		dest = cpu:readRM8(e)
+		acc = C_rb(cpu, 0)
+		dest = C_readRM8(cpu, e)
 		doALU(cpu, 7, acc, dest, 8)
 	elseif cpu.operand32 then
-		acc = cpu:rr32(0)
-		dest = cpu:readRM32(e)
+		acc = C_rr32(cpu, 0)
+		dest = C_readRM32(cpu, e)
 		doALU(cpu, 7, acc, dest, 32)
 	else
-		acc = cpu:rr(0)
-		dest = cpu:readRM16(e)
+		acc = C_rr(cpu, 0)
+		dest = C_readRM16(cpu, e)
 		doALU(cpu, 7, acc, dest, 16)
 	end
-	if cpu:getF(ZF) then
+	if C_getF(cpu, ZF) then
 		if width == 8 then
-			cpu:writeRM8(e, cpu:rb(e.reg))
+			C_writeRM8(cpu, e, C_rb(cpu, e.reg))
 		elseif cpu.operand32 then
-			cpu:writeRM32(e, cpu:rr32(e.reg))
+			C_writeRM32(cpu, e, C_rr32(cpu, e.reg))
 		else
-			cpu:writeRM16(e, cpu:rr(e.reg))
+			C_writeRM16(cpu, e, C_rr(cpu, e.reg))
 		end
 	else
 		if width == 8 then
-			cpu:wb(0, dest)
+			C_wb(cpu, 0, dest)
 		elseif cpu.operand32 then
-			cpu:wr32(0, dest)
+			C_wr32(cpu, 0, dest)
 		else
-			cpu:wr(0, dest)
+			C_wr(cpu, 0, dest)
 		end
 	end
 end
@@ -4551,13 +4686,13 @@ local H0F: { [number]: (cpu: any) -> () } = {}
 
 -- 00: SLDT/STR/LLDT/LTR/VERR/VERW
 H0F[0x00] = function(cpu: any)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if e.reg == 0 then
-		cpu:writeRM16(e, cpu.ldtr)
+		C_writeRM16(cpu, e, cpu.ldtr)
 	elseif e.reg == 1 then
-		cpu:writeRM16(e, cpu.tr)
+		C_writeRM16(cpu, e, cpu.tr)
 	elseif e.reg == 2 or e.reg == 3 then
-		const selector = cpu:readRM16(e)
+		const selector = C_readRM16(cpu, e)
 		if e.reg == 2 and selector == 0 then
 			-- LLDT with a null selector is legal and invalidates LDTR.
 			cpu.ldtr = 0
@@ -4592,13 +4727,13 @@ H0F[0x00] = function(cpu: any)
 			const addr = if band(selector, 4) ~= 0
 				then cpu.ldtrBase + band(selector, 0xFFF8)
 				else cpu.gdtr.base + band(selector, 0xFFF8)
-			cpu:write8(addr + 5, bor(desc.access, 2))
+			C_write8(cpu, addr + 5, bor(desc.access, 2))
 		end
 	elseif e.reg == 4 or e.reg == 5 then
 		-- VERR/VERW: set ZF when the selector denotes a readable (reg 4) or
 		-- writable data (reg 5) segment reachable at CPL/RPL. These never
 		-- fault on the selector; a null/invalid selector just clears ZF.
-		const selector = cpu:readRM16(e)
+		const selector = C_readRM16(cpu, e)
 		local ok = false
 		if selector ~= 0 then
 			const desc = readDescriptor(cpu, selector)
@@ -4621,7 +4756,7 @@ H0F[0x00] = function(cpu: any)
 				end
 			end
 		end
-		cpu:setbits(ZF, ok)
+		C_setbits(cpu, ZF, ok)
 	else
 		error("bad 0F 00 /" .. e.reg)
 	end
@@ -4629,7 +4764,7 @@ end
 
 -- 01: SGDT/SIDT/LGDT/LIDT/SMSW/LMSW/INVLPG
 H0F[0x01] = function(cpu: any)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	const reg = e.reg
 	if reg == 0 then
 		storeTable(cpu, e, "gdt")
@@ -4642,15 +4777,19 @@ H0F[0x01] = function(cpu: any)
 	elseif reg == 4 then
 		if e.mod == 3 then
 			if cpu.operand32 then
-				cpu:wr32(e.rm, cpu.cr0)
+				C_wr32(cpu, e.rm, cpu.cr0)
 			else
-				cpu:wr(e.rm, band(cpu.cr0, 0xFFFF))
+				C_wr(cpu, e.rm, band(cpu.cr0, 0xFFFF))
 			end
 		else
-			cpu:write16(cpu:linear(e.seg :: string, e.off :: number, 2), band(cpu.cr0, 0xFFFF))
+			C_write16(
+				cpu,
+				C_linear(cpu, e.seg :: string, e.off :: number, 2),
+				band(cpu.cr0, 0xFFFF)
+			)
 		end
 	elseif reg == 6 then
-		const value = cpu:readRM16(e)
+		const value = C_readRM16(cpu, e)
 		-- LMSW loads only PE/MP/EM/TS and cannot clear PE.
 		local nextCr0 = bor(band(cpu.cr0, bnot(0x0F)), band(value, 0x0F), band(cpu.cr0, CR0_PE))
 		if band(cpu.cr0, CR0_PG) ~= band(nextCr0, CR0_PG) then
@@ -4662,7 +4801,7 @@ H0F[0x01] = function(cpu: any)
 		-- INVLPG drops one cached translation. The register form (mod==3) is
 		-- #UD on real hardware; keep the old lenient no-op for it.
 		if e.mod ~= 3 then
-			cpu:flushTlbPage(cpu:linear(e.seg :: string, e.off :: number, 1))
+			cpu:flushTlbPage(C_linear(cpu, e.seg :: string, e.off :: number, 1))
 		end
 	else
 		error("bad 0F 01 /" .. reg)
@@ -4708,47 +4847,47 @@ end
 
 H0F[0xA0] = function(cpu: any)
 	if cpu.operand32 then
-		cpu:push32(cpu.fs)
+		C_push32(cpu, cpu.fs)
 	else
-		cpu:push16(cpu.fs)
+		C_push16(cpu, cpu.fs)
 	end
 end
 H0F[0xA1] = function(cpu: any)
-	cpu:loadSeg("fs", if cpu.operand32 then cpu:pop32() else cpu:pop16())
+	C_loadSeg(cpu, "fs", if cpu.operand32 then C_pop32(cpu) else C_pop16(cpu))
 end
 H0F[0xA8] = function(cpu: any)
 	if cpu.operand32 then
-		cpu:push32(cpu.gs)
+		C_push32(cpu, cpu.gs)
 	else
-		cpu:push16(cpu.gs)
+		C_push16(cpu, cpu.gs)
 	end
 end
 H0F[0xA9] = function(cpu: any)
-	cpu:loadSeg("gs", if cpu.operand32 then cpu:pop32() else cpu:pop16())
+	C_loadSeg(cpu, "gs", if cpu.operand32 then C_pop32(cpu) else C_pop16(cpu))
 end
 
 local function loadFarSeg(cpu: any, e: ModRM, reg: string)
 	const width = if cpu.operand32 then 6 else 4
-	const addr = cpu:linear(e.seg :: string, e.off :: number, width)
+	const addr = C_linear(cpu, e.seg :: string, e.off :: number, width)
 	if cpu.operand32 then
-		cpu:loadSeg(reg, cpu:read16(addr + 4))
-		cpu:wr32(e.reg, cpu:read32(addr))
+		C_loadSeg(cpu, reg, C_read16(cpu, addr + 4))
+		C_wr32(cpu, e.reg, C_read32(cpu, addr))
 	else
-		cpu:loadSeg(reg, cpu:read16(addr + 2))
-		cpu:wr(e.reg, cpu:read16(addr))
+		C_loadSeg(cpu, reg, C_read16(cpu, addr + 2))
+		C_wr(cpu, e.reg, C_read16(cpu, addr))
 	end
 	if reg == "ss" then
 		cpu.irqDelay = 1 -- LSS also inhibits interrupts for one instruction
 	end
 end
 H0F[0xB2] = function(cpu: any)
-	loadFarSeg(cpu, cpu:modrm(), "ss")
+	loadFarSeg(cpu, C_modrm(cpu), "ss")
 end
 H0F[0xB4] = function(cpu: any)
-	loadFarSeg(cpu, cpu:modrm(), "fs")
+	loadFarSeg(cpu, C_modrm(cpu), "fs")
 end
 H0F[0xB5] = function(cpu: any)
-	loadFarSeg(cpu, cpu:modrm(), "gs")
+	loadFarSeg(cpu, C_modrm(cpu), "gs")
 end
 
 H0F[0xB6] = function(cpu: any)
@@ -4774,17 +4913,17 @@ for index = 0, 15 do
 	H0F[0x80 + index] = function(cpu: any)
 		local delta
 		if cpu.operand32 then
-			delta = sign32(cpu:fetch32())
+			delta = sign32(C_fetch32(cpu))
 		else
-			delta = sign16(cpu:fetch16())
+			delta = sign16(C_fetch16(cpu))
 		end
 		if COND[index + 1](cpu.flags) then
-			cpu.ip = band(cpu.ip + delta, cpu:ipMask())
+			cpu.ip = band(cpu.ip + delta, C_ipMask(cpu))
 		end
 	end
 	H0F[0x90 + index] = function(cpu: any)
-		const e = cpu:modrm()
-		cpu:writeRM8(e, if COND[index + 1](cpu.flags) then 1 else 0)
+		const e = C_modrm(cpu)
+		C_writeRM8(cpu, e, if COND[index + 1](cpu.flags) then 1 else 0)
 	end
 end
 
@@ -4816,7 +4955,7 @@ end
 -- newer toolchains' multi-byte NOPs run on this 486-class CPU).
 for nop = 0x18, 0x1F do
 	H0F[nop] = function(cpu: any)
-		cpu:modrm()
+		C_modrm(cpu)
 	end
 end
 
@@ -4824,64 +4963,64 @@ H0F[0x0B] = function(cpu: any): ()
 	invalidOpcode(cpu, ("#UD: UD2 at %04X:%08X"):format(cpu.cs, cpu.ip))
 end
 H0F[0xA2] = function(cpu: any) -- CPUID
-	const leaf = cpu:rr32(0)
+	const leaf = C_rr32(cpu, 0)
 	if leaf == 0 then
-		cpu:wr32(0, 1)
-		cpu:wr32(3, 0x756E6547) -- "Genu"
-		cpu:wr32(2, 0x49656E69) -- "ineI"
-		cpu:wr32(1, 0x6C65746E) -- "ntel"
+		C_wr32(cpu, 0, 1)
+		C_wr32(cpu, 3, 0x756E6547) -- "Genu"
+		C_wr32(cpu, 2, 0x49656E69) -- "ineI"
+		C_wr32(cpu, 1, 0x6C65746E) -- "ntel"
 	elseif leaf == 1 then
-		cpu:wr32(0, 0x00000400) -- 486-class signature
-		cpu:wr32(3, 0)
-		cpu:wr32(1, 0)
+		C_wr32(cpu, 0, 0x00000400) -- 486-class signature
+		C_wr32(cpu, 3, 0)
+		C_wr32(cpu, 1, 0)
 		local edx = 0x00000010 -- TSC (RDTSC is implemented)
 		if cpu.fpu then
 			edx = bor(edx, 0x00000001) -- FPU present
 		end
-		cpu:wr32(2, edx)
+		C_wr32(cpu, 2, edx)
 	elseif leaf == 0x80000000 then
-		cpu:wr32(0, 0x80000000)
-		cpu:wr32(3, 0)
-		cpu:wr32(1, 0)
-		cpu:wr32(2, 0)
+		C_wr32(cpu, 0, 0x80000000)
+		C_wr32(cpu, 3, 0)
+		C_wr32(cpu, 1, 0)
+		C_wr32(cpu, 2, 0)
 	else
-		cpu:wr32(0, 0)
-		cpu:wr32(3, 0)
-		cpu:wr32(1, 0)
-		cpu:wr32(2, 0)
+		C_wr32(cpu, 0, 0)
+		C_wr32(cpu, 3, 0)
+		C_wr32(cpu, 1, 0)
+		C_wr32(cpu, 2, 0)
 	end
 end
 
 H0F[0x31] = function(cpu: any) -- RDTSC (monotonic instruction count)
-	cpu:wr32(0, band(cpu.tsc or 0, 0xFFFFFFFF))
-	cpu:wr32(2, band(rshift(cpu.tsc or 0, 32), 0xFFFFFFFF))
+	C_wr32(cpu, 0, band(cpu.tsc or 0, 0xFFFFFFFF))
+	C_wr32(cpu, 2, band(rshift(cpu.tsc or 0, 32), 0xFFFFFFFF))
 end
 
 H0F[0xAF] = function(cpu: any) -- IMUL r, r/m
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	if cpu.operand32 then
-		const a = sign32(cpu:rr32(e.reg))
-		const b = sign32(cpu:readRM32(e))
+		const a = sign32(C_rr32(cpu, e.reg))
+		const b = sign32(C_readRM32(cpu, e))
 		const product = a * b
-		cpu:wr32(e.reg, band(product, 0xFFFFFFFF))
-		cpu:setbits(bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
+		C_wr32(cpu, e.reg, band(product, 0xFFFFFFFF))
+		C_setbits(cpu, bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
 	else
-		const a = sign16(cpu:rr(e.reg))
-		const b = sign16(cpu:readRM16(e))
+		const a = sign16(C_rr(cpu, e.reg))
+		const b = sign16(C_readRM16(cpu, e))
 		const product = a * b
-		cpu:wr(e.reg, band(product, 0xFFFF))
-		cpu:setbits(bor(CF, OFLG), product < -0x8000 or product > 0x7FFF)
+		C_wr(cpu, e.reg, band(product, 0xFFFF))
+		C_setbits(cpu, bor(CF, OFLG), product < -0x8000 or product > 0x7FFF)
 	end
 end
 
 local function doubleShift(cpu: any, left: boolean, immediate: boolean)
-	const e = cpu:modrm()
+	const e = C_modrm(cpu)
 	const width = if cpu.operand32 then 32 else 16
 	const mask = if width == 32 then 0xFFFFFFFF else 0xFFFF
 	const bits = width
-	const count = if immediate then cpu:fetch8() else band(cpu:rb(1), 0x1F)
-	local dest = if width == 32 then cpu:readRM32(e) else cpu:readRM16(e)
-	const src = cpu:rrw(e.reg)
+	const count = if immediate then C_fetch8(cpu) else band(C_rb(cpu, 1), 0x1F)
+	local dest = if width == 32 then C_readRM32(cpu, e) else C_readRM16(cpu, e)
+	const src = C_rrw(cpu, e.reg)
 	const cnt = band(count, 0x1F)
 	if cnt == 0 then
 		return
@@ -4889,22 +5028,22 @@ local function doubleShift(cpu: any, left: boolean, immediate: boolean)
 	const old = dest
 	const shift = cnt % bits
 	if shift == 0 then
-		cpu:setbits(CF, band(dest, 1) ~= 0)
+		C_setbits(cpu, CF, band(dest, 1) ~= 0)
 		return
 	end
 	if left then
 		dest = band(bor(band(lshift(old, shift), mask), rshift(src, bits - shift)), mask)
-		cpu:setbits(CF, band(rshift(old, bits - shift), 1) ~= 0)
+		C_setbits(cpu, CF, band(rshift(old, bits - shift), 1) ~= 0)
 	else
 		dest = band(bor(rshift(old, shift), lshift(src, bits - shift)), mask)
-		cpu:setbits(CF, band(rshift(old, shift - 1), 1) ~= 0)
+		C_setbits(cpu, CF, band(rshift(old, shift - 1), 1) ~= 0)
 	end
 	if width == 32 then
-		cpu:writeRM32(e, dest)
+		C_writeRM32(cpu, e, dest)
 	else
-		cpu:writeRM16(e, dest)
+		C_writeRM16(cpu, e, dest)
 	end
-	cpu:setSZP(dest, width)
+	C_setSZP(cpu, dest, width)
 end
 H0F[0xA4] = function(cpu: any)
 	doubleShift(cpu, true, true)
@@ -4920,24 +5059,25 @@ H0F[0xAD] = function(cpu: any)
 end
 
 H0F[0xC0] = function(cpu: any)
-	const e = cpu:modrm()
-	const a = cpu:readRM8(e)
-	const b = cpu:rb(e.reg)
-	cpu:writeRM8(e, band(a + b, 0xFF))
-	cpu:wb(e.reg, a)
+	const e = C_modrm(cpu)
+	const a = C_readRM8(cpu, e)
+	const b = C_rb(cpu, e.reg)
+	C_writeRM8(cpu, e, band(a + b, 0xFF))
+	C_wb(cpu, e.reg, a)
 end
 H0F[0xC1] = function(cpu: any)
-	const e = cpu:modrm()
-	const a = cpu:readRM(e)
-	const b = cpu:rrw(e.reg)
-	cpu:writeRM(e, band(a + b, if cpu.operand32 then 0xFFFFFFFF else 0xFFFF))
-	cpu:wrw(e.reg, a)
+	const e = C_modrm(cpu)
+	const a = C_readRM(cpu, e)
+	const b = C_rrw(cpu, e.reg)
+	C_writeRM(cpu, e, band(a + b, if cpu.operand32 then 0xFFFFFFFF else 0xFFFF))
+	C_wrw(cpu, e.reg, a)
 end
 
 for index = 0, 7 do
 	H0F[0xC8 + index] = function(cpu: any)
-		const value = cpu:rr32(index)
-		cpu:wr32(
+		const value = C_rr32(cpu, index)
+		C_wr32(
+			cpu,
 			index,
 			bor(
 				lshift(band(value, 0xFF), 24),
@@ -4954,10 +5094,10 @@ H[0x0F] = function(cpu: any)
 		if cpu.config.popCS == false then
 			error("opcode 0F (POP CS) disabled; reserved for 386 two-byte escape")
 		end
-		cpu:loadSeg("cs", cpu:pop16())
+		C_loadSeg(cpu, "cs", C_pop16(cpu))
 		return
 	end
-	const op = cpu:fetch8()
+	const op = C_fetch8(cpu)
 	const h = H0F[op]
 	if not h then
 		-- Undefined 0F opcodes are #UD. With PE set the IDT may carry a real
@@ -5008,8 +5148,8 @@ function Cpu.interrupt(self: Cpu, n: number, errorCode: number?, software: boole
 	local lo = mem:read16(base)
 	local hi = mem:read16(base + 2)
 	if self.traceEnabled and software and n == 0x10 then
-		const ssBase = self:baseOf("ss")
-		const sp = self:getSP()
+		const ssBase = C_baseOf(self, "ss")
+		const sp = C_getSP(self)
 		self.lastSwInt = {
 			cs = self.cs,
 			ip = self.ip,
@@ -5035,8 +5175,8 @@ function Cpu.interrupt(self: Cpu, n: number, errorCode: number?, software: boole
 	if lo ~= 0 or hi ~= 0 then
 		const returnIP = if software then self.ip else (self.faultIP or self.ip)
 		if self.traceEnabled and n == 8 then
-			const ssBase = self:baseOf("ss")
-			const sp = self:getSP()
+			const ssBase = C_baseOf(self, "ss")
+			const sp = C_getSP(self)
 			self.lastIrqTrace = self:traceDump(512)
 			self.lastIrq = {
 				cs = self.cs,
@@ -5050,9 +5190,9 @@ function Cpu.interrupt(self: Cpu, n: number, errorCode: number?, software: boole
 				s3 = self.mem:read16(ssBase + band(sp + 6, 0xFFFF)),
 			}
 		end
-		self:push16(self.flags)
-		self:push16(self.cs)
-		self:push16(returnIP)
+		C_push16(self, self.flags)
+		C_push16(self, self.cs)
+		C_push16(self, returnIP)
 		self.flags = bor(band(self.flags, bnot(bor(TF, IFF))), ALWAYS)
 		self.ip = lo
 		self.cs = hi
@@ -5075,7 +5215,7 @@ function Cpu.interrupt(self: Cpu, n: number, errorCode: number?, software: boole
 		-- cleared bit into the frame makes the stub's IRET leave the whole
 		-- guest with interrupts disabled. This happens when a guest INT 2Fh
 		-- handler jumps into our stub, which then executes its own INT 9Ch.
-		const frame = band(self:baseOf("ss") + band(self.r[5] + 4, 0xFFFF), 0xFFFFF)
+		const frame = band(C_baseOf(self, "ss") + band(self.r[5] + 4, 0xFFFF), 0xFFFFF)
 		const previous = mem:read16(frame)
 		mem:write16(frame, bor(band(self.flags, bnot(IFF)), band(previous, IFF)))
 	end
@@ -5106,6 +5246,9 @@ function Cpu.executeStep(self: Cpu): number
 	end
 	self.opIP = self.ip
 	self.opCS = self.cs
+	-- Nothing an instruction does can remap its own code page before its last
+	-- operand byte is fetched, so the fetch window is validated once here.
+	self.fwOk = fetchWindowValid(self, self.ip, self.ip)
 	self.opSP = self.r[5]
 	self.opActive = true
 	self.faultIP = nil
@@ -5121,7 +5264,7 @@ function Cpu.executeStep(self: Cpu): number
 	self.address32 = self.baseAddress32
 	local op = 0
 	while true do
-		op = self:fetch8()
+		op = C_fetch8(self)
 		if not IS_PREFIX[op] then
 			break
 		end
@@ -5169,7 +5312,7 @@ function Cpu.executeStep(self: Cpu): number
 			("unimplemented opcode %02X at %04X:%08X"):format(
 				op,
 				self.cs,
-				band(self.ip - 1, self:ipMask())
+				band(self.ip - 1, C_ipMask(self))
 			)
 		)
 	end
@@ -5237,5 +5380,53 @@ function Cpu.dump(self: Cpu): { [string]: number }
 		flags = self.flags,
 	}
 end
+
+C_wr32 = Cpu.wr32
+C_setbits = Cpu.setbits
+C_read16 = Cpu.read16
+C_modrm = Cpu.modrm
+C_loadSeg = Cpu.loadSeg
+C_linear = Cpu.linear
+C_wr = Cpu.wr
+C_rr32 = Cpu.rr32
+C_rb = Cpu.rb
+C_fetch8 = Cpu.fetch8
+C_rr = Cpu.rr
+C_write16 = Cpu.write16
+C_wb = Cpu.wb
+C_getF = Cpu.getF
+C_read32 = Cpu.read32
+C_pop16 = Cpu.pop16
+C_fetch16 = Cpu.fetch16
+C_write32 = Cpu.write32
+C_pop32 = Cpu.pop32
+C_rrw = Cpu.rrw
+C_readRM16 = Cpu.readRM16
+C_read8 = Cpu.read8
+C_readRM8 = Cpu.readRM8
+C_pushValue = Cpu.pushValue
+C_getSP = Cpu.getSP
+C_fetch32 = Cpu.fetch32
+C_setSP = Cpu.setSP
+C_ipMask = Cpu.ipMask
+C_wrw = Cpu.wrw
+C_write8 = Cpu.write8
+C_push16 = Cpu.push16
+C_isProtected = Cpu.isProtected
+C_isV86 = Cpu.isV86
+C_writeRM8 = Cpu.writeRM8
+C_readRM32 = Cpu.readRM32
+C_readRM = Cpu.readRM
+C_writeRM16 = Cpu.writeRM16
+C_push32 = Cpu.push32
+C_stack32 = Cpu.stack32
+C_popValue = Cpu.popValue
+C_writeRM = Cpu.writeRM
+C_baseOf = Cpu.baseOf
+C_translatePage = Cpu.translatePage
+C_writeRM32 = Cpu.writeRM32
+C_setSZP = Cpu.setSZP
+C_cpl = Cpu.cpl
+C_pageFault = Cpu.pageFault
 
 return Cpu
