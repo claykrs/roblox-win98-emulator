@@ -1220,6 +1220,34 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				if not cpu.traceEnabled then
 					cpu:executeStep()
 					cpu.opActive = false
+					-- Burst: run on to just before the next device pass with only the
+					-- per-instruction checks that matter (IRQ, halt, exit, reset
+					-- vector). Each extra instruction is accounted exactly as a full
+					-- loop iteration would account it.
+					if self.booted and not self.atResetVector then
+						const master = if pic then pic.master else nil
+						while devPhase + 1 < DEVICE_BATCH and steps + 2 <= budget do
+							if
+								cpu.halted
+								or self.exitCode
+								or (cpu.ip == 0xFFF0 and cpu.cs == 0xF000)
+							then
+								break
+							end
+							steps += 1
+							devPhase += 1
+							if
+								master
+								and master.irr ~= 0
+								and band(cpu.flags, 0x200) ~= 0
+								and cpu.irqDelay == 0
+							then
+								self:deliverInterrupt()
+							end
+							cpu:executeStep()
+							cpu.opActive = false
+						end
+					end
 				else
 					cpu:step()
 				end

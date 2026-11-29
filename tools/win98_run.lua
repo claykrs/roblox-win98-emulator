@@ -908,6 +908,20 @@ if opts.benchParts then
 			mem:read8(0x1000)
 		end
 	end)
+	const execN = n * 4
+	local done = 0
+	local t0 = os.clock()
+	while done < execN do
+		pcall(function()
+			while done < execN do
+				done += 1
+				cpu:executeStep()
+				cpu.opActive = false
+			end
+		end)
+		cpu.aborting = false
+	end
+	print(("part %-12s %.3f us/call"):format("executeStep", (os.clock() - t0) / execN * 1e6))
 	print(("at %04X:%08X"):format(cs0, ip0))
 	process.exit(0)
 end

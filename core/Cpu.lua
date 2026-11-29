@@ -855,7 +855,17 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 	if self.aborting then
 		return
 	end
-	self.mem:write8(phys, value)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 0 < 0xA0000 or (phys >= 0x100000 and phys + 0 < mem.size))
+		and rawget(mem, "write8") == nil
+	then
+		buffer.writeu8(mem.buf, phys, band(value, 0xFF))
+	else
+		mem:write8(phys, value)
+	end
 	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
 		self:invalidatePageTableWrite(phys)
 	end
@@ -878,7 +888,17 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
-	self.mem:write16(phys, value)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 1 < 0xA0000 or (phys >= 0x100000 and phys + 1 < mem.size))
+		and rawget(mem, "write16") == nil
+	then
+		buffer.writeu16(mem.buf, phys, band(value, 0xFFFF))
+	else
+		mem:write16(phys, value)
+	end
 	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
 		self:invalidatePageTableWrite(phys)
 	end
@@ -901,7 +921,17 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
-	self.mem:write32(phys, value)
+	const mem = self.mem :: any
+	if
+		mem.a20
+		and mem.protectStart == nil
+		and (phys + 3 < 0xA0000 or (phys >= 0x100000 and phys + 3 < mem.size))
+		and rawget(mem, "write32") == nil
+	then
+		buffer.writeu32(mem.buf, phys, band(value, 0xFFFFFFFF))
+	else
+		mem:write32(phys, value)
+	end
 	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
 		self:invalidatePageTableWrite(phys)
 	end
