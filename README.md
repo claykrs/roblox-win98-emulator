@@ -95,9 +95,9 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | First boot after Setup | ✅ RunOnce steps, hardware wizards, Active Setup |
 | Windows 98 desktop | ✅ Explorer, taskbar, Start menu, Quick Launch, Welcome screen |
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
-| Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) and Intel 82371SB bus-master IDE installed |
+| Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
-| Roblox Studio | ✅ playtest boots SeaBIOS → El Torito CD → FreeDOS 1.3 installer, VGA text with the BIOS font, keyboard input through the shell (~130-190 fps UI) |
+| Roblox Studio | ✅ playtest boots SeaBIOS → El Torito CD → FreeDOS 1.3 installer, VGA text with the BIOS font, keyboard input through the shell (~130-190 fps UI); ~1.0M steps/s in Studio vs 0.89M under Lune on the same boot workload |
 | Speed | ~0.77M guest instructions/s headless on busy Win98 code (native codegen, code-page fetch window) — a Windows boot takes ~1 hour, a full install many hours |
 
 ## Quick start
