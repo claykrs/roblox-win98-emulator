@@ -937,4 +937,21 @@ T("no_tseng_segment_select_register", function(expect)
 	expect(vga:in8(0x3CD) == 0xFF, "3CD floats")
 end)
 
+T("text_mode_draws_glyphs_from_the_plane_2_font", function(expect)
+	-- The VGA BIOS loads the CP437 font into plane 2; box drawing (0xC9) must
+	-- come from there instead of the built-in ASCII fallback's '?'.
+	const vga = fresh()
+	expect(vga:setMode(0x03), "mode 3 rejected")
+	const plane = vga.planes[3]
+	buffer.writeu8(plane, 65 * 32 + 3, 0x18) -- an 'A' row: a font is loaded
+	for scan = 0, 15 do
+		buffer.writeu8(plane, 0xC9 * 32 + scan, if scan == 5 then 0xFF else 0x80)
+	end
+	vga:writeText(0, 0, string.char(0xC9), 0x0F)
+	const pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 640, 255, 255, 255, "left edge of the box glyph")
+	expectPixel(expect, pixels, 6, 5, 640, 255, 255, 255, "full row 5 of the box glyph")
+	expectPixel(expect, pixels, 6, 4, 640, 0, 0, 0, "row 4 is background")
+end)
+
 return TESTS

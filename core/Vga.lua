@@ -2228,6 +2228,24 @@ function Vga.renderText(self: Vga)
 		and (not cursorBlink or self.blinkPhase)
 	const cursorRow = if cursorVisible then math.floor(cursorOffset / TEXT_COLS) else -1
 	const cursorCol = if cursorVisible then cursorOffset % TEXT_COLS else -1
+	-- Glyphs come from the font the VGA BIOS loaded into plane 2 (32 bytes per
+	-- character, the full CP437 set), as on real hardware. Sequencer register 3
+	-- picks character maps A and B; attribute bit 3 selects A. Until a font is
+	-- loaded (plane 2 holds no 'A'), fall back to the built-in ASCII glyphs.
+	const fontPlane = self.planes[3]
+	const charMap = self.seq[3] or 0
+	local function mapBase(m: number): number
+		return if m < 4 then m * 0x4000 else (m - 4) * 0x4000 + 0x2000
+	end
+	const mapA = mapBase(bor(lshift(band(rshift(charMap, 5), 1), 2), band(rshift(charMap, 2), 3)))
+	const mapB = mapBase(bor(lshift(band(rshift(charMap, 4), 1), 2), band(charMap, 3)))
+	local planeFont = false
+	for scan = 0, TEXT_CELL_HEIGHT - 1 do
+		if buffer.readu8(fontPlane, mapA + 65 * 32 + scan) ~= 0 then
+			planeFont = true
+			break
+		end
+	end
 
 	for row = 0, TEXT_ROWS - 1 do
 		const sourceRow = band(start + row * TEXT_COLS * 2, 0x7FFF)
@@ -2242,6 +2260,25 @@ function Vga.renderText(self: Vga)
 			const blinking = blinkEnabled and band(attribute, 0x80) ~= 0
 			const backgroundOnly = blinking and not self.blinkPhase
 			const isCursor = cursorVisible and row == cursorRow and col == cursorCol
+			if planeFont then
+				const glyphBase = (if band(attribute, 0x08) ~= 0 then mapA else mapB) + code * 32
+				const column = (col * TEXT_CELL_WIDTH) * 4
+				for scan = 0, TEXT_CELL_HEIGHT - 1 do
+					const bits = buffer.readu8(fontPlane, glyphBase + scan)
+					const cursorOn = isCursor and scan >= cursorStart and scan <= cursorEnd
+					const rowBase = (row * TEXT_CELL_HEIGHT + scan) * width * 4 + column
+					for glyphCol = 0, 7 do
+						const set = band(bits, lshift(1, 7 - glyphCol)) ~= 0
+						const color = if cursorOn
+							then foreground
+							elseif backgroundOnly then background
+							elseif set then foreground
+							else background
+						buffer.writeu32(target, rowBase + glyphCol * 4, color)
+					end
+				end
+				continue
+			end
 			const glyph = FONT[code] or blank
 			for glyphRow = 0, 7 do
 				const bits = glyph[glyphRow]
