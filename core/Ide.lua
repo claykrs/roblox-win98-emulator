@@ -1372,6 +1372,14 @@ function Ide.in8(self: Ide, port: number): number
 	-- status as "nothing here" and skip the position; answering with a live
 	-- controller's 0x00/0x41 makes them probe phantom devices.
 	if not self.selected.present then
+		-- ATA: when device 1 is absent, device 0 answers its status (and
+		-- alternate status) with 00h, so BSY reads clear. Floating 0xFF here
+		-- made SeaBIOS wait out BSY after probing the empty slave and fail
+		-- "could not read the boot disk" on a hard disk with no CD-ROM slave.
+		const other = if self.selected == self.master then self.slave else self.master
+		if other.present and (port == self.base + 7 or port == self.altBase) then
+			return 0x00
+		end
 		return 0xFF
 	end
 	const offset = port - self.base

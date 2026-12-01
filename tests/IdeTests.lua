@@ -243,6 +243,19 @@ T("fetch_hook_fills_a_lazily_loaded_image_before_a_read", function(expect)
 	expect(buffer.readu8(sector, 0) == 0xA0, "read did not see the fetched data")
 end)
 
+T("absent_slave_status_reads_zero_when_master_present", function(expect)
+	-- ATA: device 0 answers status for a missing device 1 with 00h (BSY
+	-- clear). Floating 0xFF made SeaBIOS fail to boot a disk with no slave.
+	const ide = Ide.new({ hdd = makeHdd() })
+	ide:out8(0x1F6, 0xB0)
+	expect(ide:in8(0x1F7) == 0x00, string.format("status=%02X", ide:in8(0x1F7)))
+	expect(ide:in8(0x3F6) == 0x00, string.format("alt status=%02X", ide:in8(0x3F6)))
+	expect(ide:in8(0x1F2) == 0xFF, "other registers still float")
+	const empty = Ide.new({})
+	empty:out8(0x1F6, 0xB0)
+	expect(empty:in8(0x1F7) == 0xFF, "empty channel must float")
+end)
+
 -- Advance the write-commit delay until the device reports ready.
 local function settleWrite(ide)
 	for _ = 1, 400 do
@@ -910,11 +923,13 @@ T("ata_secondary_channel_and_irq15", function(expect)
 	expect(not m.ide2:takeIrq(), "secondary IRQ was not consumed by Machine.run")
 end)
 
-T("absent_drive_reports_abrt_without_irq", function(expect)
+T("absent_drive_command_does_not_run_or_interrupt", function(expect)
 	const ide = Ide.new({ hdd = makeHdd() })
 	selectDrive(ide, true)
 	ide:out8(0x1F7, 0xEC)
-	expect(band(ide:in8(0x1F7), 0x01) ~= 0, "absent drive did not report ABRT")
+	-- Device 0 answers for the missing device 1 with status 00h; the command
+	-- does not run (no DRQ, no data) and raises no IRQ.
+	expect(ide:in8(0x1F7) == 0x00, "absent drive status should read 00h")
 	expect(not ide.irqPending, "absent drive asserted the channel IRQ")
 end)
 
@@ -1652,9 +1667,10 @@ T("machine_secondary_channel_is_empty_bus", function(expect)
 	io.out8(0x177, 0xEC)
 	expect(io.in8(0x177) == 0xFF, "secondary IDENTIFY must not answer")
 	expect(not m.ide2.irqPending, "secondary probe must not raise IRQ15")
-	-- The primary slave (the CD) keeps its live response.
+	-- The primary slave position is empty but the master is present, so the
+	-- master answers the slave's status with 00h (BSY clear).
 	io.out8(0x1F6, 0xF0)
-	expect(band(io.in8(0x1F7), 0x40) ~= 0, "primary slave CD not ready")
+	expect(io.in8(0x1F7) == 0x00, "primary slave status should read 00h")
 end)
 
 return TESTS
