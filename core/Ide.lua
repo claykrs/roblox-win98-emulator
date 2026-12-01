@@ -131,6 +131,10 @@ export type Ide = typeof(setmetatable(
 		features: number,
 		atapiDma: boolean,
 		irqPending: boolean,
+		-- Optional host hook, called before a hard-disk read or write touches
+		-- drive.image (byte offset, length), so a host can fill a lazily
+		-- loaded image on demand (the Studio test streams it from localhost).
+		fetchHook: ((drive: any, offset: number, length: number) -> ())?,
 		lastError: number,
 		senseKey: number,
 		senseAsc: number,
@@ -434,6 +438,9 @@ end
 local function completeWrite(self: Ide, transfer: Transfer)
 	const drive = self.selected
 	if drive.kind == "hdd" and drive.image then
+		if self.fetchHook then
+			self.fetchHook(drive, transfer.lba * 512, transfer.length)
+		end
 		buffer.copy(drive.image, transfer.lba * 512, transfer.buffer, 0, transfer.length)
 		markDiskDirty(self, transfer.lba, math.floor(transfer.length / 512))
 	end
@@ -579,6 +586,9 @@ local function dmaRead(self: Ide, drive: Drive, lba: number, count: number)
 	self.bmStatus =
 		bor(band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))), BM_STATUS_ACTIVE)
 	const data = buffer.create(count * 512)
+	if self.fetchHook then
+		self.fetchHook(drive, lba * 512, count * 512)
+	end
 	buffer.copy(data, 0, image, lba * 512, count * 512)
 	dmaFinish(self, dmaBufferToGuest(self, data))
 end
@@ -595,6 +605,9 @@ local function dmaWrite(self: Ide, drive: Drive, lba: number, count: number)
 	if not dmaGuestToBuffer(self, data) then
 		dmaFinish(self, false)
 		return
+	end
+	if self.fetchHook then
+		self.fetchHook(drive, lba * 512, count * 512)
 	end
 	buffer.copy(image, lba * 512, data, 0, count * 512)
 	markDiskDirty(self, lba, count)
@@ -1170,6 +1183,9 @@ local function command(self: Ide, cmd: number)
 			return
 		end
 		const data = buffer.create(count * 512)
+		if self.fetchHook then
+			self.fetchHook(drive, self.lba * 512, count * 512)
+		end
 		buffer.copy(data, 0, image, self.lba * 512, count * 512)
 		beginRead(self, data)
 		self.irqPending = true

@@ -221,6 +221,28 @@ T("ata_identify_and_read", function(expect)
 	expect(buffer.readu8(sector, 15) == 0xAF, "sector tail")
 end)
 
+T("fetch_hook_fills_a_lazily_loaded_image_before_a_read", function(expect)
+	-- A host can start with a blank image and fill it on demand (the Studio
+	-- test streams the disk from localhost); the hook runs before the copy.
+	const hdd = makeHdd()
+	const blank = buffer.create(buffer.len(hdd))
+	const ide = Ide.new({ hdd = blank })
+	local seen = nil
+	ide.fetchHook = function(drive, offset, length)
+		seen = { offset, length }
+		buffer.copy(drive.image, offset, hdd, offset, length)
+	end
+	selectDrive(ide, false)
+	ide:out8(0x1F2, 1)
+	ide:out8(0x1F3, 63)
+	ide:out8(0x1F4, 0)
+	ide:out8(0x1F5, 0)
+	ide:out8(0x1F7, 0x20)
+	const sector = readBytes(ide, 512)
+	expect(seen and seen[1] == 63 * 512 and seen[2] == 512, "hook not called for the read")
+	expect(buffer.readu8(sector, 0) == 0xA0, "read did not see the fetched data")
+end)
+
 -- Advance the write-commit delay until the device reports ready.
 local function settleWrite(ide)
 	for _ = 1, 400 do
