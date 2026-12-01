@@ -12,6 +12,9 @@ Windows 98 SE from the original CD.**
 
 ![The Windows 98 SE desktop and Start menu running inside RVPC](docs/images/start-menu.png)
 
+![Windows 98 SE booted to its desktop inside Roblox Studio](docs/images/roblox-studio-win98.jpg)
+*The same machine inside Roblox Studio: Windows 98 cold-boots to the desktop in ~22 minutes, its disk streamed from localhost.*
+
 No host hypervisor, no native code, no DOS shortcuts: every instruction Windows
 runs is decoded and executed by a Luau interpreter. The same machine runs
 headless under [Lune](https://lune-org.github.io/docs) for testing and
@@ -97,7 +100,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
-| Roblox Studio | ✅ playtest boots SeaBIOS → El Torito CD → FreeDOS 1.3 installer, VGA text with the BIOS font, keyboard input through the shell (~130-190 fps UI); ~1.0M steps/s in Studio vs 0.89M under Lune on the same boot workload |
+| Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio (~1.4B steps in ~22 min, ~1M steps/s), its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
 | Speed | ~0.77M guest instructions/s headless on busy Win98 code (native codegen, code-page fetch window) — a Windows boot takes ~1 hour, a full install many hours |
 
 ## Quick start

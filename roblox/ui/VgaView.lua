@@ -199,7 +199,9 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			const regionWidth = rect.width
 			const regionHeight = rect.height
 			const regionBytes = regionWidth * regionHeight * 4
-			if not regionBuffer or regionCapacity < regionBytes then
+			-- WritePixelsBuffer wants exactly width*height*4 bytes, so a buffer
+			-- kept from a larger region cannot be reused for a smaller one.
+			if not regionBuffer or regionCapacity ~= regionBytes then
 				regionBuffer = buffer.create(regionBytes)
 				regionCapacity = regionBytes
 			end
