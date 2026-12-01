@@ -95,7 +95,9 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | First boot after Setup | ✅ RunOnce steps, hardware wizards, Active Setup |
 | Windows 98 desktop | ✅ Explorer, taskbar, Start menu, Quick Launch, Welcome screen |
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
-| Speed | ~0.5M guest instructions/s headless — a full install is many hours |
+| Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) and Intel 82371SB bus-master IDE installed |
+| Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
+| Speed | ~0.77M guest instructions/s headless on busy Win98 code (native codegen, code-page fetch window) — a Windows boot takes ~1 hour, a full install many hours |
 
 ## Quick start
 
