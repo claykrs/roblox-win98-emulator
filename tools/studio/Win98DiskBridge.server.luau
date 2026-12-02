@@ -9,6 +9,9 @@ const ReplicatedStorage = game:GetService("ReplicatedStorage")
 const HttpService = game:GetService("HttpService")
 const URL = "http://localhost:34990"
 
+-- The test place has no floor; without a character nothing falls or respawns.
+game:GetService("Players").CharacterAutoLoads = false
+
 const disk = Instance.new("RemoteFunction")
 disk.Name = "RvpcDisk"
 disk.OnServerInvoke = function(_player: Player, op: string, index: number?)

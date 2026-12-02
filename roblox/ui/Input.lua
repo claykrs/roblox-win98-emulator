@@ -247,7 +247,9 @@ function Input._onInput(self: any, input: InputObject, processed: boolean, down:
 	if input.UserInputType == Enum.UserInputType.Keyboard then
 		-- Always honour a release: if focus moves while a key is held, the
 		-- release can arrive marked processed and must still clear the make.
-		if processed and down then
+		-- Roblox marks Tab, Escape and others as processed even when no text box
+		-- wants them, so only a focused text box makes a press ours to skip.
+		if processed and down and UserInputService:GetFocusedTextBox() ~= nil then
 			return
 		end
 		const scancode = InputMap.scancode(input.KeyCode.Name)

@@ -45,8 +45,10 @@ See [status](#status) for what is left.
 > working desktop with mouse and keyboard under Lune, and boots to the desktop
 > inside Roblox Studio. What is left:
 >
-> - Verify the desktop, mouse (F8 capture) and keyboard in a Studio **Play**
->   session (the client already boots to the Windows logo at ~1.4M steps/s).
+> - Studio **Play** session: Windows 98 boots to the desktop and the keyboard
+>   and F8 capture are verified. Moving the pointer needs a real mouse (the
+>   automation tools can't send relative motion), so that is still to confirm;
+>   Tab and Escape now reach the guest (untested after the fix).
 > - Speed: a Windows boot still takes ~17–22 minutes in Studio. More
 >   interpreter work (block caching, fewer per-instruction checks) is the next lever.
 > - Display tops out at 640×480×16 with the stock driver; a VBE/Bochs display
@@ -116,7 +118,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio (~1.4B steps in ~22 min, ~1M steps/s), its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
-| Roblox Studio Play mode | 🟡 the client boots Windows 98 at ~1.4M steps/s with its disk streamed through a server script (`Win98DiskBridge`); reaches the boot logo, desktop and mouse/keyboard in Play not yet verified |
+| Roblox Studio Play mode | 🟡 the client boots Windows 98 to the desktop at ~1.4M steps/s with its disk streamed through a server script (`Win98DiskBridge`); keyboard and F8 mouse capture work, pointer motion still to confirm with a real mouse |
 | Speed | ~0.77M guest instructions/s headless on busy Win98 code (native codegen, code-page fetch window) — a Windows boot takes ~1 hour, a full install many hours |
 
 ## Quick start
