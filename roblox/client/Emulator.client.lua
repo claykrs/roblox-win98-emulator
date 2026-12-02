@@ -10,7 +10,18 @@ const Rvpc = require(ReplicatedStorage:WaitForChild("Rvpc"))
 const RvpcUi = require(ReplicatedStorage:WaitForChild("RvpcUi"))
 const Shell = require(script.Parent:WaitForChild("Shell"))
 
-const handle = Shell.start(Rvpc, RvpcUi)
+-- A place can tune the shell (timeBudget, maxStepsPerFrame, stepChunk) with a
+-- ModuleScript ReplicatedStorage.RvpcShellConfig that returns those options.
+local options = nil
+const configModule = ReplicatedStorage:FindFirstChild("RvpcShellConfig")
+if configModule and configModule:IsA("ModuleScript") then
+	const ok, value = pcall(require, configModule)
+	if ok and type(value) == "table" then
+		options = value
+	end
+end
+
+const handle = Shell.start(Rvpc, RvpcUi, options)
 
 if handle then
 	script.Destroying:Connect(function()

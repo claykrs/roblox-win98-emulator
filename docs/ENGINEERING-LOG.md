@@ -488,3 +488,8 @@ branch with natural lowercase messages.
 - **VgaView bug:** the packed dirty-region buffer only ever grew, so a smaller rectangle after a larger one went to `WritePixelsBuffer` with the wrong length and the view stopped drawing ("expects buffer length to equal size.X * size.Y * 4"). It is now sized exactly per region. Text mode always repaints the full frame, which is why the FreeDOS test never hit it.
 - First boot in Studio showed a one-off "New clock settings" (Daylight Saving) notice: the emulated RTC follows the host date, which moved since the last Lune boot.
 
+
+## Update (2026-12-02, Studio Play mode)
+- **The client shell boots Windows 98 in a Studio Play session** (`docs/images/roblox-studio-play.jpg`). HttpService only works on the server, so `tools/studio/Win98DiskBridge.server.luau` exposes a RemoteFunction `RvpcDisk` that proxies 256 KB block requests to `disk_serve.py` on 127.0.0.1; `tools/studio/Win98Boot.luau` is the client's `RvpcBoot` (lazy disk, `Ide.fetchHook`). A block fetch yields mid-instruction, so `run()` is wrapped with a busy guard and the shell's per-frame call returns 0 until the fetch resumes.
+- `tools/studio/mkplace.py win98|freedos` builds the local test places from `Rvpc.rbxmx`; the win98 place carries an `RvpcShellConfig` (30 ms budget per frame), which `Emulator.client.lua` now reads when present.
+- Measured ~1.3–1.4M steps/s in Play (vs ~1.0M in the Edit-mode loader), reaching the boot logo. Desktop, F8 mouse capture and keyboard in Play are the next check.
