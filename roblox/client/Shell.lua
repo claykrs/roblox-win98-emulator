@@ -248,6 +248,10 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 	if machine then
 		input:Bind(machine)
 	end
+	if view then
+		-- A left click on the screen captures the mouse for the guest.
+		input:SetScreen(view.Frame)
+	end
 	captureButton.Visible = machine ~= nil
 
 	local steps = 0
@@ -273,7 +277,9 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 		end
 		const mode = if machine then "running" else "diagnostic"
 		const bootSource = source or "no boot module"
-		const capture = if input.Captured then "mouse captured" else "F8 capture"
+		const capture = if input.Captured
+			then "mouse captured (F8 releases)"
+			else "click screen or F8 to capture"
 		return string.format(
 			"RVPC / 98 | %s | %s | %s steps | %s | %.0f fps | %s",
 			mode,

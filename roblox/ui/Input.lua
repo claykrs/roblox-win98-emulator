@@ -13,6 +13,13 @@
 -- Capture is opt-in: while captured the cursor is locked/hidden and relative
 -- motion is polled in Step(); releasing capture or losing window focus restores
 -- the cursor and sends button-up packets.
+--
+-- Buttons: Roblox marks a press over the shell's GUI as processed, so an
+-- uncaptured press is not the guest's. A left click on the bound screen
+-- (SetScreen) captures the mouse instead, as a VM window does, and that click
+-- is not forwarded. While captured every press and release goes to the guest,
+-- and Step() also polls the button state so a dropped event cannot leave the
+-- guest without a click or with a stuck button.
 
 const UserInputService = game:GetService("UserInputService")
 
@@ -34,6 +41,7 @@ const MOUSE_BUTTONS = {
 export type Options = {
 	enabled: boolean?,
 	captureMouse: boolean?,
+	clickToCapture: boolean?,
 	sensitivity: number?,
 	invertY: boolean?,
 	onCaptureChanged: ((captured: boolean) -> ())?,
@@ -46,6 +54,7 @@ export type Input = {
 	Bind: (self: Input, machine: any?) -> (),
 	SetEnabled: (self: Input, enabled: boolean) -> (),
 	SetCapture: (self: Input, captured: boolean) -> (),
+	SetScreen: (self: Input, screen: GuiObject?) -> (),
 	ToggleCapture: (self: Input) -> boolean,
 	Step: (self: Input) -> (),
 	ReleaseAll: (self: Input) -> (),
@@ -90,6 +99,16 @@ local function sendKey(machine: any, scancode: number, down: boolean)
 	end
 end
 
+local function polledButtons(): number
+	local mask = 0
+	for inputType, bit in MOUSE_BUTTONS do
+		if UserInputService:IsMouseButtonPressed(inputType) then
+			mask = bit32.bor(mask, bit)
+		end
+	end
+	return mask
+end
+
 function Input.new(options: Options?): Input
 	const cfg = options or {}
 	const self = setmetatable({}, Input) :: any
@@ -100,6 +119,9 @@ function Input.new(options: Options?): Input
 	self.Sensitivity = cfg.sensitivity or 1
 	self.InvertY = cfg.invertY ~= false
 	self.OnCaptureChanged = cfg.onCaptureChanged
+	self.ClickToCapture = cfg.clickToCapture ~= false
+	self.Screen = nil
+	self._polled = 0
 	self._pressed = {}
 	self._buttons = 0
 	self._accX = 0
@@ -181,6 +203,8 @@ function Input.SetCapture(self: Input, captured: boolean)
 		end
 		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
 		UserInputService.MouseIconEnabled = false
+		-- Buttons already held (the click that captured) are not the guest's.
+		self._polled = polledButtons()
 	else
 		UserInputService.MouseBehavior = self._savedBehavior
 		UserInputService.MouseIconEnabled = self._savedIcon
@@ -192,6 +216,10 @@ function Input.SetCapture(self: Input, captured: boolean)
 	end
 end
 
+function Input.SetScreen(self: Input, screen: GuiObject?)
+	self.Screen = screen
+end
+
 function Input.ToggleCapture(self: Input): boolean
 	self:SetCapture(not self.Captured)
 	return self.Captured
@@ -200,6 +228,14 @@ end
 function Input.Step(self: Input)
 	if not self.Captured or not self.Enabled or self._destroyed or not self.Machine then
 		return
+	end
+	-- Reconcile with the real button state: only a change since the last poll
+	-- counts, so a press and release that both arrived as events this frame
+	-- are not undone, and a held capturing click is not replayed.
+	const polled = polledButtons()
+	if polled ~= self._polled then
+		self._polled = polled
+		self:_setButtons(polled)
 	end
 	const delta = UserInputService:GetMouseDelta()
 	if self._skipMouse > 0 then
@@ -258,21 +294,48 @@ function Input._onInput(self: any, input: InputObject, processed: boolean, down:
 		end
 		return
 	end
-	-- A press over UI belongs to the UI, but a release must still clear a guest
-	-- button that went down over the screen.
-	-- While captured the cursor is locked over the shell's full-screen GUI, so
-	-- every press arrives processed; the guest owns the mouse then.
-	if processed and down and not self.Captured then
+	const mask = MOUSE_BUTTONS[input.UserInputType]
+	if not mask then
 		return
 	end
-	const mask = MOUSE_BUTTONS[input.UserInputType]
-	if mask then
-		if down then
-			self:_setButtons(bit32.bor(self._buttons, mask))
-		else
-			self:_setButtons(bit32.band(self._buttons, bit32.bnot(mask)))
+	if down and not self.Captured then
+		-- A left click on the emulator screen captures the mouse (and is not
+		-- forwarded: the host and guest pointers are not lined up yet).
+		if
+			self.ClickToCapture
+			and mask == BUTTON_LEFT
+			and self.Machine
+			and self:_overScreen(input.Position)
+		then
+			self:SetCapture(true)
+			return
+		end
+		-- Otherwise a press over UI belongs to the UI.
+		if processed then
+			return
 		end
 	end
+	-- While captured the cursor is locked over the shell's full-screen GUI, so
+	-- every press arrives processed; the guest owns the mouse then. A release
+	-- is always honoured so a guest button never sticks.
+	if down then
+		self:_setButtons(bit32.bor(self._buttons, mask))
+	else
+		self:_setButtons(bit32.band(self._buttons, bit32.bnot(mask)))
+	end
+end
+
+function Input._overScreen(self: any, position: Vector3): boolean
+	const screen = self.Screen
+	if not screen or not screen.Parent or not screen.Visible then
+		return false
+	end
+	const topLeft = screen.AbsolutePosition
+	const size = screen.AbsoluteSize
+	return position.X >= topLeft.X
+		and position.Y >= topLeft.Y
+		and position.X < topLeft.X + size.X
+		and position.Y < topLeft.Y + size.Y
 end
 
 function Input._key(self: any, scancode: number, down: boolean)
