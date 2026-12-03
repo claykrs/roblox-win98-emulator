@@ -179,31 +179,116 @@ local function skippable(vt: string): boolean
 	return vt == "function" or vt == "thread" or vt == "userdata" or vt == "vector"
 end
 
+-- Shared references: a table can be reachable from more than one field (the
+-- IDE's `selected` is its master or its slave). Each table and buffer gets one
+-- canonical path, the first in a key-sorted walk; it is diffed only there, and
+-- every other field that holds it is recorded as an alias ("A" op) unless the
+-- fresh machine already aliases the same table. Diffing the alias in place
+-- instead wrote the slave's state over the master when the slave was selected.
+type Canon = { [any]: { path: { any }, key: string } }
+
+local function keyLess(a: any, b: any): boolean
+	const ta, tb = typeof(a), typeof(b)
+	if ta ~= tb then
+		return ta < tb
+	end
+	if ta == "number" then
+		return a < b
+	end
+	return tostring(a) < tostring(b)
+end
+
+local function pathKey(path: { any }): string
+	const parts = table.create(#path)
+	for i, key in path do
+		parts[i] = typeof(key) .. ":" .. tostring(key)
+	end
+	return table.concat(parts, "\x1F")
+end
+
+-- `prefer` (the reference machine's canonical paths) is walked first, so a
+-- live table takes the place the fresh machine gives it (ide.slave), not
+-- whichever alias sorts first (ide.selected).
+local function canonicalize(root: any, prefer: { [string]: boolean }?): Canon
+	const canon: Canon = { [root] = { path = {}, key = "" } }
+	const path: { any } = {}
+	local function visit(t: any, onlyPreferred: boolean, seen: { [any]: boolean })
+		seen[t] = true
+		const keys = {}
+		for k, v in t do
+			const kt = typeof(k)
+			const vt = typeof(v)
+			if
+				(kt == "string" or kt == "number" or kt == "boolean")
+				and (vt == "table" or vt == "buffer")
+			then
+				keys[#keys + 1] = k
+			end
+		end
+		table.sort(keys, keyLess)
+		for _, k in keys do
+			const v = t[k]
+			path[#path + 1] = k
+			const key = pathKey(path)
+			if not onlyPreferred or (prefer :: any)[key] then
+				if not canon[v] then
+					canon[v] = { path = table.clone(path), key = key }
+				end
+				if typeof(v) == "table" and not seen[v] and canon[v].key == key then
+					visit(v, onlyPreferred, seen)
+				end
+			end
+			path[#path] = nil
+		end
+	end
+	if prefer then
+		visit(root, true, {})
+	end
+	visit(root, false, {})
+	return canon
+end
+
+local function canonKeys(canon: Canon): { [string]: boolean }
+	const keys = {}
+	for _, entry in canon do
+		keys[entry.key] = true
+	end
+	return keys
+end
+
 local function walk(
 	live: any,
 	ref: any,
 	path: { any },
 	out: { string },
-	visited: { [any]: boolean }
+	canonLive: Canon,
+	canonRef: Canon,
+	aliases: { { any } }
 )
 	for k, v in live do
 		local kt = typeof(k)
 		if kt == "string" or kt == "number" or kt == "boolean" then
 			local vt = typeof(v)
 			path[#path + 1] = k
-			if vt == "table" then
-				if not visited[v] then
-					visited[v] = true
+			if vt == "table" or vt == "buffer" then
+				const home = canonLive[v]
+				const here = pathKey(path)
+				if home and home.key ~= here then
+					-- An alias: unchanged if the fresh machine shares the same
+					-- table between the same two places.
+					const r = ref[k]
+					const refHome = if r ~= nil then canonRef[r] else nil
+					if not (refHome and refHome.key == home.key) then
+						aliases[#aliases + 1] = { table.clone(path), home.path }
+					end
+				elseif vt == "table" then
 					local r = ref[k]
 					if typeof(r) == "table" then
-						walk(v, r, path, out, visited)
+						walk(v, r, path, out, canonLive, canonRef, aliases)
 					else
 						emitSet(path, v, out)
 					end
-				end
-			elseif vt == "buffer" then
-				if not visited[v] then
-					visited[v] = true
+				else
 					local r = ref[k]
 					if typeof(r) == "buffer" and buffer.len(r) == buffer.len(v) then
 						emitBufferDiff(path, v, r, out)
@@ -237,7 +322,15 @@ end
 function Snapshot.capture(live: any, ref: any, extra: any?): string
 	local out: { string } = { MAGIC }
 	encodeValue(extra or {}, out, {})
-	walk(live, ref, {}, out, { [live] = true })
+	const aliases: { { any } } = {}
+	const canonRef = canonicalize(ref)
+	walk(live, ref, {}, out, canonicalize(live, canonKeys(canonRef)), canonRef, aliases)
+	-- Aliases go last, once every table they point at has its final contents.
+	for _, alias in aliases do
+		out[#out + 1] = "A"
+		encodePath(alias[1], out)
+		encodePath(alias[2], out)
+	end
 	return table.concat(out)
 end
 
@@ -301,6 +394,16 @@ function Snapshot.apply(target: any, data: string): any
 				buffer.writestring(b, off, string.sub(data, pos, pos + len2 - 1))
 				pos += len2
 			end
+		elseif tag == "A" then
+			local count = unpack("<I2", data, pos)
+			pos += 2
+			local t = target
+			for _ = 1, count do
+				local key
+				key, pos = decodeValue(data, pos)
+				t = t[key]
+			end
+			parent[key] = t
 		else
 			error("snapshot: bad op tag at " .. tostring(pos - 3))
 		end

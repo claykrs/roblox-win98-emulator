@@ -45,7 +45,37 @@ local function fingerprint(m)
 	)
 end
 
+-- Two devices and a field that points at one of them, like Ide.selected.
+local function buildChannel()
+	local c =
+		{ master = { kind = "hdd", status = 0x50 }, slave = { kind = "cdrom", status = 0x00 } }
+	c.selected = c.master
+	return { ide = c }
+end
+
 return {
+	{
+		name = "aliased_tables_restore_as_aliases",
+		run = function(expect)
+			for _, order in { "slave", "master" } do
+				local live = buildChannel()
+				live.ide.selected = live.ide[order]
+				live.ide.slave.status = 0x58
+				local data = Snapshot.capture(live, buildChannel())
+				local target = buildChannel()
+				Snapshot.apply(target, data)
+				expect(target.ide.selected == target.ide[order], order .. " selected after restore")
+				expect(
+					target.ide.master.kind == "hdd" and target.ide.master.status == 0x50,
+					"master overwritten"
+				)
+				expect(
+					target.ide.slave.kind == "cdrom" and target.ide.slave.status == 0x58,
+					"slave state lost"
+				)
+			end
+		end,
+	},
 	{
 		name = "delta_round_trips_scalars_tables_buffers_and_deletions",
 		run = function(expect)
