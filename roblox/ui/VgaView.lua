@@ -150,14 +150,22 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		if abs.X < 1 or abs.Y < 1 then
 			return
 		end
-		local scale = math.max(1, math.floor(math.min(abs.X / self._width, abs.Y / self._height)))
+		-- Whole-number scale across; the height follows the monitor's aspect, so
+		-- 640x480 stays integer while 640x400 text and the 320x400 boot logo
+		-- are stretched to 4:3 instead of drawn squashed or too tall.
+		const aspectRatio = displayAspect(self._width, self._height)
+		const scale = math.max(
+			1,
+			math.floor(math.min(abs.X / self._width, abs.Y * aspectRatio / self._width))
+		)
+		const displayWidth = self._width * scale
 		local holder = frame:FindFirstChild("UIAspectRatioConstraint")
 		if holder then
 			holder:Destroy()
 		end
 		frame.AnchorPoint = Vector2.new(0.5, 0.5)
 		frame.Position = UDim2.fromScale(0.5, cfg.integerScaleY or 0.5)
-		frame.Size = UDim2.fromOffset(self._width * scale, self._height * scale)
+		frame.Size = UDim2.fromOffset(displayWidth, math.floor(displayWidth / aspectRatio + 0.5))
 	end
 	self._applyIntegerScale = applyIntegerScale
 	if cfg.integerScale then
