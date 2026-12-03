@@ -24,6 +24,18 @@ VgaView.__index = VgaView
 
 const RETRY_SECONDS = 5
 
+-- A VGA monitor shows every standard mode on the same 4:3 tube: 640x400
+-- text, the 320x400 Windows boot logo and 320x200 mode 13h all stretch to
+-- 4:3, so the pixel ratio alone would draw them too tall or too flat. Only an
+-- unusual wide SVGA mode keeps its own ratio.
+local function displayAspect(width: number, height: number): number
+	const ratio = width / height
+	if ratio <= 2 then
+		return 4 / 3
+	end
+	return ratio
+end
+
 export type Options = {
 	width: number?,
 	height: number?,
@@ -96,7 +108,7 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 	local aspect = nil
 	if cfg.aspect ~= false then
 		aspect = Instance.new("UIAspectRatioConstraint")
-		aspect.AspectRatio = initialWidth / initialHeight
+		aspect.AspectRatio = displayAspect(initialWidth, initialHeight)
 		aspect.AspectType = Enum.AspectType.FitWithinMaxSize
 		aspect.Parent = frame
 	end
@@ -189,21 +201,28 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		self._height = height
 		self.RetryAt = 0
 		if aspect then
-			aspect.AspectRatio = width / height
+			aspect.AspectRatio = displayAspect(width, height)
 		end
 
-		local regionBuffer = nil
-		local regionCapacity = 0
+		-- WritePixelsBuffer wants exactly width*height*4 bytes, so packed
+		-- regions are kept per size; dirty rectangles repeat a few sizes, and
+		-- this keeps a new allocation off every frame whose size changed.
+		local regionBuffers: { [number]: buffer } = {}
+		local regionCount = 0
 
 		local function packRegion(pixels: buffer, frameWidth: number, rect: any): buffer
 			const regionWidth = rect.width
 			const regionHeight = rect.height
 			const regionBytes = regionWidth * regionHeight * 4
-			-- WritePixelsBuffer wants exactly width*height*4 bytes, so a buffer
-			-- kept from a larger region cannot be reused for a smaller one.
-			if not regionBuffer or regionCapacity ~= regionBytes then
+			local regionBuffer = regionBuffers[regionBytes]
+			if not regionBuffer then
+				if regionCount >= 16 then
+					table.clear(regionBuffers)
+					regionCount = 0
+				end
 				regionBuffer = buffer.create(regionBytes)
-				regionCapacity = regionBytes
+				regionBuffers[regionBytes] = regionBuffer
+				regionCount += 1
 			end
 			const rowBytes = regionWidth * 4
 			for row = 0, regionHeight - 1 do

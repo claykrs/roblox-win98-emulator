@@ -8,7 +8,6 @@
 
 const Players = game:GetService("Players")
 const RunService = game:GetService("RunService")
-const HttpService = game:GetService("HttpService")
 const UserInputService = game:GetService("UserInputService")
 
 const Boot = require(script.Parent.Boot)
@@ -181,13 +180,14 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 	end
 
 	-- headless-driving hook: Studio execute_luau (Client datamodel) invokes
-	-- RvpcCmd to read the guest screen, send keys, and snapshot drive C: over
-	-- HttpService POSTs to a host-side listener
+	-- RvpcCmd to read the guest screen, send keys, swap floppies and read the
+	-- mouse/capture state
+	local input: any = nil
 	local cmd = Instance.new("BindableFunction")
 	cmd.Name = "RvpcCmd"
 	cmd.Parent = gui
 	cmd.OnInvoke = function(command: string): string
-		local verb, a, b = string.match(command, "^(%a+) (%S+) (%S+)$")
+		local verb, a = string.match(command, "^(%a+) (%S+)$")
 		if not verb then
 			verb = string.match(command, "^(%a+)$")
 		end
@@ -217,15 +217,16 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				return "swap " .. a
 			end
 			return "ERR swap " .. tostring(a)
-		elseif verb == "dump" and HttpService then
-			local image = machine.ide.master.image
-			local off = tonumber(a) or 0
-			local len = tonumber(b) or 0
-			if image and len > 0 and off + len <= buffer.len(image) then
-				HttpService:PostAsync(b, buffer.readstring(image, off, len))
-				return "dumped " .. off .. "+" .. len
-			end
-			return "ERR dump bounds"
+		elseif verb == "input" then
+			-- Capture and mouse state, to check that host clicks reach the 8042.
+			const kbc = machine.kbc
+			return string.format(
+				"captured=%s buttons=%d mouse=%s queue=%d",
+				tostring(input and input.Captured),
+				if input then input._buttons else -1,
+				tostring(kbc and kbc.mouseEnabled),
+				if kbc then #kbc.queue else -1
+			)
 		end
 		return "ERR unknown " .. tostring(command)
 	end
@@ -238,7 +239,7 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 		view = nil
 	end
 
-	const input = RvpcUi.Input.new({
+	input = RvpcUi.Input.new({
 		captureMouse = false,
 		invertY = true,
 		onCaptureChanged = function(captured: boolean)
