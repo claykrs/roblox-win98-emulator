@@ -149,6 +149,7 @@ export type Cpu = {
 	-- is built.
 	opIP: number,
 	opSP: number,
+	opSPHi: number,
 	opActive: boolean,
 	opCS: number,
 	faultIP: number?,
@@ -415,6 +416,7 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	self.descCache = {}
 	self.opIP = 0
 	self.opSP = 0
+	self.opSPHi = 0
 	self.opActive = false
 	self.opCS = 0
 	self.faultIP = nil
@@ -514,6 +516,7 @@ end
 local function rewindStackForFault(self: any)
 	if self.opActive then
 		self.r[5] = self.opSP
+		self.rHi[5] = self.opSPHi
 	end
 end
 
@@ -1013,6 +1016,7 @@ function Cpu.reset(self: Cpu)
 	self.faultCS = nil
 	self.opIP = 0
 	self.opSP = 0
+	self.opSPHi = 0
 	self.opActive = false
 	self.opCS = 0
 	self.tsc = 0
@@ -1178,6 +1182,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 		-- Present bit clear on a real descriptor: #NP (#SS for SS), restartable.
 		-- DOS extenders lazily populate LDT slots from their handlers.
 		self.r[5] = self.opSP -- POP Sreg already advanced SP; restart needs it undone
+		self.rHi[5] = self.opSPHi
 		self:fault(if reg == "ss" then 12 else 11, band(selector, 0xFFFC))
 		return false -- faulted: callers must not touch SP/IP after this
 	end
@@ -1194,6 +1199,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 			)
 		end
 		self.r[5] = self.opSP
+		self.rHi[5] = self.opSPHi
 		self.inSegFault = true
 		const ok = pcall(function()
 			self:fault(if reg == "ss" then 12 else 13, band(selector, 0xFFFC))
@@ -3066,6 +3072,17 @@ local function v86Sensitive(cpu: any): boolean
 	return false
 end
 
+-- HLT, CLTS, MOV CRn/DRn, LGDT/LIDT/LLDT/LTR/LMSW, INVD/WBINVD/INVLPG:
+-- #GP(0) outside ring 0, V86 included (the Win98 VMM spots idle V86 VMs by
+-- their trapped HLT).
+local function privilegeDenied(cpu: any): boolean
+	if C_isProtected(cpu) and (C_isV86(cpu) or C_cpl(cpu) ~= 0) then
+		cpu:fault(13, 0)
+		return true
+	end
+	return false
+end
+
 local function ifChangeDenied(cpu: any): boolean
 	if not C_isProtected(cpu) then
 		return false
@@ -3094,8 +3111,13 @@ end
 -- changes only when CPL <= IOPL; otherwise those bits keep their old value
 -- (no fault). Real mode and V86 are handled by the callers' own checks.
 local function privilegedFlags(cpu: any, newFlags: number): number
-	if not C_isProtected(cpu) or C_isV86(cpu) then
+	if not C_isProtected(cpu) then
 		return newFlags
+	end
+	if C_isV86(cpu) then
+		-- V86 POPF/IRET (IOPL 3 only; lower traps) leave IOPL, VM, VIP and VIF
+		-- alone: a DOS `push 0 / popf` must not drop IOPL or leave V86 mode.
+		return bor(band(newFlags, bnot(0x1A3000)), band(cpu.flags, 0x1A3000))
 	end
 	const cpl = C_cpl(cpu)
 	const old = cpu.flags
@@ -3361,29 +3383,30 @@ H[0xC3] = function(cpu: any)
 	cpu.ip = target
 end
 
-H[0xC4] = function(cpu: any) -- LES r, m16:16 / m16:32
-	const e = C_modrm(cpu)
-	if cpu.operand32 then
-		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
-		C_loadSeg(cpu, "es", C_read16(cpu, addr + 4))
-		C_wr32(cpu, e.reg, C_read32(cpu, addr))
-	else
-		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
-		C_loadSeg(cpu, "es", C_read16(cpu, addr + 2))
-		C_wr(cpu, e.reg, C_read16(cpu, addr))
+-- LES/LDS/LSS/LFS/LGS: read the whole pointer, then load the segment, and
+-- only then write the offset register, so a #NP/#GP on the selector leaves
+-- the register intact for the restarted instruction (les bx,[bx]).
+local function loadFarPointer(cpu: any, e: ModRM, reg: string): boolean
+	const width = if cpu.operand32 then 6 else 4
+	const addr = C_linear(cpu, e.seg :: string, e.off :: number, width)
+	const offset = if cpu.operand32 then C_read32(cpu, addr) else C_read16(cpu, addr)
+	const selector = C_read16(cpu, addr + width - 2)
+	if C_loadSeg(cpu, reg, selector) == false then
+		return false
 	end
+	if cpu.operand32 then
+		C_wr32(cpu, e.reg, offset)
+	else
+		C_wr(cpu, e.reg, offset)
+	end
+	return true
+end
+
+H[0xC4] = function(cpu: any) -- LES r, m16:16 / m16:32
+	loadFarPointer(cpu, C_modrm(cpu), "es")
 end
 H[0xC5] = function(cpu: any) -- LDS r, m16:16 / m16:32
-	const e = C_modrm(cpu)
-	if cpu.operand32 then
-		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
-		C_loadSeg(cpu, "ds", C_read16(cpu, addr + 4))
-		C_wr32(cpu, e.reg, C_read32(cpu, addr))
-	else
-		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
-		C_loadSeg(cpu, "ds", C_read16(cpu, addr + 2))
-		C_wr(cpu, e.reg, C_read16(cpu, addr))
-	end
+	loadFarPointer(cpu, C_modrm(cpu), "ds")
 end
 
 H[0xC6] = function(cpu: any)
@@ -3513,7 +3536,8 @@ H[0xCF] = function(cpu: any) -- IRET / IRETD
 		newFlags = bor(band(cpu.flags, 0xFFFF0000), band(newFlags, 0xFFFF))
 	end
 	const wasEnabled = C_getF(cpu, IFF)
-	const targetV86 = band(newFlags, VM) ~= 0
+	-- An IRET inside V86 stays in V86 whatever its image says (VM is kept).
+	const targetV86 = band(newFlags, VM) ~= 0 or C_isV86(cpu)
 	local outerSp, outerSs
 	local outerSegs: { number }? = nil
 	if targetV86 and C_cpl(cpu) == 0 then
@@ -3533,9 +3557,21 @@ H[0xCF] = function(cpu: any) -- IRET / IRETD
 		outerSp = C_popValue(cpu, width)
 		outerSs = band(if width == 4 then C_pop32(cpu) else C_pop16(cpu), 0xFFFF)
 	end
-	cpu.flags = bor(band(privilegedFlags(cpu, newFlags), cpu.flagMask), cpu.fixedFlags)
+	-- privilegedFlags judges by the current CPL, so filter before CS changes.
+	const committedFlags = bor(band(privilegedFlags(cpu, newFlags), cpu.flagMask), cpu.fixedFlags)
 	cpu.ip = ip
-	C_loadSeg(cpu, "cs", csSel)
+	if targetV86 then
+		-- A V86 CS load is a plain paragraph load that needs VM already set.
+		cpu.flags = committedFlags
+		C_loadSeg(cpu, "cs", csSel)
+	else
+		-- Validate CS before committing EFLAGS: a #NP/#GP on CS must record
+		-- the old flags and leave the handler's frame alone (as RETF does).
+		if C_loadSeg(cpu, "cs", csSel) == false then
+			return
+		end
+		cpu.flags = committedFlags
+	end
 	if outerSegs then
 		C_loadSeg(cpu, "es", outerSegs[1])
 		C_loadSeg(cpu, "ds", outerSegs[2])
@@ -3881,6 +3917,9 @@ end
 
 H[0xF1] = function() end -- undefined on 8086, treat as NOP
 H[0xF4] = function(cpu: any)
+	if privilegeDenied(cpu) then
+		return
+	end
 	cpu.halted = true
 end
 H[0xF5] = function(cpu: any)
@@ -3911,6 +3950,18 @@ local function negate64(lo: number, hi: number): (number, number)
 	const newLo = band(0 - lo, 0xFFFFFFFF)
 	const newHi = band(bnot(hi) + (if newLo == 0 then 1 else 0), 0xFFFFFFFF)
 	return newLo, newHi
+end
+
+-- Signed 32x32 multiply for the two- and three-operand IMUL forms: the low
+-- dword and whether the full product overflowed it. A plain double product
+-- loses its low bits above 2^53 (FNV-style hash constants).
+local function imul32(a: number, b: number): (number, boolean)
+	local lo, hi = mul32(math.abs(a), math.abs(b))
+	if (a < 0) ~= (b < 0) then
+		lo, hi = negate64(lo, hi)
+	end
+	const signExt = if band(lo, 0x80000000) ~= 0 then 0xFFFFFFFF else 0
+	return lo, hi ~= signExt
 end
 
 -- Restoring division of a 64-bit unsigned value by a 32-bit divisor. Returns
@@ -4002,7 +4053,9 @@ local function group3(cpu: any, w: boolean)
 		elseif width == 16 then
 			const prod = sign16(C_rr(cpu, 0)) * sign16(C_readRM16(cpu, e))
 			C_wr(cpu, 0, band(prod, 0xFFFF))
-			C_wr(cpu, 2, band(truncDiv(prod, 0x10000), 0xFFFF))
+			-- The high word of a signed product rounds down (an arithmetic
+			-- shift), not toward zero: -1 * 1 leaves DX = FFFFh.
+			C_wr(cpu, 2, band(rshift(band(prod, 0xFFFFFFFF), 16), 0xFFFF))
 			C_setbits(cpu, bor(CF, OFLG), prod < -0x8000 or prod > 0x7FFF)
 		else
 			const prod = sign8(C_rb(cpu, 0)) * sign8(C_readRM8(cpu, e))
@@ -4068,12 +4121,13 @@ local function group3(cpu: any, w: boolean)
 					return
 				end
 				q = band(0 - q, 0xFFFFFFFF)
-				if rem ~= 0 then
-					rem = band(0 - rem, 0xFFFFFFFF)
-				end
 			elseif q > 0x7FFFFFFF then
 				cpu:fault(0)
 				return
+			end
+			-- The remainder takes the dividend's sign (-7 / -2 = 3 rem -1).
+			if negativeN and rem ~= 0 then
+				rem = band(0 - rem, 0xFFFFFFFF)
 			end
 			C_wr32(cpu, 0, q)
 			C_wr32(cpu, 2, rem)
@@ -4315,9 +4369,9 @@ local function imulImm(cpu: any, wide: boolean)
 	if cpu.operand32 then
 		const src = sign32(C_readRM32(cpu, e))
 		const imm = if wide then sign32(C_fetch32(cpu)) else sign8(C_fetch8(cpu))
-		const product = src * imm
-		C_wr32(cpu, e.reg, band(product, 0xFFFFFFFF))
-		C_setbits(cpu, bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
+		const lo, overflow = imul32(src, imm)
+		C_wr32(cpu, e.reg, lo)
+		C_setbits(cpu, bor(CF, OFLG), overflow)
 		return
 	end
 	const src = C_readRM16(cpu, e)
@@ -4782,6 +4836,9 @@ H0F[0x00] = function(cpu: any)
 	elseif e.reg == 1 then
 		C_writeRM16(cpu, e, cpu.tr)
 	elseif e.reg == 2 or e.reg == 3 then
+		if privilegeDenied(cpu) then
+			return
+		end
 		const selector = C_readRM16(cpu, e)
 		if e.reg == 2 and selector == 0 then
 			-- LLDT with a null selector is legal and invalidates LDTR.
@@ -4856,6 +4913,9 @@ end
 H0F[0x01] = function(cpu: any)
 	const e = C_modrm(cpu)
 	const reg = e.reg
+	if (reg == 2 or reg == 3 or reg == 6 or reg == 7) and privilegeDenied(cpu) then
+		return
+	end
 	if reg == 0 then
 		storeTable(cpu, e, "gdt")
 	elseif reg == 1 then
@@ -4905,14 +4965,24 @@ H0F[0x03] = function(cpu: any)
 	larLsl(cpu, false)
 end
 H0F[0x06] = function(cpu: any)
+	if privilegeDenied(cpu) then
+		return
+	end
 	cpu.cr0 = band(cpu.cr0, bnot(CR0_TS))
 	cpu.cr[0] = cpu.cr0
 end
-H0F[0x08] = function() end -- INVD (no caches in this model)
-H0F[0x09] = function() end -- WBINVD
+H0F[0x08] = function(cpu: any) -- INVD (no caches in this model)
+	privilegeDenied(cpu)
+end
+H0F[0x09] = function(cpu: any) -- WBINVD
+	privilegeDenied(cpu)
+end
 H0F[0x20] = function(cpu: any)
 	if cpu.level < CPU_386 then
 		error("#UD: MOV CR0 requires 386")
+	end
+	if privilegeDenied(cpu) then
+		return
 	end
 	movControl(cpu, 0x20)
 end
@@ -4920,17 +4990,26 @@ H0F[0x21] = function(cpu: any)
 	if cpu.level < CPU_386 then
 		error("#UD: MOV DR requires 386")
 	end
+	if privilegeDenied(cpu) then
+		return
+	end
 	movControl(cpu, 0x21)
 end
 H0F[0x22] = function(cpu: any)
 	if cpu.level < CPU_386 then
 		error("#UD: MOV CR0 requires 386")
 	end
+	if privilegeDenied(cpu) then
+		return
+	end
 	movControl(cpu, 0x22)
 end
 H0F[0x23] = function(cpu: any)
 	if cpu.level < CPU_386 then
 		error("#UD: MOV DR requires 386")
+	end
+	if privilegeDenied(cpu) then
+		return
 	end
 	movControl(cpu, 0x23)
 end
@@ -4957,14 +5036,8 @@ H0F[0xA9] = function(cpu: any)
 end
 
 local function loadFarSeg(cpu: any, e: ModRM, reg: string)
-	const width = if cpu.operand32 then 6 else 4
-	const addr = C_linear(cpu, e.seg :: string, e.off :: number, width)
-	if cpu.operand32 then
-		C_loadSeg(cpu, reg, C_read16(cpu, addr + 4))
-		C_wr32(cpu, e.reg, C_read32(cpu, addr))
-	else
-		C_loadSeg(cpu, reg, C_read16(cpu, addr + 2))
-		C_wr(cpu, e.reg, C_read16(cpu, addr))
+	if not loadFarPointer(cpu, e, reg) then
+		return
 	end
 	if reg == "ss" then
 		cpu.irqDelay = 1 -- LSS also inhibits interrupts for one instruction
@@ -5091,9 +5164,9 @@ H0F[0xAF] = function(cpu: any) -- IMUL r, r/m
 	if cpu.operand32 then
 		const a = sign32(C_rr32(cpu, e.reg))
 		const b = sign32(C_readRM32(cpu, e))
-		const product = a * b
-		C_wr32(cpu, e.reg, band(product, 0xFFFFFFFF))
-		C_setbits(cpu, bor(CF, OFLG), product < -0x80000000 or product > 0x7FFFFFFF)
+		const lo, overflow = imul32(a, b)
+		C_wr32(cpu, e.reg, lo)
+		C_setbits(cpu, bor(CF, OFLG), overflow)
 	else
 		const a = sign16(C_rr(cpu, e.reg))
 		const b = sign16(C_readRM16(cpu, e))
@@ -5152,14 +5225,15 @@ H0F[0xC0] = function(cpu: any)
 	const e = C_modrm(cpu)
 	const a = C_readRM8(cpu, e)
 	const b = C_rb(cpu, e.reg)
-	C_writeRM8(cpu, e, band(a + b, 0xFF))
+	-- XADD sets CF/PF/AF/ZF/SF/OF like ADD.
+	C_writeRM8(cpu, e, doALU(cpu, 0, a, b, 8))
 	C_wb(cpu, e.reg, a)
 end
 H0F[0xC1] = function(cpu: any)
 	const e = C_modrm(cpu)
 	const a = C_readRM(cpu, e)
 	const b = C_rrw(cpu, e.reg)
-	C_writeRM(cpu, e, band(a + b, if cpu.operand32 then 0xFFFFFFFF else 0xFFFF))
+	C_writeRM(cpu, e, doALU(cpu, 0, a, b, if cpu.operand32 then 32 else 16))
 	C_wrw(cpu, e.reg, a)
 end
 
@@ -5340,6 +5414,9 @@ function Cpu.executeStep(self: Cpu): number
 	-- operand byte is fetched, so the fetch window is validated once here.
 	self.fwOk = fetchWindowValid(self, self.ip, self.ip)
 	self.opSP = self.r[5]
+	-- Bits 16-31 too: a multi-push that crosses a 64K line before faulting
+	-- must restart with all of ESP.
+	self.opSPHi = self.rHi[5]
 	self.opActive = true
 	self.faultIP = nil
 	self.faultCS = nil

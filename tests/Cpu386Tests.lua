@@ -1680,4 +1680,76 @@ T("mov_eax_from_cr0_writes_all_32_bits", function(expect)
 	expect(cpu:rr32(0) == 0x00010000, "eax = " .. string.format("%X", cpu:rr32(0)))
 end)
 
+-- Arithmetic audit (2026-12-03): each case ran wrong before its fix.
+local function realMode(bytes)
+	const m = freshMachine()
+	const cpu = m.cpu
+	cpu.cs, cpu.ds, cpu.es, cpu.ss = 0, 0, 0, 0
+	for _, reg in ipairs({ "cs", "ds", "es", "ss" }) do
+		cpu.segBase[reg] = 0
+	end
+	cpu.ip = 0x1000
+	cpu.flags = 2
+	cpu:setSP(0x8000)
+	putCode(m, 0x1000, bytes)
+	return m, cpu
+end
+
+T("imul16_high_word_of_a_negative_product_rounds_down", function(expect)
+	const _, cpu = realMode({ 0xF7, 0xEB }) -- imul bx
+	cpu:wr(0, 0xFFFF) -- AX = -1
+	cpu:wr(3, 1)
+	cpu:executeStep()
+	expect(
+		cpu:rr(0) == 0xFFFF and cpu:rr(2) == 0xFFFF,
+		("DX:AX = %04X:%04X"):format(cpu:rr(2), cpu:rr(0))
+	)
+end)
+
+T("imul32_three_operand_keeps_low_bits_past_2_53", function(expect)
+	const _, cpu = realMode({ 0x66, 0x69, 0xC0, 0x93, 0x01, 0x00, 0x01 }) -- imul eax,eax,01000193h
+	cpu:wr32(0, 0x811C9DC5)
+	cpu:executeStep()
+	expect(cpu:rr32(0) == 0x050C5D1F, ("eax = %08X"):format(cpu:rr32(0)))
+	expect(band(cpu.flags, 0x801) == 0x801, "CF/OF set on overflow")
+end)
+
+T("imul32_two_operand_keeps_low_bits_past_2_53", function(expect)
+	const _, cpu = realMode({ 0x66, 0x0F, 0xAF, 0xC3 }) -- imul eax,ebx
+	cpu:wr32(0, 0x811C9DC5)
+	cpu:wr32(3, 0x01000193)
+	cpu:executeStep()
+	expect(cpu:rr32(0) == 0x050C5D1F, ("eax = %08X"):format(cpu:rr32(0)))
+end)
+
+T("idiv32_remainder_takes_the_dividend_sign", function(expect)
+	local _, cpu = realMode({ 0x66, 0xF7, 0xFB }) -- idiv ebx
+	cpu:wr32(0, 0xFFFFFFF9) -- EDX:EAX = -7
+	cpu:wr32(2, 0xFFFFFFFF)
+	cpu:wr32(3, 0xFFFFFFFE) -- -2
+	cpu:executeStep()
+	expect(
+		cpu:rr32(0) == 3 and cpu:rr32(2) == 0xFFFFFFFF,
+		("-7/-2: q=%X r=%X"):format(cpu:rr32(0), cpu:rr32(2))
+	)
+	_, cpu = realMode({ 0x66, 0xF7, 0xFB })
+	cpu:wr32(0, 7)
+	cpu:wr32(2, 0)
+	cpu:wr32(3, 0xFFFFFFFE)
+	cpu:executeStep()
+	expect(
+		cpu:rr32(0) == 0xFFFFFFFD and cpu:rr32(2) == 1,
+		("7/-2: q=%X r=%X"):format(cpu:rr32(0), cpu:rr32(2))
+	)
+end)
+
+T("xadd_sets_flags_like_add", function(expect)
+	const _, cpu = realMode({ 0x66, 0x0F, 0xC1, 0xD8 }) -- xadd eax,ebx
+	cpu:wr32(0, 0xFFFFFFFF)
+	cpu:wr32(3, 1)
+	cpu:executeStep()
+	expect(cpu:rr32(0) == 0 and cpu:rr32(3) == 0xFFFFFFFF, "xadd exchange")
+	expect(band(cpu.flags, 0x41) == 0x41, ("ZF/CF after -1+1: flags=%X"):format(cpu.flags))
+end)
+
 return TESTS
