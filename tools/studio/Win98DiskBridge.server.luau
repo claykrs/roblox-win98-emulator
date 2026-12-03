@@ -12,16 +12,23 @@ const URL = "http://localhost:34990"
 -- The test place has no floor; without a character nothing falls or respawns.
 game:GetService("Players").CharacterAutoLoads = false
 
+-- Block count, read once: requests outside the disk are refused here rather
+-- than passed on to the local server.
+local blocks: number? = nil
+
 const disk = Instance.new("RemoteFunction")
 disk.Name = "RvpcDisk"
 disk.OnServerInvoke = function(_player: Player, op: string, index: number?)
 	if op == "info" then
-		return HttpService:JSONDecode(HttpService:GetAsync(URL .. "/info"))
+		const info = HttpService:JSONDecode(HttpService:GetAsync(URL .. "/info"))
+		blocks = math.ceil(info.size / info.block)
+		return info
 	elseif
 		op == "blk"
 		and type(index) == "number"
 		and index >= 0
 		and index == math.floor(index)
+		and (blocks == nil or index < blocks)
 	then
 		return HttpService:GetAsync(URL .. "/blk/" .. tostring(index))
 	end

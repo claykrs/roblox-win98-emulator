@@ -70,7 +70,21 @@ return function(Rvpc: any)
 	local function ensure(off: number, len: number)
 		for i = off // BLOCK, (off + len - 1) // BLOCK do
 			if not loaded[i] then
-				buffer.copy(hdd, i * BLOCK, decode(disk:InvokeServer("blk", i)))
+				-- A dropped request must not kill the machine mid-boot: retry a
+				-- few times before giving up with a readable error.
+				local data = nil
+				for attempt = 1, 4 do
+					const ok, result = pcall(disk.InvokeServer, disk, "blk", i)
+					if ok and type(result) == "string" then
+						data = result
+						break
+					end
+					if attempt == 4 then
+						error(("disk block %d failed: %s"):format(i, tostring(result)), 0)
+					end
+					task.wait(0.25 * attempt)
+				end
+				buffer.copy(hdd, i * BLOCK, decode(data :: string))
 				loaded[i] = true
 			end
 		end
