@@ -260,7 +260,9 @@ function Input._onInput(self: any, input: InputObject, processed: boolean, down:
 	end
 	-- A press over UI belongs to the UI, but a release must still clear a guest
 	-- button that went down over the screen.
-	if processed and down then
+	-- While captured the cursor is locked over the shell's full-screen GUI, so
+	-- every press arrives processed; the guest owns the mouse then.
+	if processed and down and not self.Captured then
 		return
 	end
 	const mask = MOUSE_BUTTONS[input.UserInputType]
