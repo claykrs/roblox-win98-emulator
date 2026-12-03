@@ -157,13 +157,20 @@ function Pit.out8(self: Pit, port: number, value: number)
 			return
 		end
 		const channel = self.channels[channelIndex + 1]
+		if band(rshift(value, 4), 3) == 0 then
+			-- Counter latch: freeze the count and keep the channel's mode,
+			-- access and BCD settings (a latched channel 2 keeps toggling 61h).
+			if channel.latched == nil then
+				channel.latched = channel.counter
+			end
+			channel.flipFlop = 0
+			return
+		end
 		channel.access = band(rshift(value, 4), 3)
 		channel.mode = band(rshift(value, 1), 7)
 		channel.bcd = band(value, 1) ~= 0
 		channel.flipFlop = 0
-		if channel.access == 0 then
-			channel.latched = channel.counter
-		end
+		channel.latched = nil
 		return
 	end
 	if port >= 0x40 and port <= 0x42 then
@@ -205,8 +212,10 @@ function Pit.in8(self: Pit, port: number): number
 	local result
 	if channel.access == 1 then
 		result = band(value, 0xFF)
+		channel.latched = nil -- a one-byte read consumes the latch
 	elseif channel.access == 2 then
 		result = band(rshift(value, 8), 0xFF)
+		channel.latched = nil
 	else
 		if channel.flipFlop == 0 then
 			result = band(value, 0xFF)

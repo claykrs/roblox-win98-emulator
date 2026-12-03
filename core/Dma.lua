@@ -148,12 +148,17 @@ local function controllerFor(self: Dma, channel: number): (Controller?, number?)
 	return self.master, channel - 4
 end
 
+-- 16-bit channels (5-7) count words: the address register supplies A1-A16
+-- and the page register A17-A23 (its bit 0 is unused), so a word channel
+-- covers a 128 KB block that starts on an even page.
 local function physicalAddress(controller: Controller, channel: Channel): number
-	local address = bor(lshift(channel.page, 16), channel.currentAddress)
 	if controller.master then
-		address = lshift(address, 1)
+		return band(
+			bor(lshift(band(channel.page, 0xFE), 16), lshift(channel.currentAddress, 1)),
+			0xFFFFFF
+		)
 	end
-	return band(address, 0xFFFFFF)
+	return band(bor(lshift(channel.page, 16), channel.currentAddress), 0xFFFFFF)
 end
 
 local function readWord(self: Dma, address: number): number
@@ -179,7 +184,10 @@ local function setTerminalCount(controller: Controller, channel: Channel, index:
 		channel.currentAddress = channel.baseAddress
 		channel.currentCount = channel.baseCount
 	else
+		-- Terminal count without auto-init masks the channel (the 8237 sets
+		-- its mask bit); the driver unmasks it for the next transfer.
 		controller.request = band(controller.request, bit32.bnot(lshift(1, index)))
+		controller.mask = bor(controller.mask, lshift(1, index))
 		channel.currentCount = 0xFFFF
 	end
 end

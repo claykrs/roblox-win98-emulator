@@ -125,9 +125,10 @@ end
 -- latching it at raise time: a request raised while the slave is masked must
 -- surface when the guest unmasks the slave (the Win9x ATAPI drivers mask
 -- IRQ14 around data phases and unmask afterwards).
+-- The slave's own resolver decides: a request below its in-service level does
+-- not raise INT, so the master never sees IR2 for it (no stray base+2 vector).
 function Pic.syncCascade(self: Pic)
-	const request = band(self.slave.irr, bnot(self.slave.imr))
-	self.master.irr = setBit(self.master.irr, 2, request ~= 0)
+	self.master.irr = setBit(self.master.irr, 2, bestIrq(self.slave) ~= nil)
 end
 
 function Pic.nextPending(self: Pic): number?
@@ -166,47 +167,37 @@ function Pic.acknowledge(self: Pic): (number?, number?)
 	return self.master.vectorBase + masterIrq, masterIrq
 end
 
+-- Each 8259 clears only its own in-service bits, as on real hardware: an
+-- IRQ8-15 handler EOIs the slave and then the master (IR2). Letting a slave
+-- EOI also release the master's IR2 made the following master EOI clear the
+-- interrupted lower-priority IRQ (say IRQ3) instead.
+-- eoi(irq): specific EOI (irq >= 8 is the slave's); eoi(nil): master
+-- non-specific EOI.
 function Pic.eoi(self: Pic, irq: number?)
 	if irq ~= nil then
 		if irq >= 8 then
 			self.slave.isr = setBit(self.slave.isr, irq - 8, false)
-			-- Only release the cascade line once the slave has no in-service
-			-- interrupts left.
-			if self.slave.isr == 0 then
-				self.master.isr = setBit(self.master.isr, 2, false)
-			end
-			self:syncCascade()
 		else
 			self.master.isr = setBit(self.master.isr, irq, false)
 		end
+		self:syncCascade()
 		return
 	end
-	-- Non-specific EOI clears the highest-priority in-service bit.
 	const masterBit = highestIsr(self.master)
 	if masterBit == nil then
 		return
 	end
 	self.master.isr = setBit(self.master.isr, masterBit, false)
-	if masterBit == 2 then
-		const slaveBit = highestIsr(self.slave)
-		if slaveBit ~= nil then
-			self.slave.isr = setBit(self.slave.isr, slaveBit, false)
-		end
-	end
-	self:syncCascade()
 end
 
--- A non-specific EOI written to the slave command port clears the slave, not
--- the master. This is the normal end of an IRQ8-15 handler sequence.
+-- A non-specific EOI written to the slave command port clears the slave's
+-- highest in-service bit; the handler then EOIs the master for IR2.
 local function eoiSlave(self: Pic)
 	const slaveBit = highestIsr(self.slave)
 	if slaveBit == nil then
 		return
 	end
 	self.slave.isr = setBit(self.slave.isr, slaveBit, false)
-	if self.slave.isr == 0 then
-		self.master.isr = setBit(self.master.isr, 2, false)
-	end
 	self:syncCascade()
 end
 

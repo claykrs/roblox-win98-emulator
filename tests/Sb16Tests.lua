@@ -163,4 +163,9 @@ T("sb16_rates_block_and_speaker", function(expect)
 	expect(#frames == 1, "speaker off still emitted audio")
 end)
 
+T("dsp_write_status_reads_ready", function(expect)
+	const sb = Sb16.new()
+	expect(band(sb:in8(0x22C), 0x80) == 0, "22Ch reads busy: drivers' write loops time out")
+end)
+
 return TESTS

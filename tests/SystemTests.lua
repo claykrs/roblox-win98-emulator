@@ -296,7 +296,9 @@ T("pic_program_and_eoi", function(expect)
 	const v2 = pic:acknowledge()
 	expect(v2 == 0x28, "ack IRQ8")
 	pic:eoi(8)
-	expect(pic.slave.isr == 0 and pic.master.isr == 0, "slave EOI")
+	expect(pic.slave.isr == 0 and pic.master.isr == 4, "slave EOI leaves the master's IR2")
+	pic:eoi(nil)
+	expect(pic.master.isr == 0, "master EOI")
 end)
 
 T("pit_counter_and_irq", function(expect)
@@ -873,6 +875,29 @@ T("rtc_periodic_wait_terminates_like_int15_ah86", function(expect)
 	m:run(10000)
 	expect(m.mem:read8(0x3000) >= 3, "periodic IRQ8 did not drive the wait")
 	expect(cpu.halted, "periodic wait did not terminate")
+end)
+
+-- Audit 2026-12-03: a counter latch keeps the channel's programming, and a
+-- one-byte read consumes the latch.
+T("pit_counter_latch_keeps_mode_and_one_byte_reads_release_it", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0xB6) -- channel 2, LSB/MSB, mode 3
+	pit:out8(0x42, 0x00)
+	pit:out8(0x42, 0x10)
+	pit:out8(0x43, 0x80) -- latch channel 2
+	const ch = pit.channels[3]
+	expect(
+		ch.mode == 3 and ch.access == 3,
+		("mode %d access %d after latch"):format(ch.mode, ch.access)
+	)
+	pit:in8(0x42)
+	pit:in8(0x42)
+	expect(ch.latched == nil, "two-byte read released the latch")
+	pit:out8(0x43, 0x90) -- channel 2, LSB only, mode 0
+	pit:out8(0x42, 0x40)
+	pit:out8(0x43, 0x80)
+	pit:in8(0x42)
+	expect(ch.latched == nil, "LSB-only read released the latch")
 end)
 
 return TESTS

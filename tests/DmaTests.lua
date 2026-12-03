@@ -121,7 +121,9 @@ T("dma_master_16bit_transfer", function(expect)
 			buffer.writeu8(memory, address, value)
 		end,
 	})
-	programChannel(dma, 5, 0x0800, 1, 0x01, 0x49) -- word address, 2 words
+	-- Word address 0800h on page 02h is byte 21000h; page bit 0 is unused on
+	-- the 16-bit channels (page 03h would address the same block).
+	programChannel(dma, 5, 0x0800, 1, 0x03, 0x49) -- word address, 2 words
 	dma:out8(0xD2, 0x05)
 	const data = dma:read(5, 4)
 	expect(data ~= nil and buffer.len(data) == 4, "16-bit read length")
@@ -146,6 +148,7 @@ T("dma_read_single_cycle_and_tc", function(expect)
 	expect(dma:takeTerminalCount(1), "TC not raised")
 	expect(not dma:takeTerminalCount(1), "TC was not cleared")
 	expect(dma:read(1, 1) == nil, "read continued after TC")
+	expect(dma:isMasked(1), "TC without auto-init must mask the channel")
 	const channel = dma:getChannel(1)
 	expect(
 		channel.currentAddress == 0x0104,

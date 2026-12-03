@@ -284,4 +284,37 @@ T("pulse_reset_restarts_the_cpu", function(expect)
 	end
 end)
 
+-- Audit 2026-12-03: only the byte in the output buffer may raise its IRQ.
+T("interleaved_key_and_mouse_bytes_raise_only_the_front_device_irq", function(expect)
+	const kbc = Kbc.new()
+	kbc.config = 0x47 -- both IRQs on
+	kbc.mouseEnabled = true
+	kbc:mouseMove(1, 1, 1) -- three mouse bytes in front
+	kbc:pressKey(0x1E) -- then a key
+	expect(not kbc:takeIrq1(), "IRQ1 fired with a mouse byte in front")
+	expect(kbc:takeIrq12(), "IRQ12 for the mouse packet")
+	for i = 1, 3 do
+		expect(band(kbc:in8(0x64), 0x20) ~= 0, "mouse byte " .. i .. " flagged aux")
+		kbc:in8(0x60)
+		if i < 3 then
+			expect(kbc:takeIrq12(), "IRQ12 for mouse byte " .. (i + 1))
+			expect(not kbc:takeIrq1(), "IRQ1 during the mouse packet")
+		end
+	end
+	expect(kbc:takeIrq1(), "IRQ1 once the key byte reaches the buffer")
+	expect(kbc:in8(0x60) == 0x1E, "key make code")
+end)
+
+T("extended_keys_send_e0_then_the_code", function(expect)
+	const kbc = Kbc.new()
+	kbc:pressExtendedKey(0xE048) -- up arrow
+	kbc:releaseExtendedKey(0xE048)
+	const bytes = {}
+	for _ = 1, 4 do
+		expect(kbc:takeIrq1(), "IRQ1 per byte")
+		bytes[#bytes + 1] = string.format("%02X", kbc:in8(0x60))
+	end
+	expect(table.concat(bytes, " ") == "E0 48 E0 C8", "bytes " .. table.concat(bytes, " "))
+end)
+
 return TESTS

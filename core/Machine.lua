@@ -152,6 +152,8 @@ export type Machine = typeof(setmetatable(
 		pressKey: (self: Machine, scancode: number) -> (),
 		releaseKey: (self: Machine, scancode: number) -> (),
 		mouseMove: (self: Machine, dx: number, dy: number, buttons: number?) -> (),
+		pressExtendedKey: (self: Machine, scancode: number) -> (),
+		releaseExtendedKey: (self: Machine, scancode: number) -> (),
 		injectBdaKey: (self: Machine, scan: number, ascii: number) -> boolean,
 	},
 	Machine
@@ -1328,6 +1330,18 @@ end
 function Machine.releaseKey(self: Machine, scancode: number)
 	if self.kbc then
 		self.kbc:releaseKey(scancode)
+	end
+end
+
+function Machine.pressExtendedKey(self: Machine, scancode: number)
+	if self.kbc then
+		self.kbc:pressExtendedKey(scancode)
+	end
+end
+
+function Machine.releaseExtendedKey(self: Machine, scancode: number)
+	if self.kbc then
+		self.kbc:releaseExtendedKey(scancode)
 	end
 end
 

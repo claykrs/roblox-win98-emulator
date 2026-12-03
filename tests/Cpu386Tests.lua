@@ -1087,7 +1087,9 @@ T("pic_priority_and_slave_eoi", function(expect)
 	expect(pic.slave.isr == 1 and pic.master.isr == 4, "slave/cascade in service")
 	pic:out8(0xA0, 0x20)
 	expect(pic.slave.isr == 0, "slave EOI left ISR set")
-	expect(pic.master.isr == 0, "slave EOI did not release cascade")
+	expect(pic.master.isr == 4, "slave EOI must not touch the master")
+	pic:out8(0x20, 0x20)
+	expect(pic.master.isr == 0, "master EOI did not release cascade")
 end)
 
 T("sib_index_with_disp32", function(expect)
@@ -1750,6 +1752,24 @@ T("xadd_sets_flags_like_add", function(expect)
 	cpu:executeStep()
 	expect(cpu:rr32(0) == 0 and cpu:rr32(3) == 0xFFFFFFFF, "xadd exchange")
 	expect(band(cpu.flags, 0x41) == 0x41, ("ZF/CF after -1+1: flags=%X"):format(cpu.flags))
+end)
+
+-- Audit 2026-12-03: an IRQ8 nested inside IRQ3, ended slave-then-master, must
+-- leave IRQ3 in service until its own EOI.
+T("nested_slave_irq_eoi_keeps_the_interrupted_master_irq_in_service", function(expect)
+	const pic = Pic.new()
+	pic.master.imr = 0
+	pic.slave.imr = 0
+	pic:raise(3)
+	pic:acknowledge()
+	pic:raise(8)
+	expect(pic:nextPending() == 0x70, "IRQ8 preempts IRQ3")
+	pic:acknowledge()
+	pic:out8(0xA0, 0x20) -- slave EOI
+	pic:out8(0x20, 0x20) -- master EOI (IR2)
+	expect(pic.master.isr == 0x08, ("IRQ3 still in service: isr=%02X"):format(pic.master.isr))
+	pic:out8(0x20, 0x20)
+	expect(pic.master.isr == 0, "IRQ3 EOI")
 end)
 
 return TESTS

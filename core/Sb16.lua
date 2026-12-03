@@ -275,6 +275,8 @@ function Sb16.in8(self: Sb16, port: number): number
 		return self.mixerRegs[self.mixerAddress] or 0
 	elseif port == self.base + 6 then
 		return 0xFF
+	elseif port == self.base + 0x0C then
+		return 0x7F -- DSP write status: bit 7 clear, ready for a command/data byte
 	elseif port == self.base + 8 or port == 0x388 then
 		return 0 -- FM timer status: no expired timers
 	elseif port == self.base + 9 or port == 0x389 then

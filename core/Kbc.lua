@@ -48,6 +48,8 @@ export type Kbc = typeof(setmetatable(
 		mouseMove: (self: Kbc, dx: number, dy: number, buttons: number?) -> (),
 		takeIrq1: (self: Kbc) -> boolean,
 		takeIrq12: (self: Kbc) -> boolean,
+		pressExtendedKey: (self: Kbc, scancode: number) -> (),
+		releaseExtendedKey: (self: Kbc, scancode: number) -> (),
 		reset: (self: Kbc) -> (),
 	},
 	Kbc
@@ -113,18 +115,31 @@ local function status(self: Kbc): number
 	return value
 end
 
-local function queueByte(self: Kbc, value: number, aux: boolean)
-	self.queue[#self.queue + 1] = { value = band(value, 0xFF), aux = aux }
-	if aux then
+-- The 8042 has one output buffer: only the byte at the front of the queue is
+-- visible, so only its device's IRQ may fire. Arming IRQ1 while a mouse byte
+-- is in front (or IRQ12 under a key byte) makes that handler read the other
+-- device's data, and the byte it was meant for never raises its IRQ again.
+local function armFront(self: Kbc)
+	const front = self.queue[1]
+	if not front then
+		return
+	end
+	if front.aux then
 		if band(self.config, 0x02) ~= 0 then
 			self.irq12 = true
 			self.irq12Armed = true
 		end
-	else
-		if band(self.config, 0x01) ~= 0 then
-			self.irq1 = true
-			self.irq1Armed = true
-		end
+	elseif band(self.config, 0x01) ~= 0 then
+		self.irq1 = true
+		self.irq1Armed = true
+	end
+end
+
+local function queueByte(self: Kbc, value: number, aux: boolean)
+	const queue = self.queue
+	queue[#queue + 1] = { value = band(value, 0xFF), aux = aux }
+	if #queue == 1 then
+		armFront(self)
 	end
 end
 
@@ -159,6 +174,24 @@ function Kbc.releaseKey(self: Kbc, scancode: number)
 	queueByte(self, bor(0x80, band(scancode, 0x7F)), false)
 end
 
+-- Extended set-1 keys (arrows, right Ctrl/Alt, keypad Enter/Divide...) come as
+-- 0xE0xx: the E0 prefix, then the make or break code.
+function Kbc.pressExtendedKey(self: Kbc, scancode: number)
+	if not self.keyboardEnabled then
+		return
+	end
+	queueByte(self, 0xE0, false)
+	queueByte(self, band(scancode, 0x7F), false)
+end
+
+function Kbc.releaseExtendedKey(self: Kbc, scancode: number)
+	if not self.keyboardEnabled then
+		return
+	end
+	queueByte(self, 0xE0, false)
+	queueByte(self, bor(0x80, band(scancode, 0x7F)), false)
+end
+
 function Kbc.mouseMove(self: Kbc, dx: number, dy: number, buttons: number?)
 	-- Packets need data reporting on (0xF4) and the aux clock enabled (config bit 5 clear).
 	if not self.mouseEnabled or band(self.config, 0x20) ~= 0 then
@@ -171,28 +204,18 @@ function Kbc.takeIrq1(self: Kbc): boolean
 	if band(self.config, 0x01) == 0 or not self.irq1Armed then
 		return false
 	end
-	for _, entry in self.queue do
-		if not entry.aux then
-			self.irq1Armed = false
-			return true
-		end
-	end
 	self.irq1Armed = false
-	return false
+	const front = self.queue[1]
+	return front ~= nil and not front.aux
 end
 
 function Kbc.takeIrq12(self: Kbc): boolean
 	if band(self.config, 0x02) == 0 or not self.irq12Armed then
 		return false
 	end
-	for _, entry in self.queue do
-		if entry.aux then
-			self.irq12Armed = false
-			return true
-		end
-	end
 	self.irq12Armed = false
-	return false
+	const front = self.queue[1]
+	return front ~= nil and front.aux
 end
 
 function Kbc.in8(self: Kbc, port: number): number
@@ -204,19 +227,12 @@ function Kbc.in8(self: Kbc, port: number): number
 	if port == 0x60 then
 		const entry = table.remove(self.queue, 1)
 		if entry then
-			-- One byte per interrupt, as on a real 8042: if more bytes of the
-			-- same device are queued (make/break codes, the rest of a 3-byte
-			-- mouse packet), arm the next edge now so it is delivered after EOI.
-			for _, queued in self.queue do
-				if queued.aux == entry.aux then
-					if entry.aux then
-						self.irq12Armed = true
-					else
-						self.irq1Armed = true
-					end
-					break
-				end
-			end
+			-- One byte per interrupt, as on a real 8042: the next byte (the
+			-- rest of a make/break sequence or mouse packet, or the other
+			-- device's data) arms its own IRQ once it reaches the buffer.
+			self.irq1Armed = false
+			self.irq12Armed = false
+			armFront(self)
 			return entry.value
 		end
 		return 0xFF
@@ -314,6 +330,8 @@ function Kbc.out8(self: Kbc, port: number, value: number)
 		if command == 0x60 then
 			self.config = value
 			self.pendingData = nil
+			-- Enabling an IRQ with data already waiting raises it.
+			armFront(self)
 		elseif command == 0xD4 then
 			self.pendingData = nil
 			guestMouseByte(self, value)
