@@ -203,7 +203,7 @@ local function pathKey(path: { any }): string
 	for i, key in path do
 		parts[i] = typeof(key) .. ":" .. tostring(key)
 	end
-	return table.concat(parts, "\x1F")
+	return table.concat(parts, "\31")
 end
 
 -- `prefer` (the reference machine's canonical paths) is walked first, so a
