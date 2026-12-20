@@ -1,6 +1,6 @@
 # RVPC — a Windows 98 PC emulator written in Luau
 
-[![CI](https://github.com/claykrs/RVPC/actions/workflows/ci.yml/badge.svg)](https://github.com/claykrs/RVPC/actions/workflows/ci.yml)
+[![CI](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Language](https://img.shields.io/badge/language-Luau-orange)
 ![Tests](https://img.shields.io/badge/assertions-2000%2B-brightgreen)
@@ -45,15 +45,14 @@ See [status](#status) for what is left.
 > working desktop with mouse and keyboard under Lune, and boots to the desktop
 > inside Roblox Studio. What is left:
 >
-> - Studio **Play** session: Windows 98 boots to the desktop and the keyboard
->   and F8 capture are verified. Moving the pointer needs a real mouse (the
->   automation tools can't send relative motion), so that is still to confirm;
->   Tab and Escape now reach the guest (untested after the fix).
+> - Studio **Play** session: Windows 98 boots to the desktop with keyboard and
+>   mouse. Clicking the screen captures the mouse (F8 releases it); clicks were
+>   lost before because an uncaptured click over the shell arrives as
+>   GUI-processed input.
 > - Speed: a Windows boot still takes ~17–22 minutes in Studio. More
 >   interpreter work (block caching, fewer per-instruction checks) is the next lever.
 > - Display tops out at 640×480×16 with the stock driver; a VBE/Bochs display
 >   driver would allow more colours.
-> - The boot logo (320×400) is shown without aspect correction in the shell.
 
 | | |
 | --- | --- |
@@ -118,7 +117,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio (~1.4B steps in ~22 min, ~1M steps/s), its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
-| Roblox Studio Play mode | 🟡 the client boots Windows 98 to the desktop at ~1.4M steps/s with its disk streamed through a server script (`Win98DiskBridge`); keyboard and F8 mouse capture work, pointer motion still to confirm with a real mouse |
+| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop at ~1.4M steps/s with its disk streamed through a server script (`Win98DiskBridge`); keyboard, pointer and clicks reach the guest (click the screen to capture the mouse) |
 | Speed | ~0.77M guest instructions/s headless on busy Win98 code (native codegen, code-page fetch window) — a Windows boot takes ~1 hour, a full install many hours |
 
 ## Quick start
@@ -143,8 +142,9 @@ lune run tools/build_rbxmx.lua               # writes the importable Rvpc.rbxmx
 ```
 
 Import `Rvpc.rbxmx` into a place and press Play. The shell presents the VGA
-frame through an `EditableImage` and bridges keyboard and mouse input
-(F8 captures the mouse for the guest; F8 again releases it).
+frame through an `EditableImage` at the monitor's 4:3 aspect and bridges
+keyboard and mouse input. Click the screen (or press F8) to capture the mouse
+for the guest; F8 releases it.
 
 To play your own Windows 98 disk in Studio, build a local test place. The disk
 stays on your PC, served on 127.0.0.1 only. Never publish this place.

@@ -8,9 +8,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: CompeyDev/setup-rokit@v0.1.2
+
+      # rokit only exposes `luau`; the type check needs `luau-analyze`.
+      - name: Install luau-analyze
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/luau.zip" https://github.com/luau-lang/luau/releases/download/0.745/luau-ubuntu.zip
+          unzip -q "$RUNNER_TEMP/luau.zip" luau-analyze -d "$HOME/.rokit/bin"
 
       - name: Check
         run: lune run tools/check.lua
