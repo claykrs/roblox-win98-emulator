@@ -11,13 +11,21 @@ const RunService = game:GetService("RunService")
 const UserInputService = game:GetService("UserInputService")
 
 const Boot = require(script.Parent.Boot)
+const FrameBudget = require(script.Parent.FrameBudget)
 
 const Shell = {}
 
 const CAPTURE_HOTKEY = Enum.KeyCode.F8
 
 export type Options = {
+	-- Seconds of emulation per frame. By default it adapts between minBudget and
+	-- maxBudget so that frames keep arriving at targetFps; timeBudget fixes it.
 	timeBudget: number?,
+	minBudget: number?,
+	maxBudget: number?,
+	targetFps: number?,
+	-- Screen updates per second at most (default 60).
+	presentRate: number?,
 	maxStepsPerFrame: number?,
 	stepChunk: number?,
 	-- Injection hooks: a ready machine, a factory, or a container to search for
@@ -231,10 +239,7 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 		return "ERR unknown " .. tostring(command)
 	end
 
-	if okView then
-		view.Frame.AnchorPoint = Vector2.new(0.5, 0.5)
-		view.Frame.Position = UDim2.fromScale(0.5, 0.47)
-	else
+	if not okView then
 		makeErrorLabel(display, tostring(view))
 		view = nil
 	end
@@ -258,15 +263,17 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 	local steps = 0
 	local frames = 0
 	local statusTime = 0
-	local textTime = 0
+	local lineTime = 0
 	local screenTime = 0
+	local presentTime = 0
 	local fps = 0
 	local machineMsTotal = 0
 	local pollMsTotal = 0
-	local pollCount = 0
 	local stepsMark = 0
 	local maxFrameMs = 0
 	local running = true
+	const frameBudget = FrameBudget.new(cfg)
+	const presentInterval = 1 / (cfg.presentRate or 60)
 
 	local function statusText(): string
 		local pc = "--"
@@ -319,12 +326,12 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 			maxFrameMs = dt * 1000
 		end
 		const ok, err = pcall(function()
+			const budget = cfg.timeBudget or frameBudget:Step(dt)
 			input:Step()
 			local machineMs = 0
 			local pollMs = 0
 			if machine then
 				const started = os.clock()
-				const budget = cfg.timeBudget or 0.006
 				const maxSteps = cfg.maxStepsPerFrame or 250000
 				const chunk = cfg.stepChunk or 500
 				local frameSteps = 0
@@ -338,34 +345,22 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				until frameSteps >= maxSteps or os.clock() - started >= budget
 				machineMs = (os.clock() - started) * 1000
 			end
-			-- Text-mode writes land in plain B8000 RAM, not the VGA aperture, so
-			-- the core cannot see them dirty. Repaint text mode at 20 Hz; the
-			-- 1 MiB full-frame upload stays modest at that rate.
-			textTime += dt
-			local forceText = false
-			if
-				machine
-				and type(vga.isTextMode) == "function"
-				and vga:isTextMode()
-				and textTime >= 0.05
-			then
-				forceText = true
-				textTime = 0
+			lineTime += dt
+			screenTime += dt
+			if machine and lineTime >= 0.25 and vga:isTextMode() then
+				lineTime = 0
 				-- publish the guest's top screen lines for external drivers
-				local text = machine:outputText()
-				local first = string.match(text, "[^\n]+") or ""
-				background:SetAttribute("ScreenLine", first)
-				screenTime += dt
+				const screen = machine:outputText()
+				background:SetAttribute("ScreenLine", string.match(screen, "[^\n]+") or "")
 				if screenTime >= 2 then
 					screenTime = 0
-					background:SetAttribute("ScreenText", string.sub(text, 1, 1200))
+					background:SetAttribute("ScreenText", string.sub(screen, 1, 1200))
 				end
 				-- FreeDOS floppy-edition install support: when the guest asks
 				-- for a package diskette, swap the image into drive A. The
 				-- boot factory exposes the embedded set as machine.floppyDisks.
 				local disks = machine.floppyDisks
 				if disks and machine.fdc then
-					local screen = machine:outputText()
 					-- the guest labels diskettes "x86-DSK1"; the table keys are
 					-- "x86DSK01", so normalize punctuation and pad the number
 					local label = string.match(screen, "diskette %S+ %((.-)%) in A")
@@ -386,20 +381,24 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 					end
 				end
 			end
-			if view then
+			presentTime += dt
+			-- The margin keeps a 60 Hz limit from skipping frames of a display
+			-- that runs at 60 Hz give or take some jitter.
+			if view and presentTime >= presentInterval * 0.9 then
+				presentTime = math.clamp(presentTime - presentInterval, 0, presentInterval)
 				const pollStart = os.clock()
-				view:Poll(forceText)
+				view:Poll()
 				pollMs = (os.clock() - pollStart) * 1000
 			end
 			-- perf telemetry for live tuning (read from the Studio property panel)
 			machineMsTotal += machineMs
 			pollMsTotal += pollMs
-			pollCount += 1
 			frames += 1
 			statusTime += dt
 			if statusTime >= 0.5 then
 				fps = frames / statusTime
 				gui:SetAttribute("RvpcFps", math.floor(fps))
+				gui:SetAttribute("RvpcBudgetMs", math.floor(budget * 10000) / 10)
 				gui:SetAttribute("RvpcMachineMs", math.floor(machineMsTotal / frames * 10) / 10)
 				gui:SetAttribute("RvpcPollMs", math.floor(pollMsTotal / frames * 100) / 100)
 				gui:SetAttribute("RvpcStepsPerS", math.floor((steps - stepsMark) / statusTime))
@@ -407,7 +406,6 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				maxFrameMs = 0
 				machineMsTotal = 0
 				pollMsTotal = 0
-				pollCount = 0
 				stepsMark = steps
 				frames = 0
 				statusTime = 0
@@ -416,6 +414,7 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 		end)
 		if not ok then
 			running = false
+			input:SetEnabled(false) -- give the cursor back
 			status.Text = "RVPC error: " .. tostring(err)
 			if view and view.Status then
 				view.Status.Text = tostring(err)
@@ -450,6 +449,7 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				view:Destroy()
 			end
 			gui:Destroy()
+			shellGui:Destroy()
 		end,
 	}
 

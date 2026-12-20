@@ -78,6 +78,8 @@ const SCANCODES: { [string]: number } = {
 	RightAlt = 0xE038,
 	LeftMeta = 0xE05B,
 	RightMeta = 0xE05C,
+	LeftSuper = 0xE05B, -- what Roblox calls the Windows key
+	RightSuper = 0xE05C,
 	Menu = 0xE05D,
 
 	-- Function row.
