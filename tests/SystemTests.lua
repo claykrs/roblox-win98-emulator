@@ -986,4 +986,56 @@ T("pic_icw1_clears_the_mask_and_selects_irr", function(expect)
 	expect(pic:in8(0x20) == 0x08, "ICW1 did not select IRR")
 end)
 
+T("guest_stores_reach_the_vbe_linear_framebuffer", function(expect)
+	const m = freshMachine()
+	flat32(m)
+	const vga = m.vga
+	for _, reg in { { 1, 800 }, { 2, 600 }, { 3, 32 }, { 4, 0x41 } } do
+		vga:out16(0x1CE, reg[1])
+		vga:out16(0x1CF, reg[2])
+	end
+	const at = 0xE0000000 + (20 * 800 + 10) * 4
+	putCode(m, 0x1000, {
+		0xBF, -- MOV EDI,at
+		band(at, 0xFF),
+		band(rshift(at, 8), 0xFF),
+		band(rshift(at, 16), 0xFF),
+		rshift(at, 24),
+		0xB8, -- MOV EAX,0x00123456
+		0x56,
+		0x34,
+		0x12,
+		0x00,
+		0x89, -- MOV [EDI],EAX
+		0x07,
+		0x8B, -- MOV EBX,[EDI]
+		0x1F,
+		0x83, -- ADD EDI,4
+		0xC7,
+		0x04,
+		0xB9, -- MOV ECX,8
+		0x08,
+		0x00,
+		0x00,
+		0x00,
+		0xF3, -- REP STOSD
+		0xAB,
+		0xF4,
+	})
+	m:run(40)
+	expect(m.cpu:rr32(3) == 0x00123456, ("EBX=%08X"):format(m.cpu:rr32(3)))
+	const pixels = vga:snapshotRGBA()
+	for x = 10, 18 do
+		const o = (20 * 800 + x) * 4
+		const r, g, b =
+			buffer.readu8(pixels, o), buffer.readu8(pixels, o + 1), buffer.readu8(pixels, o + 2)
+		expect(
+			r == 0x12 and g == 0x34 and b == 0x56,
+			("pixel %d = %02X%02X%02X"):format(x, r, g, b)
+		)
+	end
+	const o = (20 * 800 + 19) * 4
+	expect(buffer.readu8(pixels, o) == 0, "pixel past the string")
+end)
+
 return TESTS
