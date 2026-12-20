@@ -237,8 +237,10 @@ T("configure_lock_dumpreg_invalid_format", function(expect)
 
 	send(fdc, 0x13, 0x00, 0x0F, 0x00)
 	send(fdc, 0x12, 0x00)
+	send(fdc, 0x94) -- LOCK, then UNLOCK: one result byte each
+	expect(result(fdc, 1)[1] == 0x10, "LOCK result")
 	send(fdc, 0x14)
-	send(fdc, 0x18)
+	expect(result(fdc, 1)[1] == 0x00, "UNLOCK result")
 	expect(not fdc:takeIrq(), "configuration commands raised IRQ")
 	send(fdc, 0x0E)
 	const dump = result(fdc, 10)
@@ -307,6 +309,135 @@ T("machine_routes_fdc_and_irq6", function(expect)
 	expect(m.fdc.drives[1].motor == false, "motor A unexpectedly on")
 	expect(band(m.pic.master.irr, 0x40) ~= 0, "IRQ6 not raised through the PIC")
 	expect(m.cmos.floppyType == 0x40, ("CMOS 0x10=%02X"):format(m.cmos.floppyType))
+end)
+
+T("verify_checks_sectors_and_returns_a_result_phase", function(expect)
+	const fdc = fresh({ floppy = makeImage() })
+	resetController(fdc)
+	send(fdc, 0x16, 0x00, 0, 0, 1, 2, 18, 0x1B, 0xFF)
+	expect(fdc:takeIrq(), "VERIFY raised no IRQ")
+	expect(rd(fdc, 4) == 0xD0, ("MSR=%02X"):format(rd(fdc, 4)))
+	local status = result(fdc, 7)
+	expect(status[1] == 0 and status[2] == 0, "VERIFY status")
+	expect(status[4] == 1 and status[5] == 0 and status[6] == 1, "VERIFY end position")
+	expect(rd(fdc, 4) == 0x80, "not idle after the results")
+	send(fdc, 0x16, 0x80, 0, 0, 3, 2, 18, 0x1B, 2) -- EC: two sectors
+	status = result(fdc, 7)
+	expect(status[4] == 0 and status[6] == 5, "VERIFY with a sector count")
+	fdc:takeIrq()
+	send(fdc, 0x16, 0x01, 0, 0, 1, 2, 18, 0x1B, 0xFF) -- drive B is empty
+	expect(band(result(fdc, 7)[1], 0x41) == 0x41, "VERIFY on an empty drive")
+end)
+
+T("specify_nd_selects_pio_transfers", function(expect)
+	const image = makeImage()
+	const fdc, dma, memory = fresh({ floppy = image })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	programChannel(dma, 0x1000, 512, 0x46)
+	send(fdc, 0x03, 0xAF, 0x03) -- ND = 1
+	send(fdc, 0x46, 0x00, 0, 0, 2, 2, 2, 0x1B, 0xFF)
+	expect(rd(fdc, 4) == 0xF0, ("PIO read MSR=%02X"):format(rd(fdc, 4)))
+	const data = result(fdc, 512)
+	expect(data[1] == 7 and data[2] == 10, "PIO data")
+	expect(result(fdc, 7)[1] == 0, "PIO status")
+	expect(memory:read8(0x1001) == 0, "DMA ran in non-DMA mode")
+	fdc:takeIrq()
+	send(fdc, 0x03, 0xAF, 0x02)
+	send(fdc, 0x46, 0x00, 0, 0, 2, 2, 2, 0x1B, 0xFF)
+	expect(rd(fdc, 4) == 0xD0 and memory:read8(0x1001) == 10, "DMA read after ND = 0")
+	result(fdc, 7)
+	send(fdc, 0x0E)
+	const dump = result(fdc, 10)
+	expect(dump[5] == 0xAF and dump[6] == 0x02 and dump[7] == 2, "DUMPREG parameters")
+end)
+
+T("sense_interrupt_sequences", function(expect)
+	const fdc = fresh({ floppy = makeImage() })
+	local function sense()
+		send(fdc, 0x08)
+		const st0 = rd(fdc, 5)
+		return st0, if rd(fdc, 4) == 0xD0 then rd(fdc, 5) else nil
+	end
+	local function checkReset(label)
+		expect(fdc:takeIrq(), label .. " IRQ")
+		for unit = 0, 3 do
+			const st0, pcn = sense()
+			expect(
+				st0 == 0xC0 + unit and pcn == 0,
+				("%s unit %d ST0=%02X"):format(label, unit, st0)
+			)
+		end
+		const st0, pcn = sense()
+		expect(st0 == 0x80 and pcn == nil, label .. ": sense without an interrupt")
+	end
+	wr(fdc, 2, 0x00)
+	expect(rd(fdc, 4) == 0x00, "ready while held in reset")
+	wr(fdc, 2, 0x0C)
+	checkReset("DOR reset")
+	wr(fdc, 4, 0x80)
+	checkReset("DSR reset")
+	send(fdc, 0x0F, 0x04, 12)
+	const st0, pcn = sense()
+	expect(st0 == 0x24 and pcn == 12, "SEEK sense")
+end)
+
+T("dma_terminal_count_ends_a_read_before_eot", function(expect)
+	const image = makeImage()
+	buffer.writeu8(image, 17 * 512, 0x71)
+	buffer.writeu8(image, 18 * 512, 0x72)
+	const fdc, dma, memory = fresh({ floppy = image })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	programChannel(dma, 0x1000, 1024, 0x46)
+	send(fdc, 0xE6, 0x00, 0, 0, 1, 2, 18, 0x1B, 0xFF)
+	local status = result(fdc, 7)
+	expect(status[1] == 0 and status[6] == 3, ("ST0=%02X R=%d"):format(status[1], status[6]))
+	expect(memory:read8(0x1200) == 7 and memory:read8(0x1400) == 0, "transfer length")
+
+	-- MT carries on to side 1 after the last sector of side 0.
+	programChannel(dma, 0x2000, 1024, 0x46)
+	send(fdc, 0xE6, 0x00, 0, 0, 18, 2, 18, 0x1B, 0xFF)
+	status = result(fdc, 7)
+	expect(band(status[1], 0xC0) == 0 and status[4] == 0, "MT status")
+	expect(status[5] == 1 and status[6] == 2, ("MT end H=%d R=%d"):format(status[5], status[6]))
+	expect(memory:read8(0x2000) == 0x71 and memory:read8(0x2200) == 0x72, "MT data")
+	expect(fdc.drives[1].track == 0, "a read moved the head")
+end)
+
+T("units_without_a_drive_and_random_writes_never_throw", function(expect)
+	const fdc = fresh({ floppy = makeImage() })
+	wr(fdc, 2, 0x0E) -- select unit 2
+	expect(rd(fdc, 7) == 0x80, "disk change on an absent unit")
+	for register = 0, 7 do
+		rd(fdc, register)
+	end
+	local seed = 7
+	const ok, err = pcall(function()
+		for _ = 1, 30000 do
+			seed = (seed * 1103515245 + 12345) % 0x80000000
+			const value = rshift(seed, 16)
+			if band(value, 0x700) == 0 then
+				wr(fdc, 2, value)
+			elseif band(value, 0x400) ~= 0 then
+				rd(fdc, band(value, 7))
+			else
+				wr(fdc, 5, value)
+			end
+		end
+	end)
+	expect(ok, tostring(err))
+end)
+
+T("controller_reset_leaves_the_disk_change_line", function(expect)
+	const fdc = fresh({ floppy = makeImage() })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	expect(rd(fdc, 7) == 0x80, "new disk")
+	send(fdc, 0x0F, 0x00, 1)
+	expect(rd(fdc, 7) == 0x00, "a step clears disk change")
+	resetController(fdc)
+	expect(rd(fdc, 7) == 0x00, "reset reported a disk change")
 end)
 
 return TESTS
