@@ -3,9 +3,11 @@ from clay 6:38am
 
 when scrolling and go bottom, u shoot to top
 
-add a safety feature somewhere for if i lose access again
+add a safety feature somewhere for if i lose access again (like a New button above chats, connects differently or smth)
 cuz like i always need access
 figure a method out
+
+delete these last 2 github edits
 
 also if no tasks
 find a task
