@@ -8,6 +8,7 @@
 local Memory = require("../core/Memory")
 local Cpu = require("../core/Cpu")
 local Machine = require("../core/Machine")
+local Pic = require("../core/Pic")
 
 local CODE, SIZE = 0x10000, 0x400
 local RAM = 0x200000
@@ -42,15 +43,28 @@ add(PLAIN, 0xF2, 0xF3)
 add(PLAIN, 0xF5)
 add(PLAIN, 0xF8, 0xF9)
 add(PLAIN, 0xFC, 0xFE)
+add(PLAIN, 0x17)
+add(PLAIN, 0x9A)
+add(PLAIN, 0x9D)
+add(PLAIN, 0xC8)
+add(PLAIN, 0xCA, 0xCB)
+add(PLAIN, 0xCD)
+add(PLAIN, 0xCF)
+add(PLAIN, 0xE4, 0xE7)
+add(PLAIN, 0xEA)
+add(PLAIN, 0xEC, 0xEF)
+add(PLAIN, 0xF6, 0xF7)
+add(PLAIN, 0xFB)
 add(ESCAPED, 0x80, 0x9F)
 add(ESCAPED, 0xA3, 0xA5)
 add(ESCAPED, 0xAB, 0xAD)
 add(ESCAPED, 0xAF)
+add(ESCAPED, 0xB2)
 add(ESCAPED, 0xB6, 0xB7)
 add(ESCAPED, 0xBA, 0xBF)
 
-local function build(slow)
-	local m = Machine.new({ Memory = Memory, Cpu = Cpu }, {
+local function build(slow, deps)
+	local m = Machine.new(deps or { Memory = Memory, Cpu = Cpu }, {
 		memorySize = RAM,
 		cpu = { cpuLevel = "486" },
 	})
@@ -229,7 +243,281 @@ local function fuzz(protected, rounds, seedValue)
 	end
 end
 
+-- One small program per cached path: the cache and the interpreter run it in
+-- chunks of every length up to 7 and must agree after each chunk (registers,
+-- flags, segments, TSC, memory). `slowMax` bounds the instructions the cache
+-- left to the interpreter, so a path that silently fell back fails too.
+local function hex(text)
+	local out = {}
+	for byte in text:gmatch("%x%x") do
+		out[#out + 1] = tonumber(byte, 16)
+	end
+	return out
+end
+local function program(spec)
+	return function(expect)
+		local deps = { Memory = Memory, Cpu = Cpu, Pic = if spec.irq then Pic else nil }
+		local code = buffer.create(SIZE)
+		buffer.fill(code, 0, 0xF4)
+		for at, text in spec.code do
+			for i, byte in hex(text) do
+				buffer.writeu8(code, at + i - 1, byte)
+			end
+		end
+		local regs =
+			{ 0x11, 0x22, 0x33, 0x44, if spec.protected then 0x70000 else 0x8000, 0x55, 0x66, 0x77 }
+		for chunk = 1, 7 do
+			local machines = {}
+			for i, slow in { false, true } do
+				local m = build(slow, deps)
+				seed(m, code, regs, spec.protected, spec.flags or 2)
+				if spec.setup then
+					spec.setup(m)
+				end
+				machines[i] = m
+			end
+			local fast, slow = machines[1], machines[2]
+			local same, where = true, ""
+			for _ = 1, 400 // chunk do
+				fast:run(chunk)
+				slow:run(chunk)
+				local a = dump(fast) .. (" tsc=%d irq=%d"):format(fast.cpu.tsc, fast.irqCount or 0)
+				local b = dump(slow) .. (" tsc=%d irq=%d"):format(slow.cpu.tsc, slow.irqCount or 0)
+				if a ~= b then
+					same, where = false, "\n      cache       " .. a .. "\n      interpreter " .. b
+					break
+				end
+				if buffer.tostring(fast.mem.buf) ~= buffer.tostring(slow.mem.buf) then
+					same, where = false, "memory"
+					break
+				end
+				if fast.cpu.halted then
+					break
+				end
+			end
+			expect(same, ("chunk %d: %s"):format(chunk, where))
+			expect(fast.cpu.halted, ("chunk %d: did not reach HLT"):format(chunk))
+			if spec.check then
+				spec.check(expect, fast)
+			end
+			local ran = fast.cpu.fastStats().slow
+			expect(
+				ran <= spec.slowMax,
+				("chunk %d: %d instructions left to the interpreter"):format(chunk, ran)
+			)
+			if not same then
+				return
+			end
+		end
+	end
+end
+
+local REAL_DS = 0x40000 -- DS = 4000h in real mode
+local function far(m, at, offset, selector)
+	m.mem:write16(at, offset)
+	m.mem:write16(at + 2, selector)
+end
+local function vector(m, n, offset)
+	far(m, n * 4, offset, CODE / 16)
+end
+local function pendingTimer(m)
+	m.pic.master.imr = 0
+	m.pic:raise(0)
+	vector(m, 8, 0x80)
+end
+
 return {
 	{ name = "random 16-bit real mode", run = fuzz(false, 150, 20261) },
 	{ name = "random 32-bit protected mode", run = fuzz(true, 150, 777) },
+	{
+		name = "cache: size-prefixed near call, jmp, ret and jcc",
+		run = program({
+			code = {
+				[0x00] = "66 E8 06 00 00 00", -- call 0Ch (32-bit displacement)
+				[0x06] = "66 E9 02 00 00 00", -- jmp 0Eh
+				[0x0C] = "66 C3", -- ret (pops 4)
+				[0x0E] = "66 0F 84 01 00 00 00 90", -- jz +1
+				[0x16] = "F4",
+			},
+			flags = 0x42,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: real-mode far call, jmp and retf",
+		run = program({
+			code = {
+				[0x00] = "9A 10 00 00 10", -- call 1000:0010
+				[0x05] = "EA 20 00 00 10", -- jmp 1000:0020
+				[0x10] = "CA 02 00", -- retf 2
+				[0x20] = "FF 1E 40 00", -- call far [40h]
+				[0x24] = "FF 2E 44 00", -- jmp far [44h]
+				[0x30] = "CB", -- retf
+				[0x34] = "66 9A 50 00 00 00 00 10", -- call far 1000:00000050 (o32)
+				[0x3C] = "F4",
+				[0x50] = "66 CB", -- retf (o32)
+			},
+			setup = function(m)
+				far(m, REAL_DS + 0x40, 0x30, 0x1000)
+				far(m, REAL_DS + 0x44, 0x34, 0x1000)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: real-mode INT and IRET (IRET sets IF: interrupt shadow)",
+		run = program({
+			code = {
+				[0x00] = "CD 40", -- int 40h
+				[0x02] = "FA CD 41", -- cli; int 41h
+				[0x05] = "43 43 F4", -- inc bx (shadow); inc bx; hlt
+				[0x60] = "40 CF", -- inc ax; iret
+				[0x70] = "89 E5 81 4E 04 00 02 CF", -- mov bp,sp; or [bp+4],200h; iret
+				[0x80] = "41 B0 20 E6 20 CF", -- timer: inc cx; EOI; iret
+			},
+			irq = true,
+			setup = function(m)
+				vector(m, 0x40, 0x60)
+				vector(m, 0x41, 0x70)
+				pendingTimer(m)
+				m.cpu.flags = 2 -- IF clear: the timer waits for the IRET
+			end,
+			check = function(expect, m)
+				expect(m.irqCount == 1, "timer delivered once")
+				expect(
+					buffer.readu16(m.cpu.regs, 12) == 0x46,
+					"the shadowed INC ran before the interrupt"
+				)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: PUSHA, POPA, ENTER and LEAVE (16 and 32 bits)",
+		run = program({
+			code = {
+				[0x00] = "60 66 60 66 61 61",
+				[0x06] = "C8 10 00 00 C9 66 C8 08 00 00 66 C9 F4",
+			},
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: POPF that sets IF holds the pending interrupt for one instruction",
+		run = program({
+			code = {
+				[0x00] = "FA 68 02 02 9D 43 43 F4", -- cli; push 202h; popf; inc bx; inc bx; hlt
+				[0x80] = "41 B0 20 E6 20 CF",
+			},
+			irq = true,
+			setup = pendingTimer,
+			check = function(expect, m)
+				expect(m.irqCount == 1, "timer delivered once")
+				expect(
+					m.mem:read16(0x30000 + 0x8000 - 6) == 6,
+					"interrupt taken after the shadowed INC"
+				)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: STI holds the pending interrupt for one instruction",
+		run = program({
+			code = {
+				[0x00] = "FA 90 FB 43 43 F4", -- cli; nop; sti; inc bx; inc bx; hlt
+				[0x80] = "41 B0 20 E6 20 CF",
+			},
+			irq = true,
+			setup = pendingTimer,
+			check = function(expect, m)
+				expect(m.irqCount == 1, "timer delivered once")
+				expect(
+					m.mem:read16(0x30000 + 0x8000 - 6) == 4,
+					"interrupt taken after the shadowed INC"
+				)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: MOV SS, POP SS and LSS",
+		run = program({
+			code = {
+				[0x00] = "B8 00 31 8E D0 16 17", -- mov ax,3100h; mov ss,ax; push ss; pop ss
+				[0x07] = "0F B2 36 40 00 66 0F B2 36 48 00 50 F4", -- lss si,[40h]; lss esi,[48h]; push ax
+			},
+			setup = function(m)
+				far(m, REAL_DS + 0x40, 0x7000, 0x3200)
+				m.mem:write32(REAL_DS + 0x48, 0x6000)
+				m.mem:write16(REAL_DS + 0x4C, 0x3300)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: IN and OUT",
+		run = program({
+			code = {
+				[0x00] = "B0 FE E6 21 E4 21 BA 21 00 EC", -- mask; in al,21h; in al,dx
+				[0x0A] = "66 ED E5 20 B0 00 EE F4", -- in eax,dx; in ax,20h; unmask
+				[0x80] = "41 B0 20 E6 20 CF",
+			},
+			irq = true,
+			setup = function(m)
+				pendingTimer(m)
+				m.pic.master.imr = 0xFF
+			end,
+			flags = 0x202,
+			check = function(expect, m)
+				expect(m.irqCount == 1, "the OUT that unmasked the timer let it in")
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: SHLD, SHRD, BT, BTS, BTR, BTC, BSF and BSR",
+		run = program({
+			code = {
+				[0x00] = "B8 34 12 BA 78 56 0F A4 D0 04 0F AC D0 0C", -- shld ax,dx,4; shrd ax,dx,12
+				[0x0E] = "B1 11 0F A5 D0 66 0F AD D0 0F A3 D0 0F BA E8 03", -- shld/shrd by cl; bt; bts
+				[0x1E] = "0F AB 16 40 00 BA F0 FF 0F B3 16 40 00 0F BB 16 42 00", -- bts/btr/btc mem
+				[0x30] = "0F BC C2 0F BD C2 31 D2 0F BC C2", -- bsf; bsr; bsf of zero
+				[0x3B] = "0F A4 16 40 00 05 B1 10 0F A5 16 40 00 F4", -- shld mem; count 16
+			},
+			setup = function(m)
+				m.mem:write32(REAL_DS + 0x3C, 0x89ABCDEF)
+				m.mem:write32(REAL_DS + 0x40, 0x13579BDF)
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: MUL, IMUL, DIV and IDIV on 8, 16 and 32 bits",
+		run = program({
+			code = {
+				[0x00] = "B8 F0 00 B3 07 F6 E3 F6 EB F6 F3 F6 FB", -- mul/imul/div/idiv bl
+				[0x0D] = "B8 00 80 BB 03 00 F7 E3 F7 EB BA 01 00 F7 F3 99 F7 FB",
+				[0x1F] = "66 B8 78 56 34 12 66 BA 05 00 00 00 66 BB 00 00 01 00 66 F7 F3", -- 64/32
+				[0x34] = "66 99 66 F7 FB 66 BB FF FF FF FF 66 F7 FB", -- cdq; idiv ebx; idiv -1
+				[0x42] = "66 BA FF FF FF FF 66 B8 00 00 00 80 66 BB 07 00 00 00 66 F7 FB", -- negative
+				[0x57] = "B1 00 F6 F1", -- div cl with cl = 0: #DE
+			},
+			slowMax = 2,
+		}),
+	},
+	{
+		name = "cache: ring-0 PUSHA, POPA, POPF, STI, ENTER, POP SS, BTS, DIV and IN",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "60 61 66 60 66 61 9C 68 00 32 00 00 9D FB FA", -- pushfd; popfd sets IOPL 3
+				[0x0F] = "C8 10 00 00 C9 16 17", -- enter/leave; push ss; pop ss
+				[0x16] = "BA F0 FF FF FF 0F AB 15 00 00 03 00 0F A3 15 00 00 03 00",
+				[0x29] = "B8 78 56 34 12 BA 05 00 00 00 BB 00 00 01 00 F7 F3 F7 FB",
+				[0x3C] = "E4 21 F4",
+			},
+			slowMax = 1,
+		}),
+	},
 }
