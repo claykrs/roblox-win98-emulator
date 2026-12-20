@@ -15,11 +15,24 @@ const DEFAULT_DMA = 1
 const PARAM_COUNTS: { [number]: number } = {
 	[0x10] = 1, -- direct DAC
 	[0x14] = 2, -- single-cycle 8-bit DMA
-	[0x1C] = 2, -- auto-init 8-bit DMA
+	[0x80] = 2, -- silence
+	[0xE0] = 1, -- identification: answers the complement
+	[0xE4] = 1, -- write test register
 	[0x40] = 1, -- time constant
 	[0x41] = 2, -- sample rate
 	[0x48] = 2, -- block size
 }
+
+-- Bxh (16-bit) and Cxh (8-bit) DMA commands take a mode byte and a length.
+local function paramCount(command: number): number
+	if command >= 0xB0 and command <= 0xCF then
+		return 3
+	end
+	return PARAM_COUNTS[command] or 0
+end
+
+-- The machine calls tick() once per this many PIT input clocks.
+const TICK_SECONDS = 1024 / 1193182
 
 export type Config = {
 	base: number?,
@@ -60,6 +73,8 @@ export type Sb16 = typeof(setmetatable(
 		autoinit: boolean,
 		paused: boolean,
 		irqPending: boolean,
+		elapsed: number, -- seconds since the current block started
+		testRegister: number,
 		lastCommand: number,
 		lastDac: number,
 		in8: (self: Sb16, port: number) -> number,
@@ -118,6 +133,7 @@ function Sb16.new(config: Config?): Sb16
 	self.fmRegs = {}
 	self.fmAddress = 0
 	self.lastCommand = 0
+	self.testRegister = 0
 	self.lastDac = 0
 	self:resetDsp()
 	return self
@@ -138,6 +154,7 @@ function Sb16.resetDsp(self: Sb16)
 	self.autoinit = false
 	self.paused = false
 	self.irqPending = false
+	self.elapsed = 0
 	self.lastDac = 0
 	if self.dma then
 		self.dma:request(self.dmaChannel, false)
@@ -170,7 +187,7 @@ local function dspWrite(self: Sb16, value: number)
 		return
 	end
 	self.lastCommand = value
-	const needed = PARAM_COUNTS[value] or 0
+	const needed = paramCount(value)
 	if needed == 0 then
 		self:executeCommand(value, {})
 	else
@@ -178,6 +195,20 @@ local function dspWrite(self: Sb16, value: number)
 		self.pendingParams = {}
 		self.pendingNeeded = needed
 	end
+end
+
+local function startPlayback(self: Sb16, blockSize: number, autoinit: boolean)
+	self.blockSize = blockSize
+	self.autoinit = autoinit
+	self.remaining = blockSize
+	self.active = true
+	self.paused = false
+	self.irqPending = false
+	self.elapsed = 0
+	if self.dma then
+		self.dma:request(self.dmaChannel, true)
+	end
+	self:pump()
 end
 
 function Sb16.executeCommand(self: Sb16, command: number, params: { number })
@@ -191,18 +222,28 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 			buffer.writeu8(sample, 0, self.lastDac)
 			self.sink(sample)
 		end
-	elseif command == 0x14 or command == 0x1C then
-		const length = bor(params[1] or 0, lshift(params[2] or 0, 8))
-		self.blockSize = length + 1
-		self.autoinit = command == 0x1C
-		self.remaining = self.blockSize
-		self.active = true
-		self.paused = false
-		self.irqPending = false
-		if self.dma then
-			self.dma:request(self.dmaChannel, true)
+	elseif command == 0x14 then
+		startPlayback(self, bor(params[1], lshift(params[2], 8)) + 1, false)
+	elseif command == 0x1C then
+		-- Auto-init takes no parameters; 48h set the block size.
+		startPlayback(self, math.max(1, self.blockSize), true)
+	elseif command >= 0xC0 and command <= 0xCF then
+		-- DSP 4 8-bit DMA: bit 3 of the command records, bit 2 is auto-init.
+		-- Recording is not modelled.
+		if band(command, 0x08) == 0 then
+			const length = bor(params[2], lshift(params[3], 8)) + 1
+			startPlayback(self, length, band(command, 0x04) ~= 0)
 		end
-		self:pump()
+	elseif command == 0xD8 then
+		queueByte(self, if self.speakerOn then 0xFF else 0x00)
+	elseif command == 0xE0 then
+		queueByte(self, bit32.bnot(params[1]))
+	elseif command == 0xE4 then
+		self.testRegister = params[1]
+	elseif command == 0xE8 then
+		queueByte(self, self.testRegister)
+	elseif command == 0xF2 then
+		self.irqPending = true -- drivers find the card's IRQ with this
 	elseif command == 0x40 then
 		self.timeConstant = params[1] or 0
 		if self.timeConstant < 256 then
@@ -223,11 +264,7 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	elseif command == 0xD4 then
 		self.paused = false
 	elseif command == 0xDA then
-		self.autoinit = false
-		self.active = false
-		if self.dma then
-			self.dma:request(self.dmaChannel, false)
-		end
+		self.autoinit = false -- the block in progress still completes
 	end
 end
 
@@ -240,11 +277,7 @@ function Sb16.pump(self: Sb16): number
 	end
 	const samples = self.dma:read(self.dmaChannel, self.remaining)
 	if not samples or buffer.len(samples) == 0 then
-		if not self.autoinit then
-			self.active = false
-			self.dma:request(self.dmaChannel, false)
-		end
-		return 0
+		return 0 -- DREQ stays up until the driver unmasks the channel
 	end
 	const count = buffer.len(samples)
 	if self.speakerOn then
@@ -265,14 +298,36 @@ function Sb16.pump(self: Sb16): number
 end
 
 function Sb16.tick(self: Sb16): number
+	if not self.active or self.paused then
+		return 0
+	end
+	-- One block per block duration, not one per tick.
+	self.elapsed += TICK_SECONDS
+	if self.sampleRate > 0 and self.elapsed < self.remaining / self.sampleRate then
+		return 0
+	end
+	self.elapsed = 0
 	return self:pump()
+end
+
+-- The machine wires the card to IRQ5, DMA 1 and no 16-bit channel; registers
+-- 80h/81h report that in the CT1745's one-bit-per-line form.
+const IRQ_BITS: { [number]: number } = { [2] = 0x01, [5] = 0x02, [7] = 0x04, [10] = 0x08 }
+
+local function mixerRead(self: Sb16): number
+	if self.mixerAddress == 0x80 then
+		return IRQ_BITS[self.irq] or 0
+	elseif self.mixerAddress == 0x81 then
+		return lshift(1, self.dmaChannel)
+	end
+	return self.mixerRegs[self.mixerAddress] or 0
 end
 
 function Sb16.in8(self: Sb16, port: number): number
 	if port == self.base + 4 then
 		return self.mixerAddress
 	elseif port == self.base + 5 then
-		return self.mixerRegs[self.mixerAddress] or 0
+		return mixerRead(self)
 	elseif port == self.base + 6 then
 		return 0xFF
 	elseif port == self.base + 0x0C then
