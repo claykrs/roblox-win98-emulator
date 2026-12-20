@@ -195,6 +195,17 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 	cmd.Name = "RvpcCmd"
 	cmd.Parent = gui
 	cmd.OnInvoke = function(command: string): string
+		-- move DX DY [BUTTONS]: host mouse motion through the input bridge, as a
+		-- real mouse delivers it while captured (Studio's synthetic mouse has no
+		-- relative motion).
+		const dx, dy, held = string.match(command, "^move (%-?%d+) (%-?%d+) ?(%d*)$")
+		if dx and machine and input then
+			if held ~= "" then
+				input:_setButtons(tonumber(held))
+			end
+			input:_mouseDelta(tonumber(dx), tonumber(dy))
+			return "move " .. dx .. " " .. dy
+		end
 		local verb, a = string.match(command, "^(%a+) (%S+)$")
 		if not verb then
 			verb = string.match(command, "^(%a+)$")
