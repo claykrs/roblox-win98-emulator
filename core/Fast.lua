@@ -346,6 +346,7 @@ function Fast.new(
 	end
 
 	local dropCode: (phys: number, size: number) -> ()
+	local miss: () -> ()
 
 	local function wrSlow(seg: number, off: number, v: number, size: number)
 		if off + size - 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
@@ -570,6 +571,13 @@ function Fast.new(
 	-- page fault.
 	local function seat(): boolean
 		lo, hi = 1, 0
+		if cpu.segSel.cs ~= cpu.cs and (band(cpu.cr0, 1) == 0 or band(cpu.flags, 0x20000) ~= 0) then
+			-- A real-mode or V86 far transfer that only assigned the selector:
+			-- its first fetch loads the base, which cannot fault.
+			cpu:ensureSeg("cs")
+			loadSegs()
+			lo, hi = 1, 0
+		end
 		if not fillWindow(cpu, ip) then
 			return false
 		end
@@ -630,28 +638,23 @@ function Fast.new(
 	end
 	mem.codeHook = dropCode
 
-	-- Execute the instruction at `ip` with the interpreter, then everything an
-	-- interrupt shadow covers. Ends the run if the machine loop has to act.
-	local function slow()
-		if lk ~= 0 then
-			syncFlags()
+	-- An unmasked interrupt is waiting: the machine loop delivers it.
+	local function pending()
+		const pic = owner.pic
+		if pic and pic.master.irr ~= 0 and band(cpu.flags, 0x200) ~= 0 then
+			lim = n
 		end
-		cpu.ip = ip
-		while true do
-			cpu.tsc += n - 1 - retired
-			retired = n
-			slowSteps += 1
-			cpu:executeStep()
-			cpu.opActive = false
-			if cpu.irqDelay == 0 or n >= lim or cpu.halted then
-				break
-			end
-			n += 1
-		end
+	end
+
+	local execOne: () -> ()
+
+	-- The CPU object changed outside this module (cpu.ip is current): pick that
+	-- up and end the run if the machine loop has to act. The instruction an
+	-- interrupt shadow covers runs here, before an interrupt can be taken.
+	local function after()
 		refresh()
 		if
 			cpu.halted
-			or cpu.irqDelay > 0
 			or band(cpu.flags, 0x100) ~= 0 -- single step: one slow() per run
 			or owner.exitCode
 			or (ip == 0xFFF0 and cpu.cs == 0xF000)
@@ -659,10 +662,42 @@ function Fast.new(
 			lim = n
 			return
 		end
-		const pic = owner.pic
-		if pic and pic.master.irr ~= 0 and band(cpu.flags, 0x200) ~= 0 then
-			lim = n
+		if cpu.irqDelay > 0 then
+			if n >= lim then
+				return -- the next run starts with it
+			end
+			n += 1
+			cpu.irqDelay = 0
+			execOne()
 		end
+		pending()
+	end
+
+	-- Execute the instruction at `ip` with the interpreter.
+	local function slow()
+		if lk ~= 0 then
+			syncFlags()
+		end
+		cpu.ip = ip
+		cpu.tsc += n - 1 - retired
+		retired = n
+		slowSteps += 1
+		cpu:executeStep()
+		cpu.opActive = false
+		after()
+	end
+
+	-- Code outside this module runs as instruction `n`, which ends at `nextIp`:
+	-- the CPU is made current and the instruction retired as executeStep would.
+	local function enter(nextIp: number)
+		settle()
+		cpu.ip = nextIp
+		cpu.tsc += n - 1 - retired
+		retired = n
+	end
+	local function leave()
+		cpu.tsc += 1
+		after()
 	end
 
 	------------------------------------------------------------------ decoder
@@ -697,6 +732,14 @@ function Fast.new(
 	end
 	local function nextImm(): number
 		return if O32 then next32() else next16()
+	end
+	-- A 16-bit displacement is signed (it matters when the IP is 32 bits wide).
+	local function nextRel(): number
+		if O32 then
+			return next32()
+		end
+		const v = next16()
+		return if v >= 0x8000 then v - 0x10000 else v
 	end
 
 	local function modrm()
@@ -1368,10 +1411,7 @@ function Fast.new(
 			return jcc(cc, d, dp - start)
 		end
 		B0F[0x80 + cc] = function(start: number): Op?
-			if D32 and not O32 then
-				return nil
-			end
-			const d = nextImm()
+			const d = nextRel()
 			return jcc(cc, d, dp - start)
 		end
 		B0F[0x90 + cc] = function(start: number): Op?
@@ -1730,9 +1770,9 @@ function Fast.new(
 		end
 	end
 
-	-- Load ES, DS, FS or GS (record `at`). False when the selector raised a fault
-	-- that the guest now handles: the instruction is over. SS stays with the
-	-- interpreter, which knows its interrupt shadow.
+	-- Load a data segment register (record `at`, not CS). False when the selector
+	-- raised a fault that the guest now handles: the instruction is over. The
+	-- caller of an SS load starts the interrupt shadow (see stackLoaded).
 	local function setSeg(at: number, selector: number): boolean
 		const name = SEG_NAMES[at / 24 + 1]
 		const real = band(cpu.cr0, 1) == 0
@@ -1746,6 +1786,9 @@ function Fast.new(
 			wf64(S, at, selector * 16)
 			wf64(S, at + 8, 0)
 			wf64(S, at + 16, if real then math.huge else 0xFFFF)
+			if at == SEG_SS then
+				sp32 = false
+			end
 			return true
 		end
 		settle()
@@ -1755,12 +1798,21 @@ function Fast.new(
 		end
 		seenSeg = cpu.segGen
 		loadRecord(at, name, false)
+		if at == SEG_SS then
+			sp32 = band(cpu.segFlags.ss, 0x40) ~= 0
+		end
 		checkTlb()
 		return true
 	end
+	-- MOV SS, POP SS and LSS hold off interrupts for one instruction.
+	local function stackLoaded()
+		cpu.irqDelay = 1
+		cpu.ip = ip
+		after()
+	end
 	B[0x8E] = function(start: number): Op?
 		modrm()
-		if mReg == 1 or mReg == 2 or mReg > 5 then
+		if mReg == 1 or mReg > 5 then
 			return nil
 		end
 		const len = dp - start
@@ -1774,6 +1826,9 @@ function Fast.new(
 				else rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
 			if setSeg(at, v) then
 				ip += len
+				if at == SEG_SS then
+					stackLoaded()
+				end
 			end
 		end
 	end
@@ -1791,6 +1846,23 @@ function Fast.new(
 		end
 	end
 	B[0x07], B[0x1F], B0F[0xA1], B0F[0xA9] = popSeg(0), popSeg(72), popSeg(96), popSeg(120)
+	B[0x17] = function(start: number): Op?
+		const len = dp - start
+		const size = if O32 then 4 else 2
+		return function()
+			const v = if size == 4 then band(top32(), 0xFFFF) else top16()
+			const old = sp32
+			if setSeg(SEG_SS, v) then
+				-- The pop happened on the old stack.
+				const new = sp32
+				sp32 = old
+				drop(size)
+				sp32 = new
+				ip += len
+				stackLoaded()
+			end
+		end
+	end
 	local function farPointer(at: number): Builder
 		return function(start: number): Op?
 			modrm()
@@ -1812,12 +1884,15 @@ function Fast.new(
 						w16(R, dst, v)
 					end
 					ip += len
+					if at == SEG_SS then
+						stackLoaded()
+					end
 				end
 			end
 		end
 	end
-	B[0xC4], B[0xC5], B0F[0xB4], B0F[0xB5] =
-		farPointer(0), farPointer(72), farPointer(96), farPointer(120)
+	B[0xC4], B[0xC5], B0F[0xB2], B0F[0xB4], B0F[0xB5] =
+		farPointer(0), farPointer(72), farPointer(SEG_SS), farPointer(96), farPointer(120)
 
 	-- PUSHF and CLI. V86 code below IOPL 3 traps on them, ring 3 code on CLI.
 	B[0x9C] = function(start: number): Op?
@@ -1854,6 +1929,515 @@ function Fast.new(
 			ip += len
 		end
 	end
+
+	-- PUSHA/POPA. ESP is committed last, which is where the interpreter rewinds
+	-- it to when one of the accesses faults; registers already popped stay.
+	B[0x60] = function(start: number): Op?
+		const len = dp - start
+		const size = if O32 then 4 else 2
+		return function()
+			const mask = if sp32 then M32 else 0xFFFF
+			const sp = if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF)
+			for i = 0, 7 do
+				const at = band(sp - size * (i + 1), mask)
+				if size == 4 then
+					wr32(SEG_SS, at, r32(R, i * 4))
+				else
+					wr16(SEG_SS, at, r16(R, i * 4))
+				end
+			end
+			if sp32 then
+				w32(R, SP_OFF, band(sp - size * 8, M32))
+			else
+				w16(R, SP_OFF, band(sp - size * 8, 0xFFFF))
+			end
+			ip += len
+		end
+	end
+	B[0x61] = function(start: number): Op?
+		const len = dp - start
+		const size = if O32 then 4 else 2
+		return function()
+			const mask = if sp32 then M32 else 0xFFFF
+			const sp = if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF)
+			for i = 7, 0, -1 do
+				const at = band(sp + size * (7 - i), mask)
+				const v = if size == 4 then rd32(SEG_SS, at) else rd16(SEG_SS, at)
+				if i ~= 4 then
+					if size == 4 then
+						w32(R, i * 4, v)
+					else
+						w16(R, i * 4, v)
+					end
+				end
+			end
+			if sp32 then
+				w32(R, SP_OFF, band(sp + size * 8, M32))
+			else
+				w16(R, SP_OFF, band(sp + size * 8, 0xFFFF))
+			end
+			ip += len
+		end
+	end
+
+	-- ENTER without nesting.
+	B[0xC8] = function(start: number): Op?
+		const size = next16()
+		if band(next8(), 0x1F) ~= 0 then
+			return nil
+		end
+		const len = dp - start
+		const wide = O32
+		return function()
+			if wide then
+				push32(r32(R, 20))
+			else
+				push16(r16(R, 20))
+			end
+			const frame = if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF)
+			if wide then
+				w32(R, 20, frame)
+			else
+				w16(R, 20, frame)
+			end
+			if sp32 then
+				w32(R, SP_OFF, band(frame - size, M32))
+			else
+				w16(R, SP_OFF, band(frame - size, 0xFFFF))
+			end
+			ip += len
+		end
+	end
+
+	-- POPF and STI. Setting IF starts an interrupt shadow, setting TF ends the
+	-- run; V86 code below IOPL 3 traps (POPF) and so does CPL > IOPL (STI).
+	B[0x9D] = function(start: number): Op?
+		const len = dp - start
+		const wide = O32
+		return function()
+			if lk ~= 0 then
+				syncFlags()
+			end
+			const f = cpu.flags
+			const pe = band(cpu.cr0, 1) ~= 0
+			const vm = pe and band(f, 0x20000) ~= 0
+			if vm and band(f, 0x3000) ~= 0x3000 then
+				slow()
+				return
+			end
+			local v
+			if wide then
+				v = bor(band(top32(), 0xFFE4FFFF), band(f, 0x1B0000))
+			else
+				v = bor(band(f, 0xFFFF0000), top16())
+			end
+			if vm then
+				v = bor(band(v, 0xFFE5CFFF), band(f, 0x1A3000))
+			elseif pe then
+				const cpl = band(cpu.cs, 3)
+				if cpl > 0 then
+					v = bor(band(v, 0xFFFFCFFF), band(f, 0x3000))
+				end
+				if cpl > band(rshift(f, 12), 3) then
+					v = bor(band(v, 0xFFFFFDFF), band(f, 0x200))
+				end
+			end
+			drop(if wide then 4 else 2)
+			v = bor(band(v, cpu.flagMask), cpu.fixedFlags)
+			cpu.flags = v
+			ip += len
+			const enabled = band(f, 0x200) == 0 and band(v, 0x200) ~= 0
+			if enabled then
+				cpu.irqDelay = 1
+			end
+			if enabled or band(v, 0x100) ~= 0 then
+				cpu.ip = ip
+				after()
+			end
+		end
+	end
+	B[0xFB] = function(start: number): Op?
+		const len = dp - start
+		return function()
+			const f = cpu.flags
+			if band(cpu.cr0, 1) ~= 0 and band(f, 0x3000) ~= 0x3000 then
+				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
+					slow()
+					return
+				end
+			end
+			cpu.flags = bor(f, 0x200)
+			cpu.irqDelay = 1
+			ip += len
+			cpu.ip = ip
+			after()
+		end
+	end
+
+	-- IN/OUT where IOPL allows them (no I/O bitmap). The device may raise an
+	-- interrupt or reset the machine, so the run picks up from the CPU after.
+	local function portIO(start: number, op: number): Op?
+		const fixed = if op < 0xE8 then next8() else -1
+		const len = dp - start
+		const size = if band(op, 1) == 0 then 1 elseif O32 then 4 else 2
+		const input = band(op, 2) == 0
+		return function()
+			const f = cpu.flags
+			if band(cpu.cr0, 1) ~= 0 then
+				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
+					slow()
+					return
+				end
+			end
+			const port = if fixed >= 0 then fixed else r16(R, 8)
+			const io = cpu.io
+			enter(ip + len)
+			if input then
+				if size == 1 then
+					w8(R, 0, io.in8(port))
+				elseif size == 2 then
+					const read16 = io.in16 :: ((p: number) -> number)?
+					if read16 then
+						w16(R, 0, read16(port))
+					else
+						w16(R, 0, bor(io.in8(port), lshift(io.in8(band(port + 1, 0xFFFF)), 8)))
+					end
+				else
+					const read32 = io.in32 :: ((p: number) -> number)?
+					if read32 then
+						w32(R, 0, read32(port))
+					else
+						local v = 0
+						for i = 0, 3 do
+							v += lshift(io.in8(band(port + i, 0xFFFF)), i * 8)
+						end
+						w32(R, 0, v)
+					end
+				end
+			elseif size == 1 then
+				io.out8(port, r8(R, 0))
+			elseif size == 2 then
+				const v = r16(R, 0)
+				const write16 = io.out16 :: ((p: number, v: number) -> ())?
+				if write16 then
+					write16(port, v)
+				else
+					io.out8(port, band(v, 0xFF))
+					io.out8(band(port + 1, 0xFFFF), rshift(v, 8))
+				end
+			else
+				const v = r32(R, 0)
+				const write32 = io.out32 :: ((p: number, v: number) -> ())?
+				if write32 then
+					write32(port, v)
+				else
+					for i = 0, 3 do
+						io.out8(band(port + i, 0xFFFF), band(rshift(v, i * 8), 0xFF))
+					end
+				end
+			end
+			leave()
+		end
+	end
+	for op = 0xE4, 0xE7 do
+		B[op] = portIO
+		B[op + 8] = portIO
+	end
+
+	-- Real-mode far transfers, INT and IRET. Protected mode and V86 take the
+	-- interpreter's descriptor and privilege checks.
+	local function realCs(selector: number, target: number)
+		cpu.cs = selector
+		cpu.segSel.cs = selector
+		cpu.segBase.cs = selector * 16
+		cpu.segLimit.cs = 0xFFFF
+		cpu.segAccess.cs = 0x9B
+		cpu.segFlags.cs = 0
+		cpu.segGen += 1
+		ip = target
+		cpu.ip = target
+		after()
+	end
+	local function farCall(start: number, op: number): Op?
+		const target = nextImm()
+		const selector = next16()
+		const len = dp - start
+		const wide = O32
+		const call = op == 0x9A
+		return function()
+			if band(cpu.cr0, 1) ~= 0 then
+				slow()
+				return
+			end
+			if call then
+				if wide then
+					push32(cpu.cs)
+					push32(ip + len)
+				else
+					push16(cpu.cs)
+					push16(ip + len)
+				end
+			end
+			realCs(selector, target)
+		end
+	end
+	B[0x9A], B[0xEA] = farCall, farCall
+	local function retf(_start: number, op: number): Op?
+		const extra = if op == 0xCA then next16() else 0
+		const wide = O32
+		return function()
+			if band(cpu.cr0, 1) ~= 0 then
+				slow()
+				return
+			end
+			const sp = r16(R, SP_OFF)
+			local target, selector
+			if wide then
+				target = rd32(SEG_SS, sp)
+				selector = band(rd32(SEG_SS, band(sp + 4, 0xFFFF)), 0xFFFF)
+			else
+				target = rd16(SEG_SS, sp)
+				selector = rd16(SEG_SS, band(sp + 2, 0xFFFF))
+			end
+			w16(R, SP_OFF, band(sp + (if wide then 8 else 4) + extra, 0xFFFF))
+			realCs(selector, target)
+		end
+	end
+	B[0xCA], B[0xCB] = retf, retf
+	B[0xCF] = function(_start: number): Op?
+		const wide = O32
+		return function()
+			if band(cpu.cr0, 1) ~= 0 then
+				slow()
+				return
+			end
+			if lk ~= 0 then
+				syncFlags()
+			end
+			const f = cpu.flags
+			const sp = r16(R, SP_OFF)
+			local target, selector, v
+			if wide then
+				target = rd32(SEG_SS, sp)
+				selector = band(rd32(SEG_SS, band(sp + 4, 0xFFFF)), 0xFFFF)
+				v = rd32(SEG_SS, band(sp + 8, 0xFFFF))
+				if band(v, 0x20000) ~= 0 then
+					slow() -- an IRETD that sets VM
+					return
+				end
+			else
+				target = rd16(SEG_SS, sp)
+				selector = rd16(SEG_SS, band(sp + 2, 0xFFFF))
+				v = bor(band(f, 0xFFFF0000), rd16(SEG_SS, band(sp + 4, 0xFFFF)))
+			end
+			w16(R, SP_OFF, band(sp + (if wide then 12 else 6), 0xFFFF))
+			v = bor(band(v, cpu.flagMask), cpu.fixedFlags)
+			cpu.flags = v
+			if band(f, 0x200) == 0 and band(v, 0x200) ~= 0 then
+				cpu.irqDelay = 1
+			end
+			realCs(selector, target)
+		end
+	end
+	B[0xCD] = function(start: number): Op?
+		const vector = next8()
+		const len = dp - start
+		return function()
+			if band(cpu.cr0, 1) ~= 0 then
+				slow()
+				return
+			end
+			enter(ip + len)
+			cpu.faultIP = nil
+			cpu.faultCS = nil
+			cpu:interrupt(vector, nil, true)
+			if vector == 0x19 then
+				lim = n -- the machine loop resets the disks
+			end
+			leave()
+		end
+	end
+
+	-- BT/BTS/BTR/BTC. A register bit offset reaches past a memory operand.
+	local function bitTest(start: number, op: number): Op?
+		modrm()
+		local kind, imm = 0, -1
+		if op == 0xBA then
+			if mReg < 4 then
+				return nil
+			end
+			kind = mReg - 4
+			imm = next8()
+		else
+			kind = rshift(op - 0xA3, 3)
+		end
+		const len = dp - start
+		const width = if O32 then 32 else 16
+		const src = mReg * 4
+		const reg = mRm * 4
+		const isReg = mMod == 3
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			local index
+			local raw = 0
+			if imm >= 0 then
+				index = band(imm, width - 1)
+			else
+				raw = if width == 32 then r32(R, src) else r16(R, src)
+				index = band(raw, width - 1)
+			end
+			local v
+			local off = 0
+			if isReg then
+				v = if width == 32 then r32(R, reg) else r16(R, reg)
+			else
+				off = band(r32(R, b) + r32(R, x) * s + d, m)
+				if imm < 0 then
+					const signed = if raw >= 2 ^ (width - 1) then raw - 2 ^ width else raw
+					off = band(off + (signed // width) * (width // 8), m)
+				end
+				v = if width == 32 then rd32(sg, off) else rd16(sg, off)
+			end
+			if lk ~= 0 then
+				syncFlags()
+			end
+			cpu.flags = band(cpu.flags, 0xFFFFFFFE) + band(rshift(v, index), 1)
+			if kind ~= 0 then
+				const bitMask = lshift(1, index)
+				const new = if kind == 1
+					then bor(v, bitMask)
+					elseif kind == 2 then band(v, bnot(bitMask))
+					else bxor(v, bitMask)
+				if isReg then
+					if width == 32 then
+						w32(R, reg, new)
+					else
+						w16(R, reg, new)
+					end
+				elseif width == 32 then
+					wr32(sg, off, new)
+				else
+					wr16(sg, off, new)
+				end
+			end
+			ip += len
+		end
+	end
+	B0F[0xA3], B0F[0xAB], B0F[0xB3], B0F[0xBB], B0F[0xBA] =
+		bitTest, bitTest, bitTest, bitTest, bitTest
+
+	-- SHLD/SHRD. CF and OF are set before the store and SF/ZF/PF after it, as
+	-- in the interpreter.
+	local function doubleShift(start: number, op: number): Op?
+		modrm()
+		const imm = if band(op, 1) == 0 then next8() else -1
+		const left = op < 0xA8
+		const len = dp - start
+		const width = if O32 then 32 else 16
+		const mask = if O32 then M32 else 0xFFFF
+		const sign = if O32 then 0x80000000 else 0x8000
+		const src = mReg * 4
+		const reg = mRm * 4
+		const isReg = mMod == 3
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			local off = 0
+			local v
+			if isReg then
+				v = if width == 32 then r32(R, reg) else r16(R, reg)
+			else
+				off = band(r32(R, b) + r32(R, x) * s + d, m)
+				v = if width == 32 then rd32(sg, off) else rd16(sg, off)
+			end
+			const cnt = band(if imm >= 0 then imm else r8(R, 4), 0x1F)
+			if cnt == 0 then
+				ip += len
+				return
+			end
+			if lk ~= 0 then
+				syncFlags()
+			end
+			const by = cnt % width
+			if by == 0 then
+				cpu.flags = band(cpu.flags, 0xFFFFFFFE) + band(v, 1)
+				ip += len
+				return
+			end
+			const other = if width == 32 then r32(R, src) else r16(R, src)
+			local res, cf
+			if left then
+				res = band(bor(lshift(v, by), rshift(other, width - by)), mask)
+				cf = band(rshift(v, width - by), 1)
+			else
+				res = band(bor(rshift(v, by), lshift(other, width - by)), mask)
+				cf = band(rshift(v, by - 1), 1)
+			end
+			cpu.flags = band(cpu.flags, 0xFFFFF7FE)
+				+ cf
+				+ (if band(bxor(v, res), sign) ~= 0 then 0x800 else 0)
+			if isReg then
+				if width == 32 then
+					w32(R, reg, res)
+				else
+					w16(R, reg, res)
+				end
+			elseif width == 32 then
+				wr32(sg, off, res)
+			else
+				wr16(sg, off, res)
+			end
+			local f = band(cpu.flags, 0xFFFFFF3B)
+			if res == 0 then
+				f += 64
+			elseif res >= sign then
+				f += 128
+			end
+			cpu.flags = f + parity[band(res, 0xFF)]
+			ip += len
+		end
+	end
+	for op = 0xA4, 0xAD do
+		if band(op, 7) == 4 or band(op, 7) == 5 then
+			B0F[op] = doubleShift
+		end
+	end
+
+	-- BSF/BSR
+	local function bitScan(start: number, op: number): Op?
+		modrm()
+		const len = dp - start
+		const wide = O32
+		const dst = mReg * 4
+		const reg = mRm * 4
+		const isReg = mMod == 3
+		const reverse = op == 0xBD
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			local v
+			if isReg then
+				v = if wide then r32(R, reg) else r16(R, reg)
+			else
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				v = if wide then rd32(sg, off) else rd16(sg, off)
+			end
+			if lk ~= 0 then
+				syncFlags()
+			end
+			if v == 0 then
+				cpu.flags = bor(cpu.flags, 64)
+			else
+				cpu.flags = band(cpu.flags, 0xFFFFFFBF)
+				const index = if reverse then 31 - bit32.countlz(v) else bit32.countrz(v)
+				if wide then
+					w32(R, dst, index)
+				else
+					w16(R, dst, index)
+				end
+			end
+			ip += len
+		end
+	end
+	B0F[0xBC], B0F[0xBD] = bitScan, bitScan
 
 	-- MOVZX / MOVSX
 	local function movExtend(start: number, op: number): Op?
@@ -1900,10 +2484,7 @@ function Fast.new(
 	-- Near control transfers. A target past the CS limit has to fault on the
 	-- branch itself, which the interpreter does.
 	B[0xE8] = function(start: number): Op?
-		if O32 ~= D32 then
-			return nil
-		end
-		const d = nextImm()
+		const d = nextRel()
 		const len = dp - start
 		const wide = O32
 		return function()
@@ -1915,16 +2496,13 @@ function Fast.new(
 			if wide then
 				push32(ip + len)
 			else
-				push16(ip + len)
+				push16(band(ip + len, 0xFFFF))
 			end
 			ip = target
 		end
 	end
 	local function jump(start: number, op: number): Op?
-		if op == 0xE9 and O32 ~= D32 then
-			return nil
-		end
-		const d = if op == 0xE9 then nextImm() else nextS8()
+		const d = if op == 0xE9 then nextRel() else nextS8()
 		const taken = dp - start + d
 		return function()
 			const target = band(ip + taken, ipMask)
@@ -1973,10 +2551,31 @@ function Fast.new(
 			end
 			return incMem(kind == 1, if wide then 32 else 16, len)
 		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if (kind == 3 or kind == 5) and not isReg then
+			return function()
+				if band(cpu.cr0, 1) ~= 0 then
+					slow()
+					return
+				end
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				const target = if wide then rd32(sg, off) else rd16(sg, off)
+				const selector = rd16(sg, off + (if wide then 4 else 2))
+				if kind == 3 then
+					if wide then
+						push32(cpu.cs)
+						push32(ip + len)
+					else
+						push16(cpu.cs)
+						push16(ip + len)
+					end
+				end
+				realCs(selector, target)
+			end
+		end
 		if kind ~= 2 and kind ~= 4 and kind ~= 6 then
 			return nil
 		end
-		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
 		return function()
 			local v
 			if isReg then
@@ -2163,6 +2762,31 @@ function Fast.new(
 		const l = band(sum, M32)
 		return l, (sum - l) / 4294967296 + math.floor(high / 65536)
 	end
+	-- (hi * 2^32 + lo) / v for hi < v, in two 16-bit digits so every
+	-- intermediate stays exact.
+	local function udiv64(hi: number, lo: number, v: number): (number, number)
+		local t = hi * 65536 + rshift(lo, 16)
+		local q1 = t // v
+		local rem = t - q1 * v
+		if rem < 0 then
+			q1 -= 1
+			rem += v
+		elseif rem >= v then
+			q1 += 1
+			rem -= v
+		end
+		t = rem * 65536 + band(lo, 0xFFFF)
+		local q0 = t // v
+		rem = t - q0 * v
+		if rem < 0 then
+			q0 -= 1
+			rem += v
+		elseif rem >= v then
+			q0 += 1
+			rem -= v
+		end
+		return q1 * 65536 + q0, rem
+	end
 	local function group3(start: number, op: number): Op?
 		modrm()
 		const width = if op == 0xF6 then 8 elseif O32 then 32 else 16
@@ -2214,8 +2838,83 @@ function Fast.new(
 				ip += len
 			end
 		end
-		if width ~= 32 or kind == 7 then
-			return nil
+		if width ~= 32 then
+			-- #DE (division by zero, quotient too large) is the interpreter's.
+			return function()
+				const off = if isReg then 0 else band(r32(R, b) + r32(R, x) * s + d, m)
+				if width == 8 then
+					const v = if isReg then r8(R, reg) else rd8(sg, off)
+					const al = r8(R, 0)
+					if kind == 4 then
+						const prod = al * v
+						w16(R, 0, prod)
+						setCfOf(prod > 0xFF)
+					elseif kind == 5 then
+						const prod = (if al >= 0x80 then al - 0x100 else al)
+							* (if v >= 0x80 then v - 0x100 else v)
+						w16(R, 0, band(prod, 0xFFFF))
+						setCfOf(prod < -0x80 or prod > 0x7F)
+					elseif kind == 6 then
+						const num = r16(R, 0)
+						if v == 0 or num >= v * 256 then
+							slow()
+							return
+						end
+						w8(R, 0, num // v)
+						w8(R, 1, num % v)
+					else
+						const dv = if v >= 0x80 then v - 0x100 else v
+						local num = r16(R, 0)
+						if num >= 0x8000 then
+							num -= 0x10000
+						end
+						const q = if dv == 0 then 0x100 else (math.modf(num / dv))
+						if q < -0x80 or q > 0x7F then
+							slow()
+							return
+						end
+						w8(R, 0, band(q, 0xFF))
+						w8(R, 1, band(num - q * dv, 0xFF))
+					end
+				else
+					const v = if isReg then r16(R, reg) else rd16(sg, off)
+					const ax = r16(R, 0)
+					if kind == 4 then
+						const prod = ax * v
+						w16(R, 0, band(prod, 0xFFFF))
+						w16(R, 8, rshift(prod, 16))
+						setCfOf(prod > 0xFFFF)
+					elseif kind == 5 then
+						const prod = (if ax >= 0x8000 then ax - 0x10000 else ax)
+							* (if v >= 0x8000 then v - 0x10000 else v)
+						w16(R, 0, band(prod, 0xFFFF))
+						w16(R, 8, rshift(band(prod, M32), 16))
+						setCfOf(prod < -0x8000 or prod > 0x7FFF)
+					elseif kind == 6 then
+						const num = r16(R, 8) * 65536 + ax
+						if v == 0 or num >= v * 65536 then
+							slow()
+							return
+						end
+						w16(R, 0, num // v)
+						w16(R, 8, num % v)
+					else
+						const dv = if v >= 0x8000 then v - 0x10000 else v
+						local num = r16(R, 8) * 65536 + ax
+						if num >= 0x80000000 then
+							num -= 4294967296
+						end
+						const q = if dv == 0 then 0x10000 else (math.modf(num / dv))
+						if q < -0x8000 or q > 0x7FFF then
+							slow()
+							return
+						end
+						w16(R, 0, band(q, 0xFFFF))
+						w16(R, 8, band(num - q * dv, 0xFFFF))
+					end
+				end
+				ip += len
+			end
 		end
 		return function()
 			const v = if isReg
@@ -2223,13 +2922,42 @@ function Fast.new(
 				else rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
 			const ax = r32(R, 0)
 			if kind == 6 then
-				if v == 0 or r32(R, 8) ~= 0 then
-					slow() -- #DE and 64-bit dividends
+				const dx = r32(R, 8)
+				if dx >= v then
+					slow() -- #DE
 					return
 				end
-				const q = ax // v
+				const q, rem = udiv64(dx, ax, v)
 				w32(R, 0, q)
-				w32(R, 8, ax - q * v)
+				w32(R, 8, rem)
+			elseif kind == 7 then
+				const dx = r32(R, 8)
+				local lo, hi = ax, dx
+				if dx >= 0x80000000 then
+					lo = band(-ax, M32)
+					hi = band(bnot(dx) + (if lo == 0 then 1 else 0), M32)
+				end
+				const dv = if v >= 0x80000000 then 4294967296 - v else v
+				if hi >= dv then
+					slow() -- #DE, division by zero included
+					return
+				end
+				local q, rem = udiv64(hi, lo, dv)
+				if (dx >= 0x80000000) ~= (v >= 0x80000000) then
+					if q > 0x80000000 then
+						slow()
+						return
+					end
+					q = band(-q, M32)
+				elseif q > 0x7FFFFFFF then
+					slow()
+					return
+				end
+				if dx >= 0x80000000 then
+					rem = band(-rem, M32)
+				end
+				w32(R, 0, q)
+				w32(R, 8, rem)
 			else
 				local l, h = mul32(ax, v)
 				if kind == 5 then
@@ -2528,7 +3256,7 @@ function Fast.new(
 	end
 
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
-	local function miss()
+	function miss()
 		if ip < lo or ip > hi then
 			settle()
 			if not seat() then
@@ -2567,6 +3295,17 @@ function Fast.new(
 		f()
 	end
 
+	function execOne()
+		if ip >= lo and ip <= hi then
+			const at = r16(map, (ip + delta) * 2)
+			if at ~= 0 then
+				ops[at]()
+				return
+			end
+		end
+		miss()
+	end
+
 	----------------------------------------------------------------- interface
 	-- Run up to `limit` instructions; returns how many ran. Stops early when the
 	-- machine loop has something to do (interrupt, HLT, exit, reset vector). A
@@ -2579,9 +3318,15 @@ function Fast.new(
 		lim = limit
 		lk = 0
 		refresh()
-		if cpu.irqDelay > 0 or band(cpu.flags, 0x100) ~= 0 then
+		if band(cpu.flags, 0x100) ~= 0 then
 			n = 1
 			slow()
+		elseif cpu.irqDelay > 0 then
+			-- Inside an interrupt shadow: no interrupt before this one.
+			n = 1
+			cpu.irqDelay = 0
+			execOne()
+			pending()
 		end
 		while n < lim do
 			n += 1
