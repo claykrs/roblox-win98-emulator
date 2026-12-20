@@ -1098,6 +1098,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	const sb16 = self.sb16
 	const fdc = self.fdc
 	const cmos = self.cmos
+	const uart = self.uart
 	const timerDivisor = self.timerDivisor
 	local timerPhase = self.timerPhase
 	local devPhase = self.devPhase
@@ -1177,6 +1178,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					end
 					if fdc and fdc.irqPending and fdc:takeIrq() then
 						pic:raise(6)
+					end
+					if uart and uart.ier ~= 0 and uart:takeIrq() then
+						pic:raise(4)
 					end
 					self.sb16Clock += pending
 					if sb16 and self.sb16Clock % 1024 < pending then

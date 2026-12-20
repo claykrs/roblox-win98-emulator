@@ -210,6 +210,9 @@ local function writeChip(self: Pic, chip: Chip, port: number, value: number)
 			chip.level = band(value, 0x08) ~= 0
 			chip.irr = 0
 			chip.isr = 0
+			chip.imr = 0
+			chip.readIsr = false
+			chip.poll = false
 			self:syncCascade()
 			return
 		end

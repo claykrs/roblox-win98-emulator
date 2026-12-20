@@ -740,7 +740,11 @@ T("rtc_status_c_periodic_update_alarm", function(expect)
 	expect(cmosRead(cmos, 0x0C) == 0xC0, "periodic PF and IRQF")
 	cmosWrite(cmos, 0x0B, 0x02) -- PIE off
 	cmos:advance(cmos.rtc.period * 2)
-	expect(cmosRead(cmos, 0x0C) == 0x00, "periodic PF while PIE off")
+	expect(
+		cmosRead(cmos, 0x0C) == 0x40,
+		"PF is set at the periodic rate with PIE off, without IRQF"
+	)
+	expect(cmosRead(cmos, 0x0C) == 0x00, "status C read clears PF")
 
 	cmosWrite(cmos, 0x0B, 0x12) -- UIE
 	cmos.rtc.clockTicks = cmos.stepsPerSecond - 1
@@ -898,6 +902,88 @@ T("pit_counter_latch_keeps_mode_and_one_byte_reads_release_it", function(expect)
 	pit:out8(0x43, 0x80)
 	pit:in8(0x42)
 	expect(ch.latched == nil, "LSB-only read released the latch")
+end)
+
+T("rtc_periodic_flag_runs_while_set_holds_the_clock", function(expect)
+	const cmos = Cmos.new()
+	cmosWrite(cmos, 0x0B, 0xD2) -- SET + PIE + UIE
+	expect(cmosRead(cmos, 0x0B) == 0xC2, "SET did not clear UIE")
+	expect(cmos:advance(cmos.rtc.period), "no periodic interrupt during SET")
+	expect(cmosRead(cmos, 0x0C) == 0xC0, "PF and IRQF")
+	-- PF pending from polling: enabling PIE interrupts at once.
+	cmosWrite(cmos, 0x0B, 0x02)
+	expect(not cmos:advance(cmos.rtc.period), "interrupt with PIE off")
+	cmos:out8(0x70, 0x0B)
+	expect(cmos:out8(0x71, 0x42), "enabling PIE with PF set raised nothing")
+end)
+
+T("rtc_alarm_matches_bcd_seconds_past_39", function(expect)
+	const cmos = Cmos.new()
+	cmosWrite(cmos, 0x0B, 0x22) -- AIE, BCD
+	cmosWrite(cmos, 0x00, 0x57)
+	cmosWrite(cmos, 0x01, 0x59)
+	cmosWrite(cmos, 0x03, 0xFF)
+	cmosWrite(cmos, 0x05, 0xFF)
+	expect(not cmos:advanceSeconds(1), "alarm a second early")
+	expect(cmos:advanceSeconds(1), "no alarm at :59")
+	expect(cmosRead(cmos, 0x0C) == 0xB0, "AF, UF and IRQF")
+end)
+
+T("pit_one_shot_modes_interrupt_once_per_load", function(expect)
+	for _, mode in { 0, 4 } do
+		const pit = Pit.new()
+		pit:out8(0x43, 0x30 + mode * 2)
+		pit:out8(0x40, 100)
+		pit:out8(0x40, 0)
+		expect(not pit:advance(99), "early IRQ")
+		expect(pit:advance(1), "no IRQ at terminal count")
+		for _ = 1, 40 do
+			expect(not pit:advance(5000), ("mode %d fired again"):format(mode))
+		end
+		pit:out8(0x40, 100)
+		pit:out8(0x40, 0)
+		expect(pit:advance(100), "no IRQ after a new count")
+	end
+end)
+
+T("pit_mode_0_from_an_old_checkpoint_keeps_reloading", function(expect)
+	const pit = Pit.new()
+	const channel = pit.channels[1] -- as restored: no `done` field
+	channel.mode, channel.reload, channel.counter, channel.output = 0, 5965, 100, true
+	expect(pit:advance(100), "first IRQ")
+	expect(not pit:advance(5964) and pit:advance(1), "period lost")
+	pit:out8(0x40, 100)
+	pit:out8(0x40, 0)
+	expect(pit:advance(100) and not pit:advance(60000), "one-shot after a new count")
+end)
+
+T("pit_count_takes_effect_after_both_bytes", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0x34)
+	pit:out8(0x40, 0x01)
+	expect(not pit:advance(8), "IRQ between the low and the high byte")
+	pit:out8(0x40, 0x10)
+	expect(pit:stepsToIrq0() == 0x1001, "count after the high byte")
+	-- A tiny period must not cost a loop turn per wrap.
+	pit:out8(0x40, 0x01)
+	pit:out8(0x40, 0x00)
+	const started = os.clock()
+	for _ = 1, 2000 do
+		pit:advance(65535)
+	end
+	expect(os.clock() - started < 0.5, "slow short-period advance")
+end)
+
+T("pic_icw1_clears_the_mask_and_selects_irr", function(expect)
+	const pic = Pic.new()
+	pic:out8(0x20, 0x0B) -- read ISR
+	pic:out8(0x20, 0x11)
+	pic:out8(0x21, 0x08)
+	pic:out8(0x21, 0x04)
+	pic:out8(0x21, 0x01)
+	expect(pic:in8(0x21) == 0, "ICW1 left the mask set")
+	pic:raise(3)
+	expect(pic:in8(0x20) == 0x08, "ICW1 did not select IRR")
 end)
 
 return TESTS

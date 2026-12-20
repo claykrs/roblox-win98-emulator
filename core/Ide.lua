@@ -31,7 +31,12 @@ const ST_BSY = 0x80
 
 const ATA_IDENTIFY = 0xEC
 const ATA_READ = 0x20
+const ATA_READ_NORETRY = 0x21
 const ATA_WRITE = 0x30
+const ATA_WRITE_NORETRY = 0x31
+const ATA_VERIFY = 0x40
+const ATA_VERIFY_NORETRY = 0x41
+const ATA_CHECK_POWER = 0xE5
 const ATA_READ_DMA = 0xC8
 const ATA_WRITE_DMA = 0xCA
 const ATA_READ_DMA_EXT = 0x25
@@ -44,6 +49,20 @@ const ATA_PACKET = 0xA0
 const ATA_DIAGNOSTIC = 0x90
 const ATA_INIT_PARAMS = 0x91
 const ATA_NOP = 0x00
+
+const ERR_ABRT = 0x04
+const ERR_IDNF = 0x10
+-- Diagnostic code: device 0 passed, device 1 passed or is not present. It is
+-- what the error register holds after power-on, SRST, EXECUTE DEVICE
+-- DIAGNOSTIC and DEVICE RESET.
+const DIAG_PASSED = 0x01
+
+-- Default CHS translation, as IDENTIFY reports it.
+const DEFAULT_HEADS = 16
+const DEFAULT_SECTORS = 63
+
+-- Largest byte count of one ATAPI PIO data block (the limit must be even).
+const MAX_BYTE_COUNT = 0xFFFE
 
 const SENSE_NOT_READY = 0x02
 const SENSE_ILLEGAL_REQUEST = 0x05
@@ -82,6 +101,9 @@ export type Drive = {
 	-- 0x14/0xEB in the cylinder registers); DOS ATAPI drivers detect the CD
 	-- by reading it. Any register write or command hands the file to the guest.
 	sig: boolean,
+	-- CHS translation set by INITIALIZE DEVICE PARAMETERS (nil = default).
+	heads: number?,
+	sectors: number?,
 }
 
 export type Transfer = {
@@ -90,6 +112,21 @@ export type Transfer = {
 	length: number,
 	write: boolean,
 	lba: number,
+	-- ATAPI PIO data moves in DRQ blocks of at most `limit` bytes; the current
+	-- block is [blockStart, blockEnd). Without them it is one block.
+	limit: number?,
+	blockStart: number?,
+	blockEnd: number?,
+}
+
+-- A DMA command the drive has accepted but whose data waits for the host to
+-- set the bus master's START bit.
+export type DmaCommand = {
+	read: boolean,
+	drive: Drive,
+	lba: number,
+	count: number,
+	data: buffer?, -- ATAPI reply; nil for a disk command
 }
 
 export type Config = {
@@ -130,6 +167,8 @@ export type Ide = typeof(setmetatable(
 		packetPhase: number,
 		features: number,
 		atapiDma: boolean,
+		byteLimit: number,
+		dmaCommand: DmaCommand?,
 		irqPending: boolean,
 		-- Optional host hook, called before a hard-disk read or write touches
 		-- drive.image (byte offset, length), so a host can fill a lazily
@@ -175,7 +214,7 @@ local function newDrive(kind: string, image: buffer?, present: boolean): Drive
 		kind = kind,
 		image = image,
 		status = if present then bor(ST_DRDY, ST_DSC) else 0,
-		error = 0,
+		error = DIAG_PASSED,
 		model = if kind == "hdd" then "RVPC VIRTUAL HDD" else "RVPC VIRTUAL CD",
 		sig = true,
 	}
@@ -224,6 +263,8 @@ function Ide.new(config: Config?): Ide
 	self.packetPhase = 0
 	self.features = 0
 	self.atapiDma = false
+	self.byteLimit = MAX_BYTE_COUNT
+	self.dmaCommand = nil
 	self.irqPending = false
 	self.lastError = 0
 	self.senseKey = 0
@@ -252,12 +293,13 @@ local function softReset(self: Ide)
 	self.packetPhase = 0
 	self.features = 0
 	self.atapiDma = false
+	self.dmaCommand = nil
 	self.irqPending = false
 	self.writeDoneCycles = 0
 	self.master.status = if self.master.present then bor(ST_DRDY, ST_DSC) else 0
 	self.slave.status = if self.slave.present then bor(ST_DRDY, ST_DSC) else 0
-	self.master.error = 0
-	self.slave.error = 0
+	self.master.error = DIAG_PASSED
+	self.slave.error = DIAG_PASSED
 	self.master.sig = true
 	self.slave.sig = true
 	self.senseKey = 0
@@ -272,6 +314,10 @@ function Ide.reset(self: Ide)
 	self.deviceControl = 0
 	self.writeDoneCycles = 0
 	softReset(self)
+	for _, drive in { self.master, self.slave } do
+		drive.heads = nil
+		drive.sectors = nil
+	end
 	self.bmCmd = 0
 	self.bmStatus = BM_STATUS_DMA_CAP
 	self.bmPrdt = 0
@@ -335,8 +381,8 @@ local function identify(drive: Drive): buffer
 	-- Report a CHS geometry that matches the image size instead of the old
 	-- fixed 16383/16/63 (which described an 8 GiB disk on every image). LBA28
 	-- remains authoritative; CHS is only the INT13 fallback geometry.
-	const heads = 16
-	const sectorsPerTrack = 63
+	const heads = DEFAULT_HEADS
+	const sectorsPerTrack = DEFAULT_SECTORS
 	const cylinders = math.max(1, math.min(16383, math.floor(total / (heads * sectorsPerTrack))))
 	putWord(out, 1, cylinders) -- cylinders
 	putWord(out, 3, heads) -- heads
@@ -347,10 +393,13 @@ local function identify(drive: Drive): buffer
 	-- Current CHS translation (words 54-58). Leaving these zero while a
 	-- driver reads them makes the disk look empty: Win98's ESDI_506 then
 	-- never claims it and blocks the BIOS path to the channel instead.
-	const currentCapacity = cylinders * heads * sectorsPerTrack
-	putWord(out, 54, cylinders)
-	putWord(out, 55, heads)
-	putWord(out, 56, sectorsPerTrack)
+	const currentHeads = drive.heads or heads
+	const currentSectors = drive.sectors or sectorsPerTrack
+	const currentCylinders = math.max(1, math.min(16383, total // (currentHeads * currentSectors)))
+	const currentCapacity = currentCylinders * currentHeads * currentSectors
+	putWord(out, 54, currentCylinders)
+	putWord(out, 55, currentHeads)
+	putWord(out, 56, currentSectors)
 	putWord(out, 57, band(currentCapacity, 0xFFFF))
 	putWord(out, 58, band(rshift(currentCapacity, 16), 0xFFFF))
 	putWord(out, 60, band(total, 0xFFFF))
@@ -379,10 +428,19 @@ local function finish(self: Ide, status: number)
 	self.irqPending = true
 end
 
-local dmaFinish: (self: Ide, ok: boolean) -> ()
-local dmaBufferToGuest: (self: Ide, data: buffer) -> boolean
+local runDmaCommand: (self: Ide) -> ()
 
-local function beginRead(self: Ide, data: buffer)
+-- Start the next DRQ block of a transfer at its current position.
+local function startBlock(transfer: Transfer)
+	transfer.blockStart = transfer.pos
+	transfer.blockEnd =
+		math.min(transfer.length, transfer.pos + (transfer.limit or transfer.length))
+end
+
+-- Hand `data` to the host: by bus-master DMA for a PACKET command with the DMA
+-- feature bit, else by PIO in DRQ blocks of at most `limit` bytes. Every block
+-- raises INTRQ.
+local function beginRead(self: Ide, data: buffer, limit: number?)
 	const length = buffer.len(data)
 	if length == 0 then
 		finish(self, bor(ST_DRDY, ST_DSC))
@@ -390,21 +448,22 @@ local function beginRead(self: Ide, data: buffer)
 	end
 	if self.atapiDma then
 		self.atapiDma = false
-		self.bmStatus = bor(
-			band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))),
-			BM_STATUS_ACTIVE
-		)
-		dmaFinish(self, dmaBufferToGuest(self, data))
+		self.dmaCommand = { read = true, drive = self.selected, lba = 0, count = 0, data = data }
+		runDmaCommand(self)
 		return
 	end
-	self.transfer = {
+	const transfer: Transfer = {
 		buffer = data,
 		pos = 0,
 		length = length,
 		write = false,
 		lba = self.lba,
+		limit = limit,
 	}
+	startBlock(transfer)
+	self.transfer = transfer
 	self.selected.status = bor(ST_DRDY, ST_DSC, ST_DRQ)
+	self.irqPending = true
 end
 
 local function beginWrite(self: Ide, lba: number, length: number)
@@ -436,8 +495,10 @@ local function markDiskDirty(self: Ide, lba: number, sectors: number)
 end
 
 local function completeWrite(self: Ide, transfer: Transfer)
-	const drive = self.selected
-	if drive.kind == "hdd" and drive.image then
+	-- Only the hard disk accepts writes, and it is always device 0; the host
+	-- may have selected the other device since.
+	const drive = self.master
+	if drive.image then
 		if self.fetchHook then
 			self.fetchHook(drive, transfer.lba * 512, transfer.length)
 		end
@@ -450,7 +511,13 @@ local function completeWrite(self: Ide, transfer: Transfer)
 	self.pktCdb = false
 	self.pktData = false
 	self.writeDoneCycles = WRITE_COMPLETION_DELAY
-	self.selected.status = ST_BSY
+	drive.status = ST_BSY
+end
+
+local function completeCommit(self: Ide)
+	self.writeDoneCycles = 0
+	self.master.status = bor(ST_DRDY, ST_DSC)
+	self.irqPending = true
 end
 
 function Ide.diskDirty(self: Ide): boolean
@@ -491,7 +558,7 @@ local function dmaReady(self: Ide, read: boolean): boolean
 	return (band(self.bmCmd, BM_CMD_MEMWRITE) ~= 0) == read
 end
 
-function dmaBufferToGuest(self: Ide, data: buffer): boolean
+local function dmaBufferToGuest(self: Ide, data: buffer): boolean
 	const mem = self.mem
 	if not mem then
 		return false
@@ -509,12 +576,14 @@ function dmaBufferToGuest(self: Ide, data: buffer): boolean
 		end
 		const last = band(sizeWord, 0x80000000) ~= 0
 		const chunk = math.min(count, total - offset)
-		if chunk > 0 then
+		if chunk == total then
+			memCopyFrom(mem, bufferAddress, data)
+		else
 			const piece = buffer.create(chunk)
 			buffer.copy(piece, 0, data, offset, chunk)
 			memCopyFrom(mem, bufferAddress, piece)
-			offset += chunk
 		end
+		offset += chunk
 		address += 8
 		entries += 1
 		if last then
@@ -556,7 +625,7 @@ local function dmaGuestToBuffer(self: Ide, data: buffer): boolean
 	return offset == total
 end
 
-function dmaFinish(self: Ide, ok: boolean)
+local function dmaFinish(self: Ide, ok: boolean)
 	if ok then
 		self.selected.status = bor(ST_DRDY, ST_DSC)
 		self.bmStatus = bor(
@@ -564,8 +633,8 @@ function dmaFinish(self: Ide, ok: boolean)
 			BM_STATUS_INT
 		)
 	else
-		self.selected.error = 0x04
-		self.lastError = 0x04
+		self.selected.error = ERR_ABRT
+		self.lastError = ERR_ABRT
 		self.selected.status = bor(ST_DRDY, ST_ERR)
 		self.bmStatus =
 			bor(band(self.bmStatus, bit32.bnot(BM_STATUS_ACTIVE)), BM_STATUS_ERROR, BM_STATUS_INT)
@@ -583,8 +652,6 @@ local function dmaRead(self: Ide, drive: Drive, lba: number, count: number)
 		dmaFinish(self, false)
 		return
 	end
-	self.bmStatus =
-		bor(band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))), BM_STATUS_ACTIVE)
 	const data = buffer.create(count * 512)
 	if self.fetchHook then
 		self.fetchHook(drive, lba * 512, count * 512)
@@ -599,8 +666,6 @@ local function dmaWrite(self: Ide, drive: Drive, lba: number, count: number)
 		dmaFinish(self, false)
 		return
 	end
-	self.bmStatus =
-		bor(band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))), BM_STATUS_ACTIVE)
 	const data = buffer.create(count * 512)
 	if not dmaGuestToBuffer(self, data) then
 		dmaFinish(self, false)
@@ -612,6 +677,30 @@ local function dmaWrite(self: Ide, drive: Drive, lba: number, count: number)
 	buffer.copy(image, lba * 512, data, 0, count * 512)
 	markDiskDirty(self, lba, count)
 	dmaFinish(self, true)
+end
+
+-- Drivers usually issue the DMA command first and set the bus master's START
+-- bit afterwards, so a command that finds the engine stopped waits with BSY
+-- set; bmOut8 runs it when START is written.
+function runDmaCommand(self: Ide)
+	const pending = self.dmaCommand
+	if not pending then
+		return
+	end
+	if not dmaReady(self, pending.read) then
+		pending.drive.status = ST_BSY
+		return
+	end
+	self.dmaCommand = nil
+	self.bmStatus =
+		bor(band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))), BM_STATUS_ACTIVE)
+	if pending.data then
+		dmaFinish(self, dmaBufferToGuest(self, pending.data))
+	elseif pending.read then
+		dmaRead(self, pending.drive, pending.lba, pending.count)
+	else
+		dmaWrite(self, pending.drive, pending.lba, pending.count)
+	end
 end
 
 local function failCommand(self: Ide, errorCode: number)
@@ -656,7 +745,8 @@ local function failAtapi(self: Ide, senseKey: number, asc: number, ascq: number?
 	self.senseKey = senseKey
 	self.senseAsc = asc
 	self.senseAscq = ascq or 0
-	failCommand(self, 0x04)
+	-- ATAPI error register: sense key in bits 7-4, ABRT in bit 2.
+	failCommand(self, bor(lshift(senseKey, 4), ERR_ABRT))
 end
 
 local function atapiReply(self: Ide, data: buffer, allocation: number)
@@ -666,14 +756,10 @@ local function atapiReply(self: Ide, data: buffer, allocation: number)
 		if length > 0 then
 			buffer.copy(sliced, 0, data, 0, length)
 		end
-		beginRead(self, sliced)
-	else
-		beginRead(self, data)
+		data = sliced
 	end
-	if self.transfer ~= nil then
-		self.packetPhase = 2
-	end
-	self.irqPending = true
+	self.packetPhase = 2
+	beginRead(self, data, self.byteLimit)
 end
 
 local function atapiRange(self: Ide, lba: number, count: number): boolean
@@ -702,11 +788,8 @@ local function atapiRead(self: Ide, lba: number, count: number)
 	end
 	const data = buffer.create(count * 2048)
 	buffer.copy(data, 0, image, lba * 2048, count * 2048)
-	beginRead(self, data)
-	if self.transfer ~= nil then
-		self.packetPhase = 2
-	end
-	self.irqPending = true
+	self.packetPhase = 2
+	beginRead(self, data, self.byteLimit)
 end
 
 local function atapiVerify(self: Ide, lba: number, count: number)
@@ -1112,12 +1195,79 @@ local function packetReady(self: Ide): boolean
 	return self.packetPos == 12 and buffer.readu8(self.packet, 0) ~= 0x88
 end
 
+type MediaCommand = { kind: "read" | "write" | "verify", dma: boolean }
+
+const TRANSFER_COMMANDS: { [number]: MediaCommand } = {
+	[ATA_READ] = { kind = "read", dma = false },
+	[ATA_READ_NORETRY] = { kind = "read", dma = false },
+	[ATA_READ_DMA] = { kind = "read", dma = true },
+	[ATA_READ_DMA_EXT] = { kind = "read", dma = true },
+	[ATA_WRITE] = { kind = "write", dma = false },
+	[ATA_WRITE_NORETRY] = { kind = "write", dma = false },
+	[ATA_WRITE_DMA] = { kind = "write", dma = true },
+	[ATA_WRITE_DMA_EXT] = { kind = "write", dma = true },
+	[ATA_VERIFY] = { kind = "verify", dma = false },
+	[ATA_VERIFY_NORETRY] = { kind = "verify", dma = false },
+}
+
+-- First sector a media command addresses: the LBA registers when the drive/head
+-- register's L bit is set, else cylinder/head/sector in the current
+-- translation. nil when the CHS address does not exist.
+local function startSector(self: Ide, drive: Drive): number?
+	if band(self.driveHead, 0x40) ~= 0 then
+		return self.lba
+	end
+	const heads = drive.heads or DEFAULT_HEADS
+	const sectors = drive.sectors or DEFAULT_SECTORS
+	const head = band(self.driveHead, 0x0F)
+	const sector = band(self.lba, 0xFF)
+	if head >= heads or sector == 0 or sector > sectors then
+		return nil
+	end
+	return (band(rshift(self.lba, 8), 0xFFFF) * heads + head) * sectors + sector - 1
+end
+
+-- READ / WRITE / READ VERIFY SECTORS and the DMA forms.
+local function mediaCommand(self: Ide, drive: Drive, op: MediaCommand)
+	const image = drive.image
+	if drive.kind ~= "hdd" or not image or (op.dma and not self.mem) then
+		failCommand(self, ERR_ABRT)
+		return
+	end
+	const lba = startSector(self, drive)
+	if lba == nil then
+		failCommand(self, ERR_IDNF)
+		return
+	end
+	const count = if self.sectorCount == 0 then 256 else self.sectorCount
+	if lba + count > capacitySectors(drive, 512) then
+		failCommand(self, ERR_ABRT)
+		return
+	end
+	if op.kind == "verify" then
+		finish(self, bor(ST_DRDY, ST_DSC))
+	elseif op.dma then
+		self.dmaCommand = { read = op.kind == "read", drive = drive, lba = lba, count = count }
+		runDmaCommand(self)
+	elseif op.kind == "read" then
+		const data = buffer.create(count * 512)
+		if self.fetchHook then
+			self.fetchHook(drive, lba * 512, count * 512)
+		end
+		buffer.copy(data, 0, image, lba * 512, count * 512)
+		beginRead(self, data, 512) -- one interrupt per sector
+	else
+		-- The first DRQ of a PIO write is polled for; interrupts follow each
+		-- sector written.
+		beginWrite(self, lba, count * 512)
+	end
+end
+
 local function command(self: Ide, cmd: number)
 	-- A guest should not issue commands while the device is busy committing a
 	-- write; if it does, the commit completes immediately first.
 	if self.writeDoneCycles > 0 then
-		self.writeDoneCycles = 0
-		finish(self, bor(ST_DRDY, ST_DSC))
+		completeCommit(self)
 	end
 	self.commandCount += 1
 	self.lastCommand = cmd
@@ -1132,6 +1282,7 @@ local function command(self: Ide, cmd: number)
 		return
 	end
 	self.transfer = nil
+	self.dmaCommand = nil
 	self.atapiDma = false
 	drive.error = 0
 	drive.sig = false
@@ -1139,7 +1290,7 @@ local function command(self: Ide, cmd: number)
 	if cmd == ATA_IDENTIFY then
 		self.identifyCount += 1
 		if drive.kind ~= "hdd" then
-			failCommand(self, 0x04)
+			failCommand(self, ERR_ABRT)
 			-- ATAPI devices keep the reset signature (0x14/0xEB in the
 			-- cylinder registers) after an aborted IDENTIFY DEVICE. DOS
 			-- ATAPI probes use ABRT + this signature pair to distinguish a
@@ -1150,129 +1301,113 @@ local function command(self: Ide, cmd: number)
 			return
 		end
 		beginRead(self, identify(drive))
-		self.irqPending = true
 	elseif cmd == ATA_IDENTIFY_PACKET then
 		self.identifyCount += 1
 		if drive.kind ~= "cdrom" then
-			failCommand(self, 0x04)
+			failCommand(self, ERR_ABRT)
 			return
 		end
 		beginRead(self, identify(drive))
-		self.irqPending = true
-	elseif cmd == ATA_READ or cmd == ATA_READ_DMA or cmd == ATA_READ_DMA_EXT then
-		const count = if self.sectorCount == 0 then 256 else self.sectorCount
-		const image = drive.image
-		const total = capacitySectors(drive, 512)
-		if not image or self.lba >= total or self.lba + count > total then
-			failCommand(self, 0x04)
-			return
-		end
-		const isDma = cmd == ATA_READ_DMA or cmd == ATA_READ_DMA_EXT
-		if isDma then
-			-- BMIDE only applies to the DMA commands. A plain ATA READ must
-			-- stay PIO even if the bus-master engine happens to be armed.
-			if drive.kind ~= "hdd" or not dmaReady(self, true) then
-				failCommand(self, 0x04)
-				return
-			end
-			dmaRead(self, drive, self.lba, count)
-			return
-		end
-		if drive.kind ~= "hdd" then
-			failCommand(self, 0x04)
-			return
-		end
-		const data = buffer.create(count * 512)
-		if self.fetchHook then
-			self.fetchHook(drive, self.lba * 512, count * 512)
-		end
-		buffer.copy(data, 0, image, self.lba * 512, count * 512)
-		beginRead(self, data)
-		self.irqPending = true
-	elseif cmd == ATA_WRITE or cmd == ATA_WRITE_DMA or cmd == ATA_WRITE_DMA_EXT then
-		if drive.kind ~= "hdd" then
-			failCommand(self, 0x04)
-			return
-		end
-		const count = if self.sectorCount == 0 then 256 else self.sectorCount
-		const image = drive.image
-		const total = capacitySectors(drive, 512)
-		if not image or self.lba >= total or self.lba + count > total then
-			failCommand(self, 0x04)
-			return
-		end
-		const isDma = cmd == ATA_WRITE_DMA or cmd == ATA_WRITE_DMA_EXT
-		if isDma then
-			-- As above: a plain ATA WRITE is PIO and must not consume the
-			-- PRDT merely because the bus-master command register is armed.
-			if not dmaReady(self, false) then
-				failCommand(self, 0x04)
-				return
-			end
-			dmaWrite(self, drive, self.lba, count)
-			return
-		end
-		beginWrite(self, self.lba, count * 512)
-		self.irqPending = true
+	elseif TRANSFER_COMMANDS[cmd] then
+		mediaCommand(self, drive, TRANSFER_COMMANDS[cmd])
 	elseif cmd == ATA_PACKET then
 		self.packetCount += 1
 		if drive.kind ~= "cdrom" then
-			failCommand(self, 0x04)
+			failCommand(self, ERR_ABRT)
 			return
 		end
 		self.packetPos = 0
 		self.pktCdb = true
 		self.pktData = false
 		self.packetPhase = 1
-		self.atapiDma = band(self.features, 0x01) ~= 0 and dmaReady(self, true)
+		self.atapiDma = band(self.features, 0x01) ~= 0 and self.mem ~= nil
+		-- The cylinder registers hold the byte count limit of one PIO data
+		-- block. 0 and FFFFh stand for the maximum; an odd limit rounds down.
+		const limit = band(rshift(self.lba, 8), MAX_BYTE_COUNT)
+		self.byteLimit = if limit == 0 then MAX_BYTE_COUNT else limit
 		drive.status = bor(ST_DRDY, ST_DSC, ST_DRQ)
 	elseif
 		cmd == ATA_FLUSH
 		or cmd == ATA_SET_FEATURES
-		or cmd == ATA_INIT_PARAMS
 		or cmd == ATA_NOP
+		or (cmd >= 0xE0 and cmd <= 0xE3) -- STANDBY / IDLE (IMMEDIATE)
+		or (drive.kind == "hdd" and (band(cmd, 0xF0) == 0x10 or band(cmd, 0xF0) == 0x70))
 	then
+		-- 1xh RECALIBRATE and 7xh SEEK only move the (absent) heads.
+		finish(self, bor(ST_DRDY, ST_DSC))
+	elseif cmd == ATA_CHECK_POWER then
+		self.sectorCount = 0xFF -- active or idle
+		finish(self, bor(ST_DRDY, ST_DSC))
+	elseif cmd == ATA_INIT_PARAMS then
+		if self.sectorCount == 0 then
+			failCommand(self, ERR_ABRT)
+			return
+		end
+		drive.heads = band(self.driveHead, 0x0F) + 1
+		drive.sectors = self.sectorCount
 		finish(self, bor(ST_DRDY, ST_DSC))
 	elseif cmd == ATA_DIAGNOSTIC then
-		self.master.error = 0
-		self.slave.error = 0
+		-- Both devices run it and reload their signatures.
+		self.master.error = DIAG_PASSED
+		self.slave.error = DIAG_PASSED
+		self.master.sig = true
+		self.slave.sig = true
 		finish(self, bor(ST_DRDY, ST_DSC))
 	elseif cmd == ATA_DEVICE_RESET then
 		-- DEVICE RESET reloads the selected device's power-on signature into
 		-- the task file. ATAPI detection in DOS drivers reads 0x14/0xEB out of
 		-- the cylinder registers right after issuing it.
 		drive.sig = true
-		drive.error = 0
-		finish(self, bor(ST_DRDY, ST_DSC))
+		drive.error = DIAG_PASSED
 		-- DEVICE RESET asserts INTRQ when the device is ready again.
-		self.irqPending = true
+		finish(self, bor(ST_DRDY, ST_DSC))
 	else
-		failCommand(self, 0x04)
+		failCommand(self, ERR_ABRT)
+	end
+end
+
+-- The host drained the current DRQ block: offer the next one, or complete.
+local function endBlock(self: Ide, transfer: Transfer)
+	if transfer.pos >= transfer.length then
+		-- PACKET completion interrupts; an ATA PIO read ends silently, its last
+		-- interrupt was the one that announced the last sector.
+		const pendingIrq = self.irqPending or self.packetPhase ~= 0
+		finish(self, bor(ST_DRDY, ST_DSC))
+		self.irqPending = pendingIrq
+	else
+		startBlock(transfer)
+		self.irqPending = true
 	end
 end
 
 local function readDataByte(self: Ide): number
 	const transfer = self.transfer
-	if not transfer or transfer.write or transfer.pos >= transfer.length then
+	if not transfer or transfer.write then
 		return 0xFF
 	end
 	const value = buffer.readu8(transfer.buffer, transfer.pos)
 	transfer.pos += 1
-	if transfer.pos >= transfer.length then
-		finish(self, bor(ST_DRDY, ST_DSC))
+	if transfer.pos >= (transfer.blockEnd or transfer.length) then
+		endBlock(self, transfer)
 	end
 	return value
 end
 
 local function readDataWord(self: Ide): number
 	const transfer = self.transfer
-	if not transfer or transfer.write or transfer.pos + 1 >= transfer.length then
+	if not transfer or transfer.write then
 		return 0xFFFF
 	end
-	const value = buffer.readu16(transfer.buffer, transfer.pos)
-	transfer.pos += 2
-	if transfer.pos >= transfer.length then
-		finish(self, bor(ST_DRDY, ST_DSC))
+	const pos = transfer.pos
+	const blockEnd = transfer.blockEnd or transfer.length
+	if pos + 1 == blockEnd then
+		-- An odd byte count ends in a word whose high byte is padding.
+		return readDataByte(self)
+	end
+	const value = buffer.readu16(transfer.buffer, pos)
+	transfer.pos = pos + 2
+	if pos + 2 >= blockEnd then
+		endBlock(self, transfer)
 	end
 	return value
 end
@@ -1286,6 +1421,8 @@ local function writeDataByte(self: Ide, value: number)
 	transfer.pos += 1
 	if transfer.pos >= transfer.length then
 		completeWrite(self, transfer)
+	elseif transfer.pos % 512 == 0 then
+		self.irqPending = true -- ready for the next sector
 	end
 end
 
@@ -1298,6 +1435,8 @@ local function writeDataWord(self: Ide, value: number)
 	transfer.pos += 2
 	if transfer.pos >= transfer.length then
 		completeWrite(self, transfer)
+	elseif transfer.pos % 512 == 0 then
+		self.irqPending = true
 	end
 end
 
@@ -1365,6 +1504,11 @@ function Ide.out8(self: Ide, port: number, value: number)
 	end
 end
 
+-- Byte count of the current data block, as the cylinder registers report it.
+local function blockLength(transfer: Transfer): number
+	return (transfer.blockEnd or transfer.length) - (transfer.blockStart or transfer.pos)
+end
+
 function Ide.in8(self: Ide, port: number): number
 	-- An unpopulated device position leaves the task file floating: the whole
 	-- register file (status, error, interrupt reason, signatures, data) reads
@@ -1413,13 +1557,13 @@ function Ide.in8(self: Ide, port: number): number
 		if self.selected.sig then
 			return sigRegister(self.selected, 4)
 		end
-		-- Packet phases report the byte count of the current burst in the
-		-- cylinder registers; the CDB burst is 12 bytes.
+		-- Packet phases report the byte count of the current block in the
+		-- cylinder registers; the CDB block is 12 bytes.
 		if self.pktCdb then
 			return 0x0C
 		end
 		if self.pktData and self.transfer ~= nil then
-			return band(self.transfer.length - self.transfer.pos, 0xFF)
+			return band(blockLength(self.transfer), 0xFF)
 		end
 		return band(rshift(self.lba, 8), 0xFF)
 	elseif offset == 5 then
@@ -1430,7 +1574,7 @@ function Ide.in8(self: Ide, port: number): number
 			return 0x00
 		end
 		if self.pktData and self.transfer ~= nil then
-			return band(rshift(self.transfer.length - self.transfer.pos, 8), 0xFF)
+			return band(rshift(blockLength(self.transfer), 8), 0xFF)
 		end
 		return band(rshift(self.lba, 16), 0xFF)
 	elseif offset == 6 then
@@ -1494,6 +1638,8 @@ function Ide.bmOut8(self: Ide, port: number, value: number)
 		self.bmCmd = band(value, 0x09)
 		if band(value, BM_CMD_START) == 0 then
 			self.bmStatus = band(self.bmStatus, bit32.bnot(BM_STATUS_ACTIVE))
+		else
+			runDmaCommand(self)
 		end
 	elseif offset == 1 then
 		-- Reserved.
@@ -1558,7 +1704,7 @@ function Ide.advance(self: Ide)
 	if self.writeDoneCycles > 0 then
 		self.writeDoneCycles -= 1
 		if self.writeDoneCycles == 0 then
-			finish(self, bor(ST_DRDY, ST_DSC))
+			completeCommit(self)
 		end
 	end
 end

@@ -293,8 +293,8 @@ T("ata_write_commit_busy_then_ready", function(expect)
 	ide:out8(0x1F4, 0)
 	ide:out8(0x1F5, 0)
 	ide:out8(0x1F7, 0x30)
-	-- The DRQ-ready interrupt fires at command issue; the host consumes it.
-	expect(ide:takeIrq(), "write DRQ-ready IRQ missing")
+	-- ATA PIO data-out: the host polls for the first DRQ, no interrupt.
+	expect(not ide:takeIrq(), "IRQ before the first sector of a write")
 	for index = 0, 255 do
 		ide:out16(0x1F0, 0x5A00 + index)
 	end
@@ -538,8 +538,8 @@ T("ata_srst_clears_stale_error_and_reloads_signature", function(expect)
 	-- Assert SRST with nIEN set. Both signatures must reload, the transfer and
 	-- IRQ must clear, and the host's drive select/nIEN must survive.
 	ide:out8(0x3F6, 0x06)
-	expect(ide.master.status == 0x50 and ide.master.error == 0, "SRST left ATA master in error")
-	expect(ide.slave.status == 0x50 and ide.slave.error == 0, "SRST left ATAPI slave in error")
+	expect(ide.master.status == 0x50 and ide.master.error == 0x01, "SRST left ATA master in error")
+	expect(ide.slave.status == 0x50 and ide.slave.error == 0x01, "SRST left ATAPI slave in error")
 	expect(ide.transfer == nil, "SRST left a transfer armed")
 	expect(not ide.irqPending, "SRST left IRQ pending")
 	expect(ide.selectedIndex == 1, "SRST changed the host's selected drive")
@@ -622,7 +622,8 @@ T("atapi_error_sense", function(expect)
 
 	status = sendPacket(ide, { 0x28, 0, 0, 0, 0, 32, 0, 0, 1, 0, 0, 0 })
 	expect(band(status, 0x01) ~= 0, "out-of-range READ(10) did not fail")
-	expect(ide:in8(0x1F1) == 0x04, string.format("ATAPI error reg=%02X", ide:in8(0x1F1)))
+	-- Sense key 5 (illegal request) in bits 7-4, ABRT in bit 2.
+	expect(ide:in8(0x1F1) == 0x54, string.format("ATAPI error reg=%02X", ide:in8(0x1F1)))
 	local senseStatus, sense = requestSense(ide)
 	expect(band(senseStatus, 0x08) ~= 0, "REQUEST SENSE did not assert DRQ")
 	expect(buffer.readu8(sense, 0) == 0xF0, "sense response code")
@@ -1118,6 +1119,7 @@ T("ata_high_lba_pio_and_dirty_range", function(expect)
 	const hdd = buffer.create(4 * 1024 * 1024)
 	const ide = Ide.new({ hdd = hdd })
 	writeSectors(ide, 8191, 1, 0xBEE0)
+	settleWrite(ide)
 	expect(ide:takeIrq(), "high-LBA write IRQ")
 	local first, last = ide:dirtySectorRange()
 	expect(
@@ -1571,7 +1573,7 @@ T("machine_int19_resets_ide_channels", function(expect)
 	m.mem:write8(0x6101, 0x19)
 	m.mem:write8(0x6102, 0xF4)
 	m:run(8)
-	expect(ide.master.error == 0, ("master error=%02X"):format(ide.master.error))
+	expect(ide.master.error == 0x01, ("master error=%02X"):format(ide.master.error))
 	expect(band(ide.master.status, 0x40) ~= 0, "master not ready after INT 19")
 	expect(ide.slave.status == 0, "absent slave should stay not-ready")
 end)
@@ -1671,6 +1673,260 @@ T("machine_secondary_channel_is_empty_bus", function(expect)
 	-- master answers the slave's status with 00h (BSY clear).
 	io.out8(0x1F6, 0xF0)
 	expect(io.in8(0x1F7) == 0x00, "primary slave status should read 00h")
+end)
+
+T("ata_diagnostic_and_srst_report_code_01_and_signatures", function(expect)
+	const ide = Ide.new({ hdd = makeHdd(), cdrom = makeIso() })
+	local function checkSignatures(label)
+		for _, slave in { false, true } do
+			selectDrive(ide, slave)
+			expect(ide:in8(0x1F1) == 0x01, ("%s error=%02X"):format(label, ide:in8(0x1F1)))
+			expect(ide:in8(0x1F2) == 1 and ide:in8(0x1F3) == 1, label .. " count/sector")
+			const signature = ide:in8(0x1F4) + ide:in8(0x1F5) * 256
+			expect(
+				signature == (if slave then 0xEB14 else 0),
+				("%s sig=%04X"):format(label, signature)
+			)
+		end
+	end
+	local function disturb()
+		for _, slave in { false, true } do
+			selectDrive(ide, slave)
+			ide:out8(0x1F7, 0xFF) -- unknown command: ABRT
+			expect(ide:in8(0x1F1) == 0x04, "setup")
+			for offset = 2, 5 do
+				ide:out8(0x1F0 + offset, 0x77)
+			end
+		end
+	end
+	checkSignatures("power-on")
+	disturb()
+	ide:out8(0x1F7, 0x90)
+	expect(ide:takeIrq(), "diagnostic IRQ")
+	checkSignatures("diagnostic")
+	disturb()
+	ide:out8(0x3F6, 0x04)
+	ide:out8(0x3F6, 0x00)
+	checkSignatures("SRST")
+end)
+
+-- Send a PACKET command with a byte count limit in the cylinder registers.
+local function sendLimitedPacket(ide, limit, packet)
+	selectDrive(ide, true)
+	ide:out8(0x1F4, band(limit, 0xFF))
+	ide:out8(0x1F5, rshift(limit, 8))
+	ide:out8(0x1F7, 0xA0)
+	submitPacket(ide, packet)
+end
+
+-- Read a PACKET command's data the way an ATAPI driver does: one interrupt,
+-- one interrupt reason and one byte count per block.
+local function readBlocks(ide, expect, total)
+	const sizes = {}
+	const out = buffer.create(total + 1)
+	local pos = 0
+	for _ = 1, 1000 do
+		expect(ide:takeIrq(), "block IRQ missing")
+		if band(ide:in8(0x1F7), 0x08) == 0 then
+			break
+		end
+		expect(ide:in8(0x1F2) == 0x02, "data interrupt reason")
+		const count = ide:in8(0x1F4) + ide:in8(0x1F5) * 256
+		sizes[#sizes + 1] = count
+		for offset = 0, count - 1, 2 do
+			buffer.writeu16(out, pos + offset, ide:in16(0x1F0))
+		end
+		pos += count
+	end
+	expect(ide:in8(0x1F2) == 0x03, "completion interrupt reason")
+	expect(ide:in8(0x1F7) == 0x50, "completion status")
+	expect(not ide:takeIrq(), "extra IRQ")
+	expect(pos == total, ("got %d of %d bytes"):format(pos, total))
+	return sizes, out
+end
+
+T("atapi_pio_honours_the_byte_count_limit", function(expect)
+	const iso = makeIso()
+	const ide = Ide.new({ cdrom = iso })
+	const read3 = { 0x28, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0 }
+	sendLimitedPacket(ide, 2048, read3)
+	local sizes, data = readBlocks(ide, expect, 3 * 2048)
+	expect(table.concat(sizes, ",") == "2048,2048,2048", "blocks " .. table.concat(sizes, ","))
+	compareBytes(expect, "blocked read", data, 0, iso, 0, 3 * 2048)
+
+	-- An odd limit rounds down; the last block is whatever is left.
+	sendLimitedPacket(ide, 4001, read3)
+	sizes, data = readBlocks(ide, expect, 3 * 2048)
+	expect(table.concat(sizes, ",") == "4000,2144", "odd limit " .. table.concat(sizes, ","))
+	compareBytes(expect, "odd-limit read", data, 0, iso, 0, 3 * 2048)
+
+	-- An odd total ends in a padded word and still completes.
+	sendLimitedPacket(ide, 0xFFFF, { 0x12, 0, 0, 0, 5, 0 })
+	sizes, data = readBlocks(ide, expect, 5)
+	expect(sizes[1] == 5 and buffer.readu8(data, 4) == 31, "odd byte count")
+end)
+
+T("atapi_pio_read_over_64k_is_split", function(expect)
+	const iso = buffer.create(40 * 2048)
+	for sector = 0, 39 do
+		buffer.fill(iso, sector * 2048, sector + 1, 2048)
+	end
+	const ide = Ide.new({ cdrom = iso })
+	sendLimitedPacket(ide, 0, { 0x28, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0 })
+	const sizes, data = readBlocks(ide, expect, 40 * 2048)
+	expect(table.concat(sizes, ",") == "65534,16386", table.concat(sizes, ","))
+	compareBytes(expect, "long read", data, 0, iso, 0, 40 * 2048)
+end)
+
+T("bmide_dma_starts_when_the_host_sets_start_after_the_command", function(expect)
+	const hdd = makeHdd()
+	const iso = makeIso()
+	const mem = Memory.new(16 * 1024 * 1024)
+	const ide = Ide.new({ hdd = hdd, cdrom = iso, mem = mem })
+	local function arm(address, length)
+		mem:write32(0x40000, address)
+		mem:write32(0x40004, bor(0x80000000, length))
+		ide:bmOut8(0xC000, 0)
+		ide:bmOut32(0xC004, 0x40000)
+		ide:bmOut8(0xC002, 0x06)
+	end
+	local function command(lba, opcode)
+		selectDrive(ide, false)
+		ide:out8(0x1F2, 1)
+		ide:out8(0x1F3, lba)
+		ide:out8(0x1F4, 0)
+		ide:out8(0x1F5, 0)
+		ide:out8(0x1F7, opcode)
+		expect(ide:in8(0x1F7) == 0x80, "waiting command is not busy")
+		expect(not ide:takeIrq(), "IRQ before START")
+	end
+	local function finished(label)
+		expect(ide:in8(0x1F7) == 0x50, label .. " status")
+		expect(band(ide:bmIn8(0xC002), 0x07) == 0x04, label .. " bus-master status")
+		expect(ide:takeIrq(), label .. " IRQ")
+	end
+
+	arm(0x50000, 512)
+	command(63, 0xC8)
+	ide:bmOut8(0xC000, 0x09)
+	finished("read")
+	compareBytes(expect, "late-start read", mem:copyTo(0x50000, 512), 0, hdd, 63 * 512, 512)
+
+	arm(0x50000, 512)
+	command(200, 0xCA)
+	ide:bmOut8(0xC000, 0x01)
+	finished("write")
+	compareBytes(expect, "late-start write", hdd, 200 * 512, hdd, 63 * 512, 512)
+
+	arm(0x60000, 2048)
+	selectDrive(ide, true)
+	ide:out8(0x1F1, 0x01)
+	ide:out8(0x1F7, 0xA0)
+	submitPacket(ide, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 })
+	expect(not ide:takeIrq(), "ATAPI IRQ before START")
+	ide:bmOut8(0xC000, 0x09)
+	finished("ATAPI")
+	expect(ide:in8(0x1F2) == 0x03, "ATAPI completion reason")
+	compareBytes(expect, "late-start ATAPI", mem:copyTo(0x60000, 2048), 0, iso, 0, 2048)
+
+	-- SRST drops a command that never got its START.
+	arm(0x50000, 512)
+	command(63, 0xC8)
+	ide:out8(0x3F6, 0x04)
+	ide:out8(0x3F6, 0x00)
+	ide:bmOut8(0xC000, 0x09)
+	expect(not ide:takeIrq(), "cancelled DMA ran")
+end)
+
+T("ata_chs_addressing_uses_the_current_translation", function(expect)
+	const hdd = buffer.create(4 * 1024 * 1024)
+	for sector = 0, 8191 do
+		buffer.writeu16(hdd, sector * 512, sector)
+	end
+	const ide = Ide.new({ hdd = hdd })
+	local function read(cylinder, head, sector)
+		ide:out8(0x1F6, 0xA0 + head)
+		ide:out8(0x1F2, 1)
+		ide:out8(0x1F3, sector)
+		ide:out8(0x1F4, cylinder)
+		ide:out8(0x1F5, 0)
+		ide:out8(0x1F7, 0x20)
+		if band(ide:in8(0x1F7), 0x01) ~= 0 then
+			return nil
+		end
+		return buffer.readu16(readBytes(ide, 512), 0)
+	end
+	expect(read(0, 0, 1) == 0, "C0 H0 S1")
+	expect(read(2, 3, 4) == (2 * 16 + 3) * 63 + 3, "default 16/63 translation")
+	expect(read(0, 0, 0) == nil and ide:in8(0x1F1) == 0x10, "sector 0 must report IDNF")
+	ide:out8(0x1F6, 0xA3) -- 4 heads
+	ide:out8(0x1F2, 17) -- 17 sectors per track
+	ide:out8(0x1F7, 0x91)
+	expect(read(2, 3, 4) == (2 * 4 + 3) * 17 + 3, "4/17 translation")
+	expect(read(0, 4, 1) == nil, "head outside the translation")
+	ide:out8(0x1F7, 0xEC)
+	const words = readWords(ide, 256)
+	expect(words[56] == 4 and words[57] == 17, "IDENTIFY current translation")
+	expect(words[4] == 16 and words[7] == 63, "IDENTIFY default translation")
+end)
+
+T("ata_mandatory_non_data_commands", function(expect)
+	const ide = Ide.new({ hdd = makeHdd() })
+	for _, opcode in { 0x10, 0x40, 0x41, 0x70, 0xE1, 0xE5 } do
+		selectDrive(ide, false)
+		ide:out8(0x1F2, 1)
+		ide:out8(0x1F3, 5)
+		ide:out8(0x1F4, 0)
+		ide:out8(0x1F5, 0)
+		ide:out8(0x1F7, opcode)
+		expect(ide:takeIrq(), ("%02X raised no IRQ"):format(opcode))
+		expect(ide:in8(0x1F7) == 0x50, ("%02X status=%02X"):format(opcode, ide:in8(0x1F7)))
+	end
+	expect(ide:in8(0x1F2) == 0xFF, "CHECK POWER MODE result")
+	ide:out8(0x1F2, 1)
+	ide:out8(0x1F5, 0xFF)
+	ide:out8(0x1F7, 0x40)
+	expect(band(ide:in8(0x1F7), 0x01) ~= 0, "VERIFY past the end passed")
+end)
+
+T("ata_write_commit_ends_on_the_disk_when_the_cd_is_selected", function(expect)
+	const ide = Ide.new({ hdd = makeHdd(), cdrom = makeIso() })
+	writeSectors(ide, 10, 1, 0x1234)
+	selectDrive(ide, true)
+	settleWrite(ide)
+	expect(ide.master.status == 0x50, ("disk status=%02X"):format(ide.master.status))
+	expect(ide.slave.status == 0x50, "CD status")
+end)
+
+T("ata_pio_interrupts_once_per_sector", function(expect)
+	const ide = Ide.new({ hdd = makeHdd() })
+	selectDrive(ide, false)
+	ide:out8(0x1F2, 3)
+	ide:out8(0x1F3, 60)
+	ide:out8(0x1F4, 0)
+	ide:out8(0x1F5, 0)
+	ide:out8(0x1F7, 0x20)
+	for sector = 1, 3 do
+		expect(ide:takeIrq(), "read IRQ for sector " .. sector)
+		expect(not ide:takeIrq(), "second IRQ for sector " .. sector)
+		readBytes(ide, 512)
+	end
+	expect(not ide:takeIrq(), "IRQ after the last sector was read")
+	expect(ide:in8(0x1F7) == 0x50, "read completion status")
+
+	ide:out8(0x1F2, 2)
+	ide:out8(0x1F7, 0x30)
+	for _ = 1, 256 do
+		ide:out16(0x1F0, 0x1111)
+	end
+	expect(ide:takeIrq(), "IRQ between written sectors")
+	expect(band(ide:in8(0x1F7), 0x08) ~= 0, "DRQ for the second sector")
+	for _ = 1, 256 do
+		ide:out16(0x1F0, 0x2222)
+	end
+	expect(not ide:takeIrq(), "IRQ during the commit")
+	settleWrite(ide)
+	expect(ide:takeIrq(), "completion IRQ")
 end)
 
 return TESTS

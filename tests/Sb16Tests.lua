@@ -133,7 +133,8 @@ T("sb16_autoinit_dma", function(expect)
 	end
 	programPlayback(dma, 0x0100, 3, 0x02, 0x59) -- autoinit, read, channel 1
 	writeCommand(sb, 0xD1)
-	writeCommand(sb, 0x1C, { 0x03, 0x00 })
+	writeCommand(sb, 0x48, { 0x03, 0x00 }) -- block size; 1Ch has no parameters
+	writeCommand(sb, 0x1C)
 	expect(#frames == 1 and buffer.len(frames[1]) == 4, "autoinit first block")
 	expect(sb:takeIrq(), "autoinit first IRQ")
 	expect(sb.active, "autoinit stopped after first block")
@@ -166,6 +167,76 @@ end)
 T("dsp_write_status_reads_ready", function(expect)
 	const sb = Sb16.new()
 	expect(band(sb:in8(0x22C), 0x80) == 0, "22Ch reads busy: drivers' write loops time out")
+end)
+
+T("dsp_identification_and_irq_probe", function(expect)
+	const sb = Sb16.new()
+	resetDsp(sb)
+	expect(sb:in8(0x22A) == 0xAA, "reset signature")
+	writeCommand(sb, 0xE0, { 0x55 })
+	expect(sb:in8(0x22A) == 0xAA, "E0h complement")
+	writeCommand(sb, 0xE4, { 0x3C })
+	writeCommand(sb, 0xE8)
+	expect(sb:in8(0x22A) == 0x3C, "test register")
+	expect(not sb:takeIrq(), "IRQ before the probe")
+	writeCommand(sb, 0xF2)
+	expect(sb:takeIrq(), "F2h raised no IRQ")
+	sb:out8(0x224, 0x80)
+	expect(sb:in8(0x225) == 0x02, "mixer IRQ setup")
+	sb:out8(0x224, 0x81)
+	expect(sb:in8(0x225) == 0x02, "mixer DMA setup")
+end)
+
+T("dsp4_commands_consume_three_parameters", function(expect)
+	const dma, memory = newDma()
+	const frames, sink = collectSink()
+	const sb = Sb16.new({ dma = dma, sink = sink })
+	resetDsp(sb)
+	buffer.writeu8(memory, 0x010100, 0x77)
+	programPlayback(dma, 0x0100, 3, 0x01, 0x49)
+	writeCommand(sb, 0xD1)
+	writeCommand(sb, 0xC0, { 0x00, 0x03, 0x00 })
+	expect(#frames == 1 and buffer.len(frames[1]) == 4, "C0h playback")
+	expect(sb:takeIrq(), "C0h IRQ")
+	writeCommand(sb, 0xB0, { 0x10, 0xD3, 0x00 }) -- D3h here is a length byte
+	expect(sb.speakerOn, "a parameter ran as a command")
+end)
+
+T("autoinit_blocks_are_paced_by_the_sample_rate", function(expect)
+	const dma = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	programPlayback(dma, 0x0100, 1023, 0x01, 0x59)
+	writeCommand(sb, 0x41, { 0x2B, 0x11 }) -- 11025 Hz
+	writeCommand(sb, 0x48, { 0xFF, 0x03 })
+	writeCommand(sb, 0x1C)
+	sb:takeIrq()
+	local interrupts = 0
+	for _ = 1, 1165 do -- one second
+		sb:tick()
+		if sb:takeIrq() then
+			interrupts += 1
+		end
+	end
+	expect(interrupts >= 10 and interrupts <= 11, "blocks per second: " .. interrupts)
+	writeCommand(sb, 0xDA)
+	for _ = 1, 400 do
+		sb:tick()
+	end
+	expect(sb:takeIrq() and not sb.active, "exit auto-init finishes the block")
+end)
+
+T("playback_waits_for_the_dma_channel", function(expect)
+	const dma = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	programPlayback(dma, 0x0100, 3, 0x01, 0x49)
+	dma:out8(0x0A, 0x05) -- mask channel 1
+	writeCommand(sb, 0x14, { 0x03, 0x00 })
+	expect(not sb:takeIrq(), "finished without data")
+	dma:out8(0x0A, 0x01)
+	sb:tick()
+	expect(sb:takeIrq(), "never finished after the channel was unmasked")
 end)
 
 return TESTS

@@ -1,5 +1,5 @@
 --!strict
--- Uart.lua -- 8250/16450 COM1 at 0x3F8-0x3FF.
+-- Uart.lua -- 16550A COM1 at 0x3F8-0x3FF, IRQ4.
 --
 -- The core only models the registers a DOS/Windows serial driver touches. Byte
 -- I/O goes through an injected host backend so the module stays environment
@@ -30,6 +30,7 @@ export type Uart = {
 	divisorLow: number,
 	divisorHigh: number,
 	scratch: number,
+	irqLine: boolean,
 	new: (backend: Backend?) -> Uart,
 	reset: (self: Uart) -> (),
 	poll: (self: Uart) -> (),
@@ -39,6 +40,7 @@ export type Uart = {
 	writeByte: (self: Uart, value: number) -> (),
 	writeText: (self: Uart, text: string) -> (),
 	irqPending: (self: Uart) -> boolean,
+	takeIrq: (self: Uart) -> boolean,
 	interruptId: (self: Uart) -> number,
 	lineStatus: (self: Uart) -> number,
 	modemStatus: (self: Uart) -> number,
@@ -64,6 +66,7 @@ function Uart.reset(self: Uart)
 	self.divisorLow = 12 -- 9600 with a 1.8432 MHz clock
 	self.divisorHigh = 0
 	self.scratch = 0
+	self.irqLine = false
 end
 
 -- Pull one byte from the host backend. Called from the IRQ pump and on a
@@ -130,6 +133,9 @@ function Uart.irqPending(self: Uart): boolean
 	if band(self.mcr, 0x08) == 0 then
 		return false
 	end
+	if band(self.ier, 0x04) ~= 0 and self.overrun then
+		return true
+	end
 	if band(self.ier, 0x01) ~= 0 then
 		self:poll()
 		if #self.rx > 0 then
@@ -142,11 +148,23 @@ function Uart.irqPending(self: Uart): boolean
 	return false
 end
 
+-- IRQ4 is edge triggered: report each rise of the interrupt line once. `irqLine`
+-- is the level last reported; register accesses that lower the line clear it.
+function Uart.takeIrq(self: Uart): boolean
+	const was = self.irqLine
+	self.irqLine = self:irqPending()
+	return self.irqLine and not was
+end
+
 -- IIR: bit 0 = 0 means pending; bits 3-1 are the highest-priority source.
--- Reading IIR acknowledges a pending THRE interrupt.
+-- Reading IIR acknowledges a pending THRE interrupt. Bits 7-6 read 1 while the
+-- FIFOs are enabled, interrupt pending or not (how drivers spot a 16550A).
 function Uart.interruptId(self: Uart): number
 	const fifo = if band(self.fcr, 0x01) ~= 0 then 0xC0 else 0
 	const value = (function(): number
+		if band(self.ier, 0x04) ~= 0 and self.overrun then
+			return bor(fifo, 0x06) -- receiver line status
+		end
 		if band(self.ier, 0x01) ~= 0 then
 			self:poll()
 			if #self.rx > 0 then
@@ -156,9 +174,9 @@ function Uart.interruptId(self: Uart): number
 		if band(self.ier, 0x02) ~= 0 and self.threPending then
 			return bor(fifo, 0x02) -- transmitter holding register empty
 		end
-		return 0x01
+		return bor(fifo, 0x01)
 	end)()
-	if band(value, 0x0E) == 0x02 then
+	if band(value, 0x0F) == 0x02 then
 		self.threPending = false
 	end
 	return value
@@ -178,19 +196,28 @@ end
 
 function Uart.modemStatus(self: Uart): number
 	if band(self.mcr, 0x10) ~= 0 then
-		-- Loopback: CTS/DSR/RI/DCD mirror RTS/DTR/OUT1/OUT2.
-		return lshift(band(self.mcr, 0x0F), 4)
+		-- Loopback: CTS/DSR/RI/DCD (bits 4-7) mirror RTS/DTR/OUT1/OUT2.
+		return bor(
+			if band(self.mcr, 0x02) ~= 0 then 0x10 else 0,
+			if band(self.mcr, 0x01) ~= 0 then 0x20 else 0,
+			lshift(band(self.mcr, 0x0C), 4)
+		)
 	end
 	return 0xB0 -- DCD, DSR and CTS asserted; no delta bits
 end
 
-function Uart.in8(self: Uart, port: number): number
-	const offset = band(port - Uart.BASE, 0xFF)
+local function readRegister(self: Uart, offset: number): number
 	if offset == 0 then
 		if band(self.lcr, 0x80) ~= 0 then
 			return self.divisorLow
 		end
-		return self:readByte() or 0
+		const value = self:readByte() or 0
+		if band(self.fcr, 0x01) == 0 then
+			-- With one receive register the line drops between bytes, so a queued
+			-- byte is a new interrupt. FIFO drivers drain until LSR says empty.
+			self.irqLine = false
+		end
+		return value
 	elseif offset == 1 then
 		if band(self.lcr, 0x80) ~= 0 then
 			return self.divisorHigh
@@ -214,19 +241,32 @@ function Uart.in8(self: Uart, port: number): number
 	return 0
 end
 
-function Uart.out8(self: Uart, port: number, value: number)
-	const byte = band(value, 0xFF)
-	const offset = band(port - Uart.BASE, 0xFF)
+function Uart.in8(self: Uart, port: number): number
+	const value = readRegister(self, band(port - Uart.BASE, 0xFF))
+	if self.irqLine and not self:irqPending() then
+		self.irqLine = false
+	end
+	return value
+end
+
+local function writeRegister(self: Uart, offset: number, byte: number)
 	if offset == 0 then
 		if band(self.lcr, 0x80) ~= 0 then
 			self.divisorLow = byte
 		else
 			self:writeByte(byte) -- THR
+			-- THRE fell and rose again: the byte is already gone.
+			self.irqLine = false
 		end
 	elseif offset == 1 then
 		if band(self.lcr, 0x80) ~= 0 then
 			self.divisorHigh = byte
 		else
+			if band(byte, 0x02) ~= 0 and band(self.ier, 0x02) == 0 then
+				-- Enabling ETBEI with the transmitter empty interrupts at once;
+				-- drivers start sending this way.
+				self.threPending = true
+			end
 			self.ier = band(byte, 0x0F)
 		end
 	elseif offset == 2 then
@@ -241,6 +281,13 @@ function Uart.out8(self: Uart, port: number, value: number)
 		self.mcr = byte
 	elseif offset == 7 then
 		self.scratch = byte
+	end
+end
+
+function Uart.out8(self: Uart, port: number, value: number)
+	writeRegister(self, band(port - Uart.BASE, 0xFF), band(value, 0xFF))
+	if self.irqLine and not self:irqPending() then
+		self.irqLine = false
 	end
 end
 

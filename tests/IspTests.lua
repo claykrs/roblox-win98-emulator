@@ -351,7 +351,7 @@ T("ne2000_link_arp_round_trip", function(expect)
 	nic:out8(0x306, band(rshift(buffer.len(frame), 8), 0xFF))
 	nic:out8(0x300, 0x24) -- NODMA | TXP
 	expect(buffer.readu8(nic.mem, 0x4600) == 0x01, "no ARP reply in ring")
-	expect(buffer.readu16(nic.mem, 0x4600 + 2) == 42, "reply length")
+	expect(buffer.readu16(nic.mem, 0x4600 + 2) == 64, "reply length") -- padded, plus CRC
 	expect(nic:irqPending(), "RX IRQ not pending")
 end)
 
@@ -608,6 +608,258 @@ T("tcp_data_ack_duplicate_and_out_of_order", function(expect)
 		"ordered body=" .. string.sub(response.text, -7)
 	)
 	expect(conn.rcvNxt == hs.guestNext + #first + #rest, "rcvNxt did not advance")
+end)
+
+T("arp_answers_for_every_address_the_isp_serves", function(expect)
+	const isp, output = fresh()
+	for _, host in { 2, 3, 80 } do
+		const arp = buffer.create(28)
+		be16(arp, 0, 1)
+		be16(arp, 2, 0x0800)
+		be16(arp, 4, 0x0604)
+		be16(arp, 6, 1)
+		putMac(arp, 8, GUEST_MAC)
+		putIp(arp, 14, GUEST_IP)
+		putIp(arp, 24, { 10, 0, 2, host })
+		isp:receive(ethernet({ 255, 255, 255, 255, 255, 255 }, GUEST_MAC, 0x0806, arp))
+		const reply = output[#output]
+		expect(reply ~= nil and readIp(reply, 14 + 14)[4] == host, "ARP for 10.0.2." .. host)
+	end
+	expect(#output == 3, "reply count")
+end)
+
+T("dns_and_http_answer_from_the_address_that_was_asked", function(expect)
+	const isp, output = fresh()
+	const query = buffer.create(21)
+	be16(query, 4, 1)
+	buffer.writeu8(query, 12, 3)
+	buffer.writestring(query, 13, "abc")
+	be16(query, 17, 1)
+	be16(query, 19, 1)
+	isp:receive(
+		ethernet(ISP_MAC, GUEST_MAC, 0x0800, ipv4(GUEST_IP, { 10, 0, 2, 3 }, 17, udp(1, 53, query)))
+	)
+	expect(output[1] ~= nil and readIp(output[1], 26)[4] == 3, "DNS reply source")
+
+	const web = { 10, 0, 2, 80 }
+	const syn = tcpSegment(5000, 80, 1, 0, TCP_SYN)
+	be16(syn, 16, tcpChecksum(GUEST_IP, web, syn))
+	isp:receive(ethernet(ISP_MAC, GUEST_MAC, 0x0800, ipv4(GUEST_IP, web, 6, syn)))
+	expect(output[2] ~= nil and readIp(output[2], 26)[4] == 80, "SYN-ACK source")
+end)
+
+T("dhcp_options_pad_end_and_truncation", function(expect)
+	local function discover(tail)
+		const isp, output = fresh()
+		const bootp = buffer.create(240 + #tail)
+		buffer.writeu8(bootp, 0, 1)
+		be32(bootp, 236, 0x63825363)
+		for index, byte in tail do
+			buffer.writeu8(bootp, 239 + index, byte)
+		end
+		const packet = ipv4({ 0, 0, 0, 0 }, { 255, 255, 255, 255 }, 17, udp(68, 67, bootp))
+		isp:receive(ethernet({ 255, 255, 255, 255, 255, 255 }, GUEST_MAC, 0x0800, packet))
+		return output
+	end
+	const output = discover({ 0, 0, 53, 1, 1, 255 })
+	expect(#output == 1, "PAD options ended the search")
+	expect(buffer.readu8(output[1], buffer.len(output[1]) - 1) == 0xFF, "no END option")
+	expect(#discover({ 53 }) == 0, "truncated option")
+	expect(#discover({ 53, 1 }) == 0, "truncated option value")
+end)
+
+T("http_body_is_segmented_to_mss_and_window", function(expect)
+	const body = string.rep("0123456789abcdef", 1000)
+	const isp, output = fresh({ ip = "10.0.2.2", httpBody = body })
+	local function segment(seq, ack, flags, payload, window, options)
+		const text = tcpSegment(41000, 80, seq, ack, flags, payload, window)
+		local out = text
+		if options then
+			out = buffer.create(20 + #options)
+			buffer.copy(out, 0, text, 0, 20)
+			for index, byte in options do
+				buffer.writeu8(out, 19 + index, byte)
+			end
+			buffer.writeu8(out, 12, lshift((20 + #options) / 4, 4))
+		end
+		be16(out, 16, tcpChecksum(GUEST_IP, SERVER_IP, out))
+		isp:receive(ethernet(ISP_MAC, GUEST_MAC, 0x0800, ipv4(GUEST_IP, SERVER_IP, 6, out)))
+	end
+	segment(100, 0, TCP_SYN, nil, 4096, { 2, 4, 0x05, 0xB4 }) -- MSS 1460
+	const server = parseTcp(output[1]).seq + 1
+	segment(101, server, TCP_ACK, nil, 4096)
+	local taken = #output
+	const request = "GET / HTTP/1.0\r\n\r\n"
+	local guestSeq = 101
+	segment(guestSeq, server, TCP_ACK, buffer.fromstring(request), 4096)
+	guestSeq += #request
+	local expected = server
+	const parts = {}
+	local finished = false
+	local dropped = false
+	for _ = 1, 60 do
+		local burst = 0
+		while taken < #output do
+			taken += 1
+			const reply = parseTcp(output[taken])
+			const size = buffer.len(reply.payload)
+			expect(size <= 1460 and buffer.len(output[taken]) <= 1514, "segment size " .. size)
+			burst += size
+			if #parts == 3 and not dropped then
+				dropped = true -- lose one segment and everything after it
+				taken = #output
+				break
+			end
+			if reply.seq == expected then
+				if size > 0 then
+					parts[#parts + 1] = reply.text
+				end
+				expected += size
+				if band(reply.flags, TCP_FIN) ~= 0 then
+					finished = true
+				end
+			end
+		end
+		expect(burst <= 4096, "burst over the window " .. burst)
+		if finished then
+			break
+		end
+		const before = #output
+		segment(guestSeq, expected, TCP_ACK, nil, 4096)
+		for _ = 1, 3 do
+			if #output == before then
+				segment(guestSeq, expected, TCP_ACK, nil, 4096) -- duplicates
+			end
+		end
+	end
+	const text = table.concat(parts)
+	expect(finished, "no FIN after the body")
+	expect(dropped, "loss path not exercised")
+	expect(string.sub(text, -#body) == body, ("body: %d bytes"):format(#text))
+end)
+
+T("data_and_fin_in_one_segment", function(expect)
+	const isp, output = fresh()
+	const hs = handshake(isp, output, 40200)
+	const request = "GET / HTTP/1.0\r\n\r\n"
+	sendTcp(
+		isp,
+		40200,
+		80,
+		hs.guestNext,
+		hs.serverNext,
+		bor(TCP_ACK, TCP_FIN),
+		buffer.fromstring(request)
+	)
+	const last = parseTcp(output[#output])
+	expect(last.ack == hs.guestNext + #request + 1, "FIN with data was not acknowledged")
+end)
+
+T("a_port_is_reusable_after_its_connection_ended", function(expect)
+	const isp, output = fresh()
+	const hs = handshake(isp, output, 40201)
+	const request = buffer.fromstring("GET / HTTP/1.0\r\n\r\n")
+	sendTcp(isp, 40201, 80, hs.guestNext, hs.serverNext, TCP_ACK, request)
+	const fin = parseTcp(output[#output])
+	const guestNext = hs.guestNext + buffer.len(request)
+	sendTcp(isp, 40201, 80, guestNext, fin.seq + 1, bor(TCP_ACK, TCP_FIN), nil)
+	const count = #output
+	sendTcp(isp, 40201, 80, 0x9000, 0, TCP_SYN, nil)
+	const synAck = parseTcp(output[#output])
+	expect(#output == count + 1 and synAck.flags == bor(TCP_SYN, TCP_ACK), "no SYN-ACK")
+	expect(synAck.ack == 0x9001, "SYN-ACK acknowledges the new sequence")
+end)
+
+-- The whole path: a guest driver with a small ring downloads a page that is
+-- much larger than the ring, through NE2000 registers only.
+T("http_download_through_the_ne2000_ring", function(expect)
+	const body = string.rep("The quick brown fox jumps over the lazy dog. ", 1200)
+	const nic = Ne2000.new()
+	const isp = Isp.new({ ip = "10.0.2.2", httpBody = body })
+	isp:attach(nic)
+	const FIRST, STOP = 0x46, 0x60
+	nic:out8(0x301, FIRST)
+	nic:out8(0x302, STOP)
+	nic:out8(0x303, FIRST)
+	nic:out8(0x300, 0x61)
+	nic:out8(0x307, FIRST)
+	nic:out8(0x300, 0x22)
+	nic:out8(0x30E, 0x49) -- word-wide remote DMA
+
+	local function remoteDma(address, count, command)
+		nic:out8(0x308, band(address, 0xFF))
+		nic:out8(0x309, rshift(address, 8))
+		nic:out8(0x30A, band(count, 0xFF))
+		nic:out8(0x30B, rshift(count, 8))
+		nic:out8(0x300, command)
+	end
+	local function transmit(seq, ack, flags, payload)
+		const segment = tcpSegment(42000, 80, seq, ack, flags, payload, 0xFFFF)
+		be16(segment, 16, tcpChecksum(GUEST_IP, SERVER_IP, segment))
+		const frame = ethernet(ISP_MAC, GUEST_MAC, 0x0800, ipv4(GUEST_IP, SERVER_IP, 6, segment))
+		const length = buffer.len(frame)
+		remoteDma(0x4000, length, 0x12)
+		for offset = 0, length - 1, 2 do
+			const high = if offset + 1 < length then buffer.readu8(frame, offset + 1) else 0
+			nic:out16(0x310, buffer.readu8(frame, offset) + high * 256)
+		end
+		nic:out8(0x304, 0x40)
+		nic:out8(0x305, band(length, 0xFF))
+		nic:out8(0x306, rshift(length, 8))
+		nic:out8(0x300, 0x26)
+	end
+	local page = FIRST
+	local function receive()
+		nic:out8(0x300, 0x62)
+		const current = nic:in8(0x307)
+		nic:out8(0x300, 0x22)
+		if current == page then
+			return nil
+		end
+		remoteDma(page * 256, 4, 0x0A)
+		const statusNext = nic:in16(0x310)
+		const length = nic:in16(0x310) - 4
+		const frame = buffer.create(length + 1)
+		remoteDma(page * 256 + 4, length, 0x0A)
+		for offset = 0, length - 1, 2 do
+			buffer.writeu16(frame, offset, nic:in16(0x310))
+		end
+		page = rshift(statusNext, 8)
+		nic:out8(0x303, page)
+		return parseTcp(frame)
+	end
+
+	transmit(1, 0, TCP_SYN, nil)
+	const synAck = receive()
+	expect(synAck ~= nil, "no SYN-ACK in the ring")
+	if not synAck then
+		return
+	end
+	local ack = synAck.seq + 1
+	transmit(2, ack, TCP_ACK, nil)
+	const request = buffer.fromstring("GET / HTTP/1.0\r\n\r\n")
+	transmit(2, ack, TCP_ACK, request)
+	const parts = {}
+	local finished = false
+	for _ = 1, 400 do
+		const reply = receive()
+		if not reply then
+			break
+		end
+		expect(reply.checksumOk, "segment checksum")
+		expect(reply.seq == ack, "segment lost or repeated")
+		parts[#parts + 1] = reply.text
+		ack = reply.seq + buffer.len(reply.payload)
+		if band(reply.flags, TCP_FIN) ~= 0 then
+			finished = true
+			ack += 1
+		end
+		transmit(2 + buffer.len(request), ack, TCP_ACK, nil)
+	end
+	const text = table.concat(parts)
+	expect(finished, ("download stopped after %d bytes"):format(#text))
+	expect(string.sub(text, -#body) == body, "body differs")
+	expect(band(nic:in8(0x307), 0x10) == 0, "ring overflowed")
 end)
 
 return TESTS

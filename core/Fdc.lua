@@ -53,8 +53,6 @@ const CMD_PERPENDICULAR = 0x12
 const CMD_CONFIGURE = 0x13
 const CMD_LOCK = 0x14
 const CMD_VERIFY = 0x16
-const CMD_POWERDOWN = 0x17
-const CMD_UNLOCK = 0x18
 const CMD_SCAN_LOW = 0x19
 const CMD_SCAN_HIGH = 0x1D
 
@@ -78,8 +76,6 @@ const PARAM_COUNTS: { [number]: number } = {
 	[CMD_CONFIGURE] = 3,
 	[CMD_LOCK] = 0,
 	[CMD_VERIFY] = 8,
-	[CMD_POWERDOWN] = 0,
-	[CMD_UNLOCK] = 0,
 	[CMD_SCAN_LOW] = 8,
 	[CMD_SCAN_HIGH] = 8,
 }
@@ -89,6 +85,10 @@ const ST0_INVCMD = 0x80
 const ST0_RDYCHG = 0xC0
 const ST1_MA = 0x01
 const ST1_NW = 0x02
+const ST1_OR = 0x10 -- overrun: DMA did not serve the request
+const CMD_MT = 0x80 -- multi-track bit of READ, WRITE and VERIFY
+const SPECIFY_ND = 0x01 -- non-DMA mode
+const MAX_SENSE = 4 -- the four drives' pending interrupts
 
 export type DirtyCallback = (drive: number, lba: number, count: number) -> ()
 
@@ -134,6 +134,8 @@ type Pending = {
 	sectorSize: number,
 	fill: number,
 	formatSectors: number,
+	eot: number?,
+	multiTrack: boolean?,
 }
 
 export type Fdc = typeof(setmetatable(
@@ -159,7 +161,11 @@ export type Fdc = typeof(setmetatable(
 		dirty: boolean,
 		lock: boolean,
 		perpendicular: number,
-		config: number,
+		config: number, -- CONFIGURE byte 2: EIS, EFIFO, POLL, FIFOTHR
+		precomp: number, -- CONFIGURE byte 3
+		stepRate: number, -- SPECIFY byte 1: SRT, HUT
+		headLoad: number, -- SPECIFY byte 2: HLT, ND
+		lastEot: number,
 		senseQueue: { SenseEntry },
 		pending: Pending?,
 		lastStatus: { number },
@@ -212,6 +218,10 @@ function Fdc.new(config: Config?): Fdc
 	self.lock = false
 	self.perpendicular = 0
 	self.config = 0
+	self.precomp = 0
+	self.stepRate = 0
+	self.headLoad = 0
+	self.lastEot = 0
 	self.phase = "command"
 	self.command = 0
 	self.params = {}
@@ -256,6 +266,10 @@ function Fdc.reset(self: Fdc)
 	self.lock = false
 	self.perpendicular = 0
 	self.config = 0
+	self.precomp = 0
+	self.stepRate = 0
+	self.headLoad = 0
+	self.lastEot = 0
 	self.tdr = 0
 	self.current = 0
 	self.dor = bor(DOR_RESET, DOR_DMA)
@@ -269,23 +283,28 @@ function Fdc.reset(self: Fdc)
 	clearPending(self)
 end
 
-local function activeDrive(self: Fdc): Drive
-	return self.drives[self.current + 1]
+-- Units 2 and 3 have no drive behind them; they answer as an empty one.
+local function driveAt(self: Fdc, index: number): Drive
+	return self.drives[index + 1] or newDrive(index, nil, false, nil)
 end
 
+local function activeDrive(self: Fdc): Drive
+	return driveAt(self, self.current)
+end
+
+-- Main status: RQM 80h, DIO 40h (controller to host), NDMA 20h (PIO execution
+-- phase), CB 10h (command in progress).
 local function msrValue(self: Fdc): number
-	local value = 0x80 -- RQM
-	if self.phase == "command" then
-		value = bor(value, 0x20) -- NDMA
-	elseif self.phase == "result" or self.phase == "read" then
-		value = bor(value, 0x40, 0x20, 0x10)
+	if band(self.dor, DOR_RESET) == 0 then
+		return 0
+	elseif self.phase == "result" then
+		return 0xD0
+	elseif self.phase == "read" then
+		return 0xF0
 	elseif self.phase == "write" then
-		value = bor(value, 0x20, 0x10)
+		return 0xB0
 	end
-	if self.phase ~= "command" then
-		value = bor(value, lshift(1, self.current))
-	end
-	return value
+	return if self.command ~= 0 then 0x90 else 0x80
 end
 
 local function statusA(self: Fdc): number
@@ -321,10 +340,14 @@ end
 
 local function dirValue(self: Fdc): number
 	const drive = activeDrive(self)
-	return if drive.mediaChanged then 0x80 else 0x00
+	-- The line stays active while there is no disk in the drive.
+	return if drive.mediaChanged or not drive.image then 0x80 else 0x00
 end
 
 local function queueSense(self: Fdc, st0: number, pcn: number)
+	if #self.senseQueue >= MAX_SENSE then
+		table.remove(self.senseQueue, 1)
+	end
 	self.senseQueue[#self.senseQueue + 1] = { st0 = st0, pcn = pcn }
 end
 
@@ -413,7 +436,7 @@ local function markDirty(self: Fdc, drive: Drive, lba: number, count: number)
 end
 
 local function useDma(self: Fdc): boolean
-	return band(self.dor, DOR_DMA) ~= 0 and self.dma ~= nil
+	return band(self.dor, DOR_DMA) ~= 0 and band(self.headLoad, SPECIFY_ND) == 0 and self.dma ~= nil
 end
 
 local function dmaToMemory(self: Fdc, data: buffer): boolean
@@ -439,123 +462,214 @@ local function dmaFromMemory(self: Fdc, length: number): buffer?
 	return data
 end
 
-local function advancePosition(
+-- Sectors READ, WRITE or VERIFY reaches from (head, sector) without a terminal
+-- count: to EOT, and with MT on through side 1.
+local function sectorsToEnd(head: number, sector: number, eot: number, multiTrack: boolean): number
+	const last = math.min(eot, Fdc.SECTORS)
+	local count = math.max(1, last - sector + 1)
+	if multiTrack and head == 0 then
+		count += last
+	end
+	return count
+end
+
+-- Image sector of the index-th sector of a transfer. With MT the sector after
+-- EOT on side 0 is sector 1 of side 1.
+local function transferLba(
+	track: number,
+	head: number,
+	sector: number,
+	eot: number,
+	index: number
+): number
+	const onFirstSide = math.max(1, math.min(eot, Fdc.SECTORS) - sector + 1)
+	if index < onFirstSide then
+		return chsToLba(track, head, sector + index)
+	end
+	return chsToLba(track, head + 1, index - onFirstSide + 1)
+end
+
+-- Leave the C/H/R a finished transfer reports: the sector after the last one,
+-- by the 82077AA's table for MT and EOT. The head stays on its cylinder.
+local function successAfter(
+	self: Fdc,
 	drive: Drive,
 	track: number,
 	head: number,
 	sector: number,
+	eot: number,
+	multiTrack: boolean,
 	count: number
 )
-	local r = sector
-	local h = head
-	local c = track
-	for _ = 1, count do
-		r += 1
-		if r > Fdc.SECTORS then
-			r = 1
-			h += 1
-			if h >= Fdc.HEADS then
+	const lba = transferLba(track, head, sector, eot, count - 1)
+	const lastHead = math.floor(lba / Fdc.SECTORS) % Fdc.HEADS
+	local c, h, r = track, lastHead, lba % Fdc.SECTORS + 2
+	if r > math.min(eot, Fdc.SECTORS) then
+		r = 1
+		if multiTrack and lastHead == 0 then
+			h = 1
+		else
+			c += 1
+			if multiTrack then
 				h = 0
-				c += 1
 			end
 		end
 	end
-	drive.track = c
-	drive.head = h
+	drive.track = track
+	drive.head = lastHead
 	drive.sector = r
+	successTransfer(self, drive)
+	self.results[4] = c
+	self.results[5] = h
 end
 
-local function startReadWrite(self: Fdc, write: boolean)
+-- Validates the address bytes shared by READ, WRITE and VERIFY; reports the
+-- failure itself and returns nil when the sectors do not exist.
+local function locate(self: Fdc, write: boolean, limit: number?): Pending?
 	const driveIndex = band(self.params[1], 0x03)
 	const head = band(rshift(self.params[1], 2), 0x01)
-	const track = band(self.params[2], 0xFF)
-	const sector = band(self.params[4], 0xFF)
-	const eot = band(self.params[6], 0xFF)
-	if driveIndex > 1 then
-		failTransfer(self, activeDrive(self), ST1_MA)
-		return
-	end
-	const drive = self.drives[driveIndex + 1]
-	if not drive.image then
+	const track = self.params[2]
+	-- READ TRACK starts at the index hole, whatever sector it names.
+	const sector = if band(self.command, 0x1F) == CMD_READ_TRACK then 1 else self.params[4]
+	const eot = self.params[6]
+	const multiTrack = band(self.command, CMD_MT) ~= 0
+	const drive = driveAt(self, driveIndex)
+	self.lastEot = eot
+	if not drive.image or track >= Fdc.CYLINDERS or sector < 1 or sector > Fdc.SECTORS then
 		failTransfer(self, drive, ST1_MA)
-		return
-	end
-	if track >= Fdc.CYLINDERS or head >= Fdc.HEADS or sector < 1 or sector > Fdc.SECTORS then
-		failTransfer(self, drive, ST1_MA)
-		return
+		return nil
 	end
 	if write and drive.writeProtected then
 		failTransfer(self, drive, ST1_NW)
-		return
+		return nil
 	end
-	local count = eot - sector + 1
-	if count < 1 then
-		count = 1
+	local count = sectorsToEnd(head, sector, eot, multiTrack)
+	if limit then
+		count = math.min(count, limit)
 	end
-	const total = sectorCount(drive)
 	const lba = chsToLba(track, head, sector)
-	if lba < 0 or lba + count > total then
+	if transferLba(track, head, sector, eot, count - 1) >= sectorCount(drive) then
 		failTransfer(self, drive, ST1_MA)
-		return
+		return nil
 	end
-	const length = count * Fdc.SECTOR_SIZE
 	drive.track = track
 	drive.head = head
 	drive.sector = sector
+	return {
+		kind = if write then "write" else "read",
+		driveIndex = driveIndex,
+		lba = lba,
+		count = count,
+		track = track,
+		head = head,
+		sector = sector,
+		sectorSize = Fdc.SECTOR_SIZE,
+		fill = 0,
+		formatSectors = 0,
+		eot = eot,
+		multiTrack = multiTrack,
+	}
+end
+
+local function pendingLba(pending: Pending, index: number): number
+	return transferLba(
+		pending.track,
+		pending.head,
+		pending.sector,
+		pending.eot or Fdc.SECTORS,
+		index
+	)
+end
+
+local function finishTransfer(self: Fdc, pending: Pending)
+	self.pending = nil
+	successAfter(
+		self,
+		driveAt(self, pending.driveIndex),
+		pending.track,
+		pending.head,
+		pending.sector,
+		pending.eot or Fdc.SECTORS,
+		pending.multiTrack == true,
+		pending.count
+	)
+end
+
+local function storeSectors(self: Fdc, pending: Pending, data: buffer)
+	const drive = driveAt(self, pending.driveIndex)
+	for index = 0, pending.count - 1 do
+		const piece = buffer.create(Fdc.SECTOR_SIZE)
+		const offset = index * Fdc.SECTOR_SIZE
+		-- A terminal count inside a sector leaves the rest of it zero.
+		const size = math.min(Fdc.SECTOR_SIZE, buffer.len(data) - offset)
+		buffer.copy(piece, 0, data, offset, size)
+		const lba = pendingLba(pending, index)
+		writeSector(drive, lba, piece)
+		markDirty(self, drive, lba, 1)
+	end
+end
+
+-- The 8237's terminal count ends a DMA transfer, not EOT: BIOSes and drivers
+-- program EOT as the track's last sector and the length as the DMA count.
+local function startReadWrite(self: Fdc, write: boolean)
+	const usesDma = useDma(self)
+	local dmaBytes = 0
+	local limit: number? = nil
+	if usesDma then
+		dmaBytes = self.dma:getChannel(Fdc.DMA_CHANNEL).currentCount + 1
+		limit = math.ceil(dmaBytes / Fdc.SECTOR_SIZE)
+	end
+	const pending = locate(self, write, limit)
+	if not pending then
+		return
+	end
+	const drive = driveAt(self, pending.driveIndex)
+	const full = pending.count * Fdc.SECTOR_SIZE
+	if write and not usesDma then
+		self.pending = pending
+		self.dataBuffer = buffer.create(full)
+		self.dataPos = 0
+		self.dataLength = full
+		self.phase = "write"
+		return
+	end
 	if write then
-		if useDma(self) then
-			const data = dmaFromMemory(self, length)
-			if not data then
-				failTransfer(self, drive, ST1_MA)
-				return
-			end
-			local offset = 0
-			for index = 0, count - 1 do
-				const piece = buffer.create(Fdc.SECTOR_SIZE)
-				buffer.copy(piece, 0, data, offset, Fdc.SECTOR_SIZE)
-				writeSector(drive, lba + index, piece)
-				offset += Fdc.SECTOR_SIZE
-			end
-			markDirty(self, drive, lba, count)
-			advancePosition(drive, track, head, sector, count)
-			successTransfer(self, drive)
-		else
-			self.pending = {
-				kind = "write",
-				driveIndex = driveIndex,
-				lba = lba,
-				count = count,
-				track = track,
-				head = head,
-				sector = sector,
-				sectorSize = Fdc.SECTOR_SIZE,
-				fill = 0,
-				formatSectors = 0,
-			}
-			self.dataBuffer = buffer.create(length)
-			self.dataPos = 0
-			self.dataLength = length
-			self.phase = "write"
+		const data = dmaFromMemory(self, math.min(full, dmaBytes))
+		if not data then
+			failTransfer(self, drive, ST1_OR)
+			return
 		end
+		storeSectors(self, pending, data)
+		finishTransfer(self, pending)
+		return
+	end
+	const length = if usesDma then math.min(full, dmaBytes) else full
+	const data = buffer.create(length)
+	for index = 0, pending.count - 1 do
+		const offset = index * Fdc.SECTOR_SIZE
+		const piece = readSector(drive, pendingLba(pending, index))
+		buffer.copy(data, offset, piece, 0, math.min(Fdc.SECTOR_SIZE, length - offset))
+	end
+	if not usesDma then
+		self.pending = pending
+		self.dataBuffer = data
+		self.dataPos = 0
+		self.dataLength = length
+		self.phase = "read"
+	elseif dmaToMemory(self, data) then
+		finishTransfer(self, pending)
 	else
-		const data = buffer.create(length)
-		for index = 0, count - 1 do
-			const piece = readSector(drive, lba + index)
-			buffer.copy(data, index * Fdc.SECTOR_SIZE, piece, 0, Fdc.SECTOR_SIZE)
-		end
-		advancePosition(drive, track, head, sector, count)
-		if useDma(self) then
-			if dmaToMemory(self, data) then
-				successTransfer(self, drive)
-			else
-				failTransfer(self, drive, ST1_MA)
-			end
-		else
-			self.dataBuffer = data
-			self.dataPos = 0
-			self.dataLength = length
-			self.phase = "read"
-		end
+		failTransfer(self, drive, ST1_OR)
+	end
+end
+
+-- VERIFY reads the sectors without transferring them. With EC set the eighth
+-- parameter counts the sectors; otherwise it runs to EOT.
+local function startVerify(self: Fdc)
+	const usesCount = band(self.params[1], 0x80) ~= 0
+	const pending = locate(self, false, if usesCount then math.max(1, self.params[8]) else nil)
+	if pending then
+		finishTransfer(self, pending)
 	end
 end
 
@@ -566,7 +680,7 @@ local function completePendingWrite(self: Fdc)
 		toCommand(self)
 		return
 	end
-	const drive = self.drives[pending.driveIndex + 1]
+	const drive = driveAt(self, pending.driveIndex)
 	if pending.kind == "format" then
 		local offset = 0
 		const fill = buffer.create(Fdc.SECTOR_SIZE)
@@ -582,19 +696,12 @@ local function completePendingWrite(self: Fdc)
 				markDirty(self, drive, lba, 1)
 			end
 		end
-	else
-		local offset = 0
-		for index = 0, pending.count - 1 do
-			const piece = buffer.create(Fdc.SECTOR_SIZE)
-			buffer.copy(piece, 0, data, offset, Fdc.SECTOR_SIZE)
-			writeSector(drive, pending.lba + index, piece)
-			offset += Fdc.SECTOR_SIZE
-		end
-		markDirty(self, drive, pending.lba, pending.count)
-		advancePosition(drive, pending.track, pending.head, pending.sector, pending.count)
+		self.pending = nil
+		successTransfer(self, drive)
+		return
 	end
-	self.pending = nil
-	successTransfer(self, drive)
+	storeSectors(self, pending, data)
+	finishTransfer(self, pending)
 end
 
 local function startFormat(self: Fdc)
@@ -602,11 +709,7 @@ local function startFormat(self: Fdc)
 	const head = band(rshift(self.params[1], 2), 0x01)
 	const sectors = band(self.params[3], 0xFF)
 	const fill = band(self.params[5], 0xFF)
-	if driveIndex > 1 then
-		failTransfer(self, activeDrive(self), ST1_MA)
-		return
-	end
-	const drive = self.drives[driveIndex + 1]
+	const drive = driveAt(self, driveIndex)
 	if not drive.image then
 		failTransfer(self, drive, ST1_MA)
 		return
@@ -636,7 +739,7 @@ local function startFormat(self: Fdc)
 	if useDma(self) then
 		const data = dmaFromMemory(self, length)
 		if not data then
-			failTransfer(self, drive, ST1_MA)
+			failTransfer(self, drive, ST1_OR)
 			return
 		end
 		self.dataBuffer = data
@@ -655,32 +758,31 @@ local function executeCommand(self: Fdc)
 		finishResult(self, { 0x90 }, false)
 	elseif op == CMD_SPECIFY or op == CMD_CONFIGURE or op == CMD_PERPENDICULAR then
 		if op == CMD_CONFIGURE then
-			self.config = self.params[1] or 0
+			self.config = self.params[2]
+			self.precomp = self.params[3]
 		elseif op == CMD_PERPENDICULAR then
-			self.perpendicular = self.params[1] or 0
+			self.perpendicular = self.params[1]
+		else
+			self.stepRate = self.params[1]
+			self.headLoad = self.params[2]
 		end
 		toCommand(self)
 	elseif op == CMD_LOCK then
-		self.lock = true
-		toCommand(self)
-	elseif op == CMD_UNLOCK or op == CMD_POWERDOWN then
-		self.lock = false
-		toCommand(self)
+		-- LOCK (94h) and UNLOCK (14h) differ in bit 7 and echo the new state.
+		self.lock = band(self.command, 0x80) ~= 0
+		finishResult(self, { if self.lock then 0x10 else 0 }, false)
 	elseif op == CMD_SENSE_INT then
 		const entry = table.remove(self.senseQueue, 1)
 		if entry then
 			finishResult(self, { entry.st0, entry.pcn }, false)
 		else
-			finishResult(self, { 0x80, 0 }, false)
+			-- No interrupt to report: an invalid command, one result byte.
+			finishResult(self, { ST0_INVCMD }, false)
 		end
 	elseif op == CMD_SENSE_DRIVE then
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
-		if driveIndex > 1 then
-			finishResult(self, { 0 }, false)
-			return
-		end
-		const drive = self.drives[driveIndex + 1]
+		const drive = driveAt(self, driveIndex)
 		local st3 = band(driveIndex, 0x03)
 		if head == 1 then
 			st3 = bor(st3, 0x04)
@@ -697,7 +799,7 @@ local function executeCommand(self: Fdc)
 		finishResult(self, { st3 }, false)
 	elseif op == CMD_RECALIBRATE then
 		const driveIndex = band(self.params[1], 0x03)
-		const drive = self.drives[math.min(driveIndex, 1) + 1]
+		const drive = driveAt(self, driveIndex)
 		drive.track = 0
 		drive.head = 0
 		drive.sector = 1
@@ -709,7 +811,7 @@ local function executeCommand(self: Fdc)
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
 		const track = band(self.params[2], 0xFF)
-		const drive = self.drives[math.min(driveIndex, 1) + 1]
+		const drive = driveAt(self, driveIndex)
 		drive.track = track
 		drive.head = head
 		drive.sector = 1
@@ -720,11 +822,7 @@ local function executeCommand(self: Fdc)
 	elseif op == CMD_READ_ID then
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
-		if driveIndex > 1 then
-			failTransfer(self, activeDrive(self), ST1_MA)
-			return
-		end
-		const drive = self.drives[driveIndex + 1]
+		const drive = driveAt(self, driveIndex)
 		if not drive.image then
 			failTransfer(self, drive, ST1_MA)
 			return
@@ -749,17 +847,17 @@ local function executeCommand(self: Fdc)
 		finishResult(self, {
 			self.drives[1].track,
 			self.drives[2].track,
-			self.params[1] or 0,
-			self.params[2] or 0,
+			0, -- units 2 and 3
 			0,
-			if self.lock then 0x80 else 0,
-			self.perpendicular,
+			self.stepRate,
+			self.headLoad,
+			self.lastEot,
+			bor(if self.lock then 0x80 else 0, band(self.perpendicular, 0x3F)),
 			self.config,
-			self.dor,
-			self.dsr,
+			self.precomp,
 		}, false)
 	elseif op == CMD_VERIFY then
-		toCommand(self)
+		startVerify(self)
 	else
 		finishResult(self, { ST0_INVCMD }, false)
 	end
@@ -794,7 +892,11 @@ function Fdc.in8(self: Fdc, port: number): number
 				const value = buffer.readu8(self.dataBuffer, self.dataPos)
 				self.dataPos += 1
 				if self.dataPos >= self.dataLength then
-					successTransfer(self, activeDrive(self))
+					if self.pending then
+						finishTransfer(self, self.pending)
+					else
+						successTransfer(self, activeDrive(self))
+					end
 				end
 				return value
 			end
@@ -805,6 +907,28 @@ function Fdc.in8(self: Fdc, port: number): number
 		return dirValue(self)
 	end
 	return 0xFF
+end
+
+-- Leaving reset (DOR bit 2, or the self-clearing DSR bit 7) raises IRQ6 and
+-- leaves one "ready changed" interrupt status per drive to be sensed. The
+-- drives' disk-change lines are not the controller's to touch.
+local function softReset(self: Fdc)
+	clearPending(self)
+	self.phase = "command"
+	self.senseQueue = {}
+	if not self.lock then
+		self.config = 0
+		self.precomp = 0
+	end
+	for _, drive in ipairs(self.drives) do
+		drive.track = 0
+		drive.head = 0
+		drive.sector = 1
+	end
+	for index = 0, 3 do
+		queueSense(self, bor(ST0_RDYCHG, index), 0)
+	end
+	raiseIrq(self)
 end
 
 function Fdc.out8(self: Fdc, port: number, value: number)
@@ -820,31 +944,19 @@ function Fdc.out8(self: Fdc, port: number, value: number)
 			self.phase = "command"
 			self.irqPending = false
 		elseif wasReset then
-			clearPending(self)
-			self.phase = "command"
-			self.irqPending = false
-			self.senseQueue = {}
-			for _, drive in ipairs(self.drives) do
-				drive.track = 0
-				drive.head = 0
-				drive.sector = 1
-				drive.mediaChanged = drive.image ~= nil
-			end
-			for _ = 1, 4 do
-				queueSense(self, ST0_RDYCHG, 0)
-			end
-			raiseIrq(self)
+			softReset(self)
 		end
 	elseif offset == REG_TDR then
 		self.tdr = band(value, 0x0C)
 	elseif offset == REG_MSR then
 		self.dsr = value
 		if band(value, 0x80) ~= 0 then
-			clearPending(self)
-			self.phase = "command"
-			self.irqPending = false
+			softReset(self)
 		end
 	elseif offset == REG_FIFO then
+		if band(self.dor, DOR_RESET) == 0 then
+			return
+		end
 		if self.phase == "command" then
 			if self.paramIndex == 0 and self.command == 0 then
 				self.command = value

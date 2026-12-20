@@ -202,7 +202,7 @@ local function alarmFieldMatches(raw: number, current: number, bcd: boolean): bo
 	if band(raw, ALARM_IGNORE) == ALARM_IGNORE then
 		return true
 	end
-	const value = if bcd then fromBcd(band(raw, 0x3F)) else band(raw, 0x3F)
+	const value = if bcd then fromBcd(raw) else raw
 	return value == current
 end
 
@@ -381,13 +381,13 @@ local function writeRegister(self: Cmos, index: number, value: number): boolean
 		return false
 	elseif index == 0x0B then
 		const wasSet = band(rtc.regB, STATUS_B_SET) ~= 0
-		const wasPie = band(rtc.regB, STATUS_B_PIE) ~= 0
 		rtc.regB = band(value, 0xFF)
+		if band(rtc.regB, STATUS_B_SET) ~= 0 then
+			-- SET going high clears the update-ended interrupt enable.
+			rtc.regB = band(rtc.regB, bnot(STATUS_B_UIE))
+		end
 		if (band(rtc.regB, STATUS_B_SET) ~= 0) ~= wasSet then
 			rtc.clockTicks = 0
-		end
-		if (band(rtc.regB, STATUS_B_PIE) ~= 0) ~= wasPie then
-			rtc.phase = 0
 		end
 		return syncIrq(self)
 	elseif index == 0x0C or index == 0x0D then
@@ -657,22 +657,19 @@ function Cmos.advance(self: Cmos, steps: number): boolean
 		return false
 	end
 	const rtc = self.rtc
+	local irq = false
+	-- The divider runs whatever status B says: PF is set at the periodic rate
+	-- even with PIE off (software may poll it) and while SET holds the clock.
+	if rtc.period > 0 then
+		const phase = rtc.phase + wholeSteps
+		rtc.phase = phase % rtc.period
+		if phase >= rtc.period then
+			irq = recordUpdate(self, STATUS_C_PF)
+		end
+	end
 	if band(rtc.regB, STATUS_B_SET) ~= 0 then
 		rtc.clockTicks = 0
-		rtc.phase = 0
-		return false
-	end
-	local irq = false
-	if rtc.period > 0 and band(rtc.regB, STATUS_B_PIE) ~= 0 then
-		const total = rtc.phase + wholeSteps
-		if total >= rtc.period then
-			rtc.phase = total % rtc.period
-			irq = recordUpdate(self, STATUS_C_PF) or irq
-		else
-			rtc.phase = total
-		end
-	else
-		rtc.phase = 0
+		return irq
 	end
 	const total = rtc.clockTicks + wholeSteps
 	if total >= self.stepsPerSecond then

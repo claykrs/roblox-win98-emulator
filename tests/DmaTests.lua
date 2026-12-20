@@ -247,4 +247,15 @@ T("dma_status_mask_and_clear", function(expect)
 	expect(dma:isMasked(0) and dma:isMasked(3), "master clear did not mask all")
 end)
 
+T("dma_controller_disable_stops_transfers", function(expect)
+	const dma = Dma.new()
+	dma:out8(0x0B, 0x49) -- channel 1, single, read
+	dma:out8(0x0A, 0x01)
+	dma:request(1, true)
+	dma:out8(0x08, 0x04)
+	expect(dma:read(1, 1) == nil, "transfer with the controller disabled")
+	dma:out8(0x08, 0x00)
+	expect(dma:read(1, 1) ~= nil, "transfer after enabling it")
+end)
+
 return TESTS

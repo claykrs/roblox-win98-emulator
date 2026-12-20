@@ -2,8 +2,8 @@
 -- Ne2000.lua -- DP8390-compatible NE2000 Ethernet controller.
 --
 -- The guest sees the classic 16-bit ISA card at 0x300/IRQ10: 16 register
--- bytes, a remote-DMA data port, a reset port, and 32 KiB of packet memory
--- (the top 16 KiB is the receive/transmit ring). The host injects and receives
+-- bytes, a remote-DMA data port, a reset port, the station address PROM at 0
+-- and 16 KiB of packet memory at 4000h-7FFFh (receive/transmit ring). The host injects and receives
 -- Ethernet frames through callbacks, so the core stays environment-pure.
 
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
@@ -14,7 +14,8 @@ Ne2000.__index = Ne2000
 Ne2000.BASE = 0x300
 Ne2000.IRQ = 10
 Ne2000.DATA_OFFSET = 0x10
-Ne2000.RESET_OFFSET = 0x1F
+Ne2000.RESET_OFFSET = 0x18 -- 18h-1Fh all decode to the reset port
+Ne2000.PROM_SIZE = 32
 Ne2000.MEM_SIZE = 0x8000
 Ne2000.PMEM_START = 0x4000
 Ne2000.MAX_FRAME = 1514
@@ -31,11 +32,20 @@ const CR_PAGE2 = 0x80
 const ISR_RX = 0x01
 const ISR_TX = 0x02
 const ISR_TX_ERR = 0x08
-const ISR_OVER = 0x10
+const ISR_OVER = 0x10 -- receive ring full (OVW)
 const ISR_RDC = 0x40
 const ISR_RESET = 0x80
 
 const TSR_PTX = 0x01
+
+const RSR_PRX = 0x01 -- received intact
+const RSR_MPA = 0x10 -- missed packet: no ring space
+const RSR_PHY = 0x20 -- multicast or broadcast destination
+
+const PAGE_SIZE = 256
+const RING_HEADER = 4 -- status, next page, byte count
+const CRC_SIZE = 4 -- stored after the frame and included in the byte count
+const MIN_FRAME = 60 -- Ethernet minimum without the CRC; shorter ones are padded
 
 export type Config = {
 	mac: string?,
@@ -64,9 +74,12 @@ export type Ne2000 = typeof(setmetatable(
 		isr: number,
 		dcfg: number,
 		imr: number,
+		prom: { number }, -- station address burned into the card
 		phys: { number },
 		mult: { number },
 		transmit: ((frame: buffer) -> ())?,
+		-- Host hook: receive ring space may have appeared.
+		ready: (() -> ())?,
 		irqLine: boolean,
 		new: (config: Config?) -> Ne2000,
 		reset: (self: Ne2000) -> (),
@@ -76,6 +89,7 @@ export type Ne2000 = typeof(setmetatable(
 		out16: (self: Ne2000, port: number, value: number) -> (),
 		irqPending: (self: Ne2000) -> boolean,
 		takeIrq: (self: Ne2000) -> boolean,
+		canReceive: (self: Ne2000, length: number) -> boolean,
 		receive: (self: Ne2000, frame: buffer) -> boolean,
 		macString: (self: Ne2000) -> string,
 	},
@@ -113,7 +127,8 @@ function Ne2000.new(config: Config?): Ne2000
 	self.base = cfg.base or Ne2000.BASE
 	self.irq = cfg.irq or Ne2000.IRQ
 	self.mem = buffer.create(Ne2000.MEM_SIZE)
-	self.phys = parseMac(cfg.mac)
+	self.prom = parseMac(cfg.mac)
+	self.phys = table.clone(self.prom)
 	self.mult = { 0, 0, 0, 0, 0, 0, 0, 0 }
 	self.transmit = cfg.transmit
 	self.irqLine = false
@@ -138,13 +153,12 @@ function Ne2000.reset(self: Ne2000)
 	self.imr = 0
 	self.isr = ISR_RESET
 	buffer.fill(self.mem, 0, Ne2000.MEM_SIZE, 0)
-	for index = 1, 6 do
-		buffer.writeu8(self.mem, index - 1, self.phys[index])
-		buffer.writeu8(self.mem, (index - 1) * 2, self.phys[index])
-		buffer.writeu8(self.mem, (index - 1) * 2 + 1, self.phys[index])
+	-- The 16-byte PROM (address, then 57h 57h marking a 16-bit card) sits on
+	-- the low byte lane, so every byte reads back twice.
+	for index = 0, 15 do
+		const value = if index < 6 then self.prom[index + 1] elseif index >= 14 then 0x57 else 0
+		buffer.writeu16(self.mem, index * 2, value * 0x0101)
 	end
-	buffer.writeu8(self.mem, 14, 0x57)
-	buffer.writeu8(self.mem, 15, 0x57)
 	self.irqLine = false
 end
 
@@ -196,7 +210,8 @@ end
 
 local function transmitPacket(self: Ne2000)
 	const index = localIndex(self.tpsr)
-	if self.tcnt == 0 or self.tcnt > Ne2000.MAX_FRAME then
+	self.cmd = band(self.cmd, bit32.bnot(CR_TXP))
+	if self.tcnt == 0 or self.tcnt > Ne2000.MAX_FRAME or index + self.tcnt > Ne2000.MEM_SIZE then
 		self.tsr = 0x20 -- FIFO underrun
 		self.isr = bor(self.isr, ISR_TX_ERR)
 		updateIrq(self)
@@ -206,46 +221,85 @@ local function transmitPacket(self: Ne2000)
 	buffer.copy(frame, 0, self.mem, index, self.tcnt)
 	self.tsr = TSR_PTX
 	self.isr = bor(self.isr, ISR_TX)
-	self.cmd = band(self.cmd, bit32.bnot(CR_TXP))
 	if self.transmit then
 		self.transmit(frame)
 	end
 	updateIrq(self)
 end
 
+-- Pages a frame takes in the ring: header, frame and CRC, rounded up.
+local function pagesFor(length: number): number
+	const bytes = RING_HEADER + math.max(length, MIN_FRAME) + CRC_SIZE
+	return math.ceil(bytes / PAGE_SIZE)
+end
+
+-- Reception stops at BNRY, the page the driver reads next. CURR == BNRY means
+-- an empty ring, so a frame that would make them meet does not fit.
+local function hasRoom(self: Ne2000, length: number): boolean
+	const size = rshift(self.stop, 8) - rshift(self.start, 8)
+	local free = self.boundary - self.curpag
+	if free <= 0 then
+		free += size
+	end
+	return pagesFor(length) < free
+end
+
+-- False while the ring cannot take a frame of `length` bytes, so the host end
+-- of the link can hold it back instead of losing it.
+function Ne2000.canReceive(self: Ne2000, length: number): boolean
+	return band(self.cmd, CR_STOP) == 0 and hasRoom(self, length)
+end
+
 function Ne2000.receive(self: Ne2000, frame: buffer): boolean
 	const length = buffer.len(frame)
-	if length < 14 or length > Ne2000.MAX_FRAME then
+	if length < 14 or length > Ne2000.MAX_FRAME or band(self.cmd, CR_STOP) ~= 0 then
 		return false
 	end
-	local target = self.curpag
-	local address = localIndex(target)
-	local nextPage = ringNext(self, target)
-	while true do
-		const needed = 4 + length
-		const room = if nextPage > target
-			then localIndex(nextPage) - address
-			else self.stop - address + self.start - localIndex(rshift(self.start, 8))
-		if needed + 4 <= room then
-			break
-		end
-		target = nextPage
-		address = localIndex(target)
-		nextPage = ringNext(self, target)
-		if target == self.curpag then
-			self.isr = bor(self.isr, ISR_OVER)
-			updateIrq(self)
-			return false
-		end
+	if not hasRoom(self, length) then
+		self.rsr = RSR_MPA
+		self.isr = bor(self.isr, ISR_OVER)
+		updateIrq(self)
+		return false
 	end
-	buffer.writeu8(self.mem, address, ISR_RX)
-	buffer.writeu8(self.mem, address + 1, nextPage)
-	buffer.writeu16(self.mem, address + 2, length)
-	buffer.copy(self.mem, address + 4, frame, 0, length)
-	self.curpag = nextPage
+	const status = if band(buffer.readu8(frame, 0), 1) ~= 0 then bor(RSR_PRX, RSR_PHY) else RSR_PRX
+	const count = math.max(length, MIN_FRAME) + CRC_SIZE
+	const pages = pagesFor(length)
+	const image = buffer.create(pages * PAGE_SIZE) -- padding and CRC stay zero
+	buffer.copy(image, RING_HEADER, frame, 0, length)
+
+	local pageNumber = self.curpag
+	for index = 0, pages - 1 do
+		const address = localIndex(pageNumber)
+		if address >= Ne2000.PMEM_START then
+			buffer.copy(self.mem, address, image, index * PAGE_SIZE, PAGE_SIZE)
+		end
+		pageNumber = ringNext(self, pageNumber)
+	end
+	const header = localIndex(self.curpag)
+	if header >= Ne2000.PMEM_START then
+		buffer.writeu8(self.mem, header, status)
+		buffer.writeu8(self.mem, header + 1, pageNumber)
+		buffer.writeu16(self.mem, header + 2, count)
+	end
+	self.curpag = pageNumber
+	self.rsr = status
 	self.isr = bor(self.isr, ISR_RX)
 	updateIrq(self)
 	return true
+end
+
+-- Advance the remote DMA: the address wraps from PSTOP to PSTART, so a frame
+-- that crosses the end of the ring can be read in one go.
+local function dmaStep(self: Ne2000)
+	self.rsar = band(self.rsar + 1, 0xFFFF)
+	if self.rsar == self.stop then
+		self.rsar = self.start
+	end
+	self.rcnt -= 1
+	if self.rcnt == 0 then
+		self.isr = bor(self.isr, ISR_RDC)
+		updateIrq(self)
+	end
 end
 
 local function dmaReadByte(self: Ne2000): number
@@ -253,15 +307,13 @@ local function dmaReadByte(self: Ne2000): number
 		return 0xFF
 	end
 	local value = 0xFF
-	if self.rsar >= Ne2000.PMEM_START and self.rsar < Ne2000.MEM_SIZE then
-		value = buffer.readu8(self.mem, self.rsar)
+	const address = self.rsar
+	if
+		address < Ne2000.PROM_SIZE or (address >= Ne2000.PMEM_START and address < Ne2000.MEM_SIZE)
+	then
+		value = buffer.readu8(self.mem, address)
 	end
-	self.rsar = band(self.rsar + 1, 0xFFFF)
-	self.rcnt = if self.rcnt > 0 then self.rcnt - 1 else 0
-	if self.rcnt == 0 then
-		self.isr = bor(self.isr, ISR_RDC)
-		updateIrq(self)
-	end
+	dmaStep(self)
 	return value
 end
 
@@ -272,12 +324,7 @@ local function dmaWriteByte(self: Ne2000, value: number)
 	if self.rsar >= Ne2000.PMEM_START and self.rsar < Ne2000.MEM_SIZE then
 		buffer.writeu8(self.mem, self.rsar, band(value, 0xFF))
 	end
-	self.rsar = band(self.rsar + 1, 0xFFFF)
-	self.rcnt = if self.rcnt > 0 then self.rcnt - 1 else 0
-	if self.rcnt == 0 then
-		self.isr = bor(self.isr, ISR_RDC)
-		updateIrq(self)
-	end
+	dmaStep(self)
 end
 
 local function readRegister(self: Ne2000, offset: number): number
@@ -331,6 +378,12 @@ local function readRegister(self: Ne2000, offset: number): number
 	return 0
 end
 
+local function notifyReady(self: Ne2000)
+	if self.ready and band(self.cmd, CR_STOP) == 0 then
+		self.ready()
+	end
+end
+
 local function writeRegister(self: Ne2000, offset: number, value: number)
 	value = band(value, 0xFF)
 	if offset == 0 then
@@ -338,10 +391,17 @@ local function writeRegister(self: Ne2000, offset: number, value: number)
 		if band(value, CR_STOP) ~= 0 then
 			-- Stop/reset the chip without clearing the packet RAM.
 			self.tsr = 0
+			self.isr = bor(self.isr, ISR_RESET)
+		else
+			self.isr = band(self.isr, bit32.bnot(ISR_RESET))
+		end
+		if band(value, bor(CR_RREAD, CR_RWRITE)) ~= 0 and self.rcnt == 0 then
+			self.isr = bor(self.isr, ISR_RDC) -- nothing to move: done at once
 		end
 		if band(value, CR_TXP) ~= 0 then
 			transmitPacket(self)
 		end
+		notifyReady(self)
 		return
 	end
 	const current = page(self)
@@ -352,6 +412,7 @@ local function writeRegister(self: Ne2000, offset: number, value: number)
 			self.stop = value * 256
 		elseif offset == 3 then
 			self.boundary = value
+			notifyReady(self)
 		elseif offset == 4 then
 			self.tpsr = value
 		elseif offset == 5 then
@@ -376,14 +437,12 @@ local function writeRegister(self: Ne2000, offset: number, value: number)
 		elseif offset == 14 then
 			self.dcfg = value
 		elseif offset == 15 then
-			self.imr = value
+			self.imr = band(value, 0x7F) -- RST has no interrupt
 			updateIrq(self)
 		end
 	elseif current == CR_PAGE1 then
 		if offset >= 1 and offset <= 6 then
 			self.phys[offset] = value
-			buffer.writeu8(self.mem, (offset - 1) * 2, value)
-			buffer.writeu8(self.mem, (offset - 1) * 2 + 1, value)
 		elseif offset == 7 then
 			self.curpag = value
 		elseif offset >= 8 and offset <= 15 then
@@ -393,31 +452,30 @@ local function writeRegister(self: Ne2000, offset: number, value: number)
 end
 
 function Ne2000.in8(self: Ne2000, port: number): number
-	const offset = band(port - self.base, 0xFF)
-	if offset == Ne2000.DATA_OFFSET then
-		return dmaReadByte(self)
-	elseif offset == Ne2000.RESET_OFFSET then
-		return 0
-	elseif offset < Ne2000.DATA_OFFSET then
+	const offset = band(port - self.base, 0x1F)
+	if offset < Ne2000.DATA_OFFSET then
 		return readRegister(self, offset)
+	elseif offset < Ne2000.RESET_OFFSET then
+		return dmaReadByte(self)
 	end
-	return 0xFF
+	self:reset() -- reading the reset port pulses the chip's reset line
+	return 0
 end
 
 function Ne2000.out8(self: Ne2000, port: number, value: number)
-	const offset = band(port - self.base, 0xFF)
-	if offset == Ne2000.DATA_OFFSET then
-		dmaWriteByte(self, value)
-	elseif offset == Ne2000.RESET_OFFSET then
-		self:reset()
-	elseif offset < Ne2000.DATA_OFFSET then
+	const offset = band(port - self.base, 0x1F)
+	if offset < Ne2000.DATA_OFFSET then
 		writeRegister(self, offset, value)
+	elseif offset < Ne2000.RESET_OFFSET then
+		dmaWriteByte(self, value)
+	else
+		self:reset()
 	end
 end
 
 function Ne2000.in16(self: Ne2000, port: number): number
-	const offset = band(port - self.base, 0xFF)
-	if offset == Ne2000.DATA_OFFSET then
+	const offset = band(port - self.base, 0x1F)
+	if offset >= Ne2000.DATA_OFFSET and offset < Ne2000.RESET_OFFSET then
 		if band(self.dcfg, 0x01) == 0 then
 			return self:in8(port)
 		end
@@ -429,8 +487,12 @@ function Ne2000.in16(self: Ne2000, port: number): number
 end
 
 function Ne2000.out16(self: Ne2000, port: number, value: number)
-	const offset = band(port - self.base, 0xFF)
-	if offset == Ne2000.DATA_OFFSET and band(self.dcfg, 0x01) ~= 0 then
+	const offset = band(port - self.base, 0x1F)
+	if
+		offset >= Ne2000.DATA_OFFSET
+		and offset < Ne2000.RESET_OFFSET
+		and band(self.dcfg, 0x01) ~= 0
+	then
 		dmaWriteByte(self, band(value, 0xFF))
 		dmaWriteByte(self, band(rshift(value, 8), 0xFF))
 		return
