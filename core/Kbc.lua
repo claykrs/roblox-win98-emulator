@@ -15,6 +15,10 @@ const STATUS_OBF = 0x01
 const STATUS_SYS = 0x04
 const STATUS_AUX = 0x20
 
+-- Bytes the queue holds. Real devices drop input when the host stops reading;
+-- without a bound a guest that never reads port 60h grows it forever.
+const QUEUE_CAPACITY = 256
+
 export type QueueEntry = {
 	value: number,
 	aux: boolean,
@@ -137,6 +141,9 @@ end
 
 local function queueByte(self: Kbc, value: number, aux: boolean)
 	const queue = self.queue
+	if #queue >= QUEUE_CAPACITY then
+		return
+	end
 	queue[#queue + 1] = { value = band(value, 0xFF), aux = aux }
 	if #queue == 1 then
 		armFront(self)
@@ -144,6 +151,9 @@ local function queueByte(self: Kbc, value: number, aux: boolean)
 end
 
 local function mousePacket(self: Kbc, dx: number, dy: number, buttons: number)
+	if #self.queue + 3 > QUEUE_CAPACITY then
+		return -- never half a packet
+	end
 	local x = math.max(-128, math.min(127, math.floor(dx)))
 	local y = math.max(-128, math.min(127, math.floor(dy)))
 	local flags = bor(0x08, band(buttons, 0x07))
@@ -258,6 +268,13 @@ local function guestKeyboardByte(self: Kbc, value: number)
 		queueByte(self, 0xFA, false)
 		queueByte(self, 0xAA, false)
 		self.keyboardEnabled = true
+	elseif value == 0xF2 then
+		-- Identify: an MF2 keyboard is AB 83, which translation turns into AB 41.
+		queueByte(self, 0xFA, false)
+		queueByte(self, 0xAB, false)
+		queueByte(self, if band(self.config, 0x40) ~= 0 then 0x41 else 0x83, false)
+	elseif value == 0xEE then
+		queueByte(self, 0xEE, false) -- echo
 	else
 		queueByte(self, 0xFA, false)
 	end

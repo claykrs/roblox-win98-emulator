@@ -317,4 +317,26 @@ T("extended_keys_send_e0_then_the_code", function(expect)
 	expect(table.concat(bytes, " ") == "E0 48 E0 C8", "bytes " .. table.concat(bytes, " "))
 end)
 
+T("keyboard_identify_and_echo", function(expect)
+	const kbc = Kbc.new()
+	kbc:out8(0x60, 0xF2)
+	expect(kbc:in8(0x60) == 0xFA and kbc:in8(0x60) == 0xAB, "identify")
+	expect(kbc:in8(0x60) == 0x41, "translated MF2 id")
+	kbc:out8(0x60, 0xEE)
+	expect(kbc:in8(0x60) == 0xEE, "echo")
+end)
+
+T("output_queue_is_bounded_in_whole_packets", function(expect)
+	const kbc = Kbc.new()
+	kbc.mouseEnabled = true
+	for _ = 1, 1000 do
+		kbc:mouseMove(1, 1, 0)
+	end
+	expect(#kbc.queue == 255, "mouse bytes queued: " .. #kbc.queue)
+	for _ = 1, 1000 do
+		kbc:out8(0x64, 0x20)
+	end
+	expect(#kbc.queue == 256, "queue grew to " .. #kbc.queue)
+end)
+
 return TESTS
