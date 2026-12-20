@@ -1052,6 +1052,12 @@ function Machine.reset(self: Machine)
 	if self.sb16 then
 		self.sb16:resetDsp()
 	end
+	if self.uart then
+		self.uart:reset()
+	end
+	if self.lpt then
+		self.lpt:reset()
+	end
 	self.sb16Clock = 0
 	self.ppi = 0
 	self.exitCode = nil
@@ -1095,10 +1101,11 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	const ide = self.ide
 	const ide2 = self.ide2
 	const channels: { any } = {}
-	for _, channel in { ide or false, ide2 or false } :: { any } do
-		if channel then
-			channels[#channels + 1] = channel
-		end
+	if ide then
+		table.insert(channels, ide)
+	end
+	if ide2 then
+		table.insert(channels, ide2)
 	end
 	const ne2000 = self.ne2000
 	const sb16 = self.sb16

@@ -126,4 +126,16 @@ T("machine_raises_irq4_once_per_edge_when_out2_is_set", function(expect)
 	expect(not irq4(), "IRQ4 with nothing pending")
 end)
 
+T("machine_reset_resets_the_uart", function(expect)
+	const m = Machine.new({ Memory = Memory, Cpu = Cpu, Pic = Pic, Uart = Uart }, {
+		memorySize = 1024 * 1024,
+	})
+	const io = m.cpu.io
+	io.out8(0x3F9, 0x0F)
+	io.out8(0x3FC, 0x0B)
+	m:reset()
+	expect(io.in8(0x3F9) == 0, "IER survived reset")
+	expect(io.in8(0x3FC) == 0, "MCR survived reset")
+end)
+
 return TESTS
