@@ -1,3 +1,21 @@
+from clay 6:38am
+(my extra prompt if i get access back) FIX terminal on site. I CAN NOT TALK i keep getting pc is offline/error when going, the bottom bar goes up on terminal too
+
+when scrolling and go bottom, u shoot to top
+
+add a safety feature somewhere for if i lose access again
+cuz like i always need access
+figure a method out
+
+also if no tasks
+find a task
+find SOMETHING
+
+full permissions
+
+also ask me questions and give me a full rundown
+
+
 # RVPC — a Windows 98 PC emulator written in Luau
 
 [![CI](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml)
