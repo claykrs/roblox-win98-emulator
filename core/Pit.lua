@@ -23,6 +23,9 @@ type Channel = {
 	latched: number?,
 	statusLatched: number?, -- read-back status byte, returned before the count
 	output: boolean,
+	-- A one-shot mode (0, 1, 4, 5) reached terminal count; it stays quiet
+	-- until the next count is written.
+	done: boolean?,
 }
 
 export type Pit = typeof(setmetatable(
@@ -91,21 +94,30 @@ function Pit.advance(self: Pit, cycles: number): boolean
 			continue
 		end
 		const channel = channels[index + 1]
-		-- Inline reloadValue: advance runs once per guest instruction.
-		const period = if channel.reload == 0 then 0x10000 else channel.reload
 		local remaining = channel.counter - ticks
-		while remaining <= 0 do
-			remaining += period
-			if index == 0 then
-				irq = true
-			end
-			-- Mode 0 (interrupt on terminal count) drives the output high at
-			-- the terminal count and leaves it high until reprogrammed. SeaBIOS
-			-- uses this on channel 2 for TSC calibration and polls PPI bit 5.
-			if channel.mode == 0 then
-				channel.output = true
+		if remaining <= 0 then
+			const mode = channel.mode
+			if mode == 2 or mode == 3 or mode > 5 then
+				-- Periodic: reload as often as the batch covers.
+				const period = if channel.reload == 0 then 0x10000 else channel.reload
+				const wraps = -remaining // period + 1
+				remaining += wraps * period
+				if wraps % 2 == 1 then
+					channel.output = not channel.output
+				end
+				irq = irq or index == 0
 			else
-				channel.output = not channel.output
+				-- One terminal count per load, then the counter runs on from
+				-- FFFFh without effect. Mode 0 drives the output high there and
+				-- leaves it high: SeaBIOS uses this on channel 2 for TSC
+				-- calibration and polls PPI bit 5.
+				remaining = (remaining - 1) % 0x10000 + 1
+				const already = channel.done or (mode == 0 and channel.output)
+				if not already then
+					irq = irq or index == 0
+				end
+				channel.done = true
+				channel.output = true
 			end
 		end
 		channel.counter = remaining
@@ -183,6 +195,7 @@ function Pit.out8(self: Pit, port: number, value: number)
 			if channel.flipFlop == 0 then
 				channel.reload = band(channel.reload, 0xFF00) + band(value, 0xFF)
 				channel.flipFlop = 1
+				return -- the count loads with its high byte
 			else
 				channel.reload = band(value, 0xFF) * 0x100 + band(channel.reload, 0xFF)
 				channel.flipFlop = 0
@@ -190,6 +203,7 @@ function Pit.out8(self: Pit, port: number, value: number)
 		end
 		channel.counter = reloadValue(channel)
 		channel.output = false
+		channel.done = false
 	end
 end
 
