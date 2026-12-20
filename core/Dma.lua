@@ -11,6 +11,7 @@ const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rsh
 
 const CMD_MEMORY_TO_MEMORY = 0x01
 const CMD_CH0_ADDRESS_HOLD = 0x02
+const CMD_DISABLE = 0x04
 
 const MODE_VERIFY = 0
 const MODE_WRITE = 1
@@ -204,7 +205,9 @@ end
 
 local function canTransfer(controller: Controller, index: number): boolean
 	const bit = lshift(1, index)
-	return band(controller.mask, bit) == 0 and band(controller.request, bit) ~= 0
+	return band(controller.command, CMD_DISABLE) == 0
+		and band(controller.mask, bit) == 0
+		and band(controller.request, bit) ~= 0
 end
 
 function Dma.new(config: Config?): Dma
