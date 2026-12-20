@@ -34,7 +34,7 @@ const M32 = 0xFFFFFFFF
 const SEG_NAMES = { "es", "cs", "ss", "ds", "fs", "gs" }
 -- Segment ids are byte offsets of 24-byte records: base, lowest and highest
 -- valid offset.
-const SEG_SS, SEG_DS = 48, 72
+const SEG_CS, SEG_SS, SEG_DS = 24, 48, 72
 const SEG_OF_PREFIX: { [number]: number } =
 	{ [0x26] = 0, [0x2E] = 24, [0x36] = 48, [0x3E] = 72, [0x64] = 96, [0x65] = 120 }
 const NO_REG = 32 -- byte offset of an always-zero register slot
@@ -83,6 +83,10 @@ function Fast.new(
 	const rtU, rtS = buffer.create(8192), buffer.create(8192)
 	const wtU, wtS = buffer.create(8192), buffer.create(8192)
 	local RT, WT = rtS, wtS
+	-- Like the write TLB, for pages that hold decoded code: a hit is plain RAM
+	-- too, but codeHook has to see the store.
+	const ctU, ctS = buffer.create(8192), buffer.create(8192)
+	local CT = ctS
 
 	-- Lazy flags. lk: 0 none (cpu.flags is current), 1 ADD/ADC, 2 SUB/CMP,
 	-- 3 logic, 4 INC, 5 DEC, 6 SBB. lraw is the unmasked result, lm the mask.
@@ -247,6 +251,8 @@ function Fast.new(
 		buffer.fill(rtS, 0, 0xFF)
 		buffer.fill(wtU, 0, 0xFF)
 		buffer.fill(wtS, 0, 0xFF)
+		buffer.fill(ctU, 0, 0xFF)
+		buffer.fill(ctS, 0, 0xFF)
 	end
 	flushData()
 
@@ -292,7 +298,7 @@ function Fast.new(
 			return
 		end
 		if write then
-			if cpu.pfTrack[base] ~= nil or frames[rshift(base, 12)] then
+			if cpu.pfTrack[base] ~= nil then
 				return
 			end
 			-- Debug tools patch these per instance and must see every store.
@@ -306,7 +312,7 @@ function Fast.new(
 		elseif rawget(mem, "read8") ~= nil or rawget(mem, "read32") ~= nil then
 			return
 		end
-		const t = if write then WT else RT
+		const t = if not write then RT elseif frames[rshift(base, 12)] then CT else WT
 		const slot = band(rshift(lin, 9), 0x1FF8)
 		w32(t, slot, rshift(lin, 12))
 		w32(t, slot + 4, base)
@@ -339,7 +345,25 @@ function Fast.new(
 		return v
 	end
 
+	local dropCode: (phys: number, size: number) -> ()
+
 	local function wrSlow(seg: number, off: number, v: number, size: number)
+		if off + size - 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(CT, slot) == rshift(lin + size - 1, 12) then
+				const phys = r32(CT, slot + 4) + band(lin, 0xFFF)
+				if size == 2 then
+					w16(MEM, phys, v)
+				elseif size == 4 then
+					w32(MEM, phys, v)
+				else
+					w8(MEM, phys, v)
+				end
+				dropCode(phys, size)
+				return
+			end
+		end
 		settle()
 		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
 		if size == 4 then
@@ -460,29 +484,43 @@ function Fast.new(
 	end
 
 	------------------------------------------------------- state from the CPU
-	function loadSegs()
-		seenSeg = cpu.segGen
-		const real = band(cpu.cr0, 1) == 0
-		for i, name in SEG_NAMES do
-			const at = (i - 1) * 24
-			wf64(S, at, cpu.segBase[name])
-			local low, high = 0, math.huge
-			if cpu.segSel[name] ~= cpu[name] then
-				-- Selector assigned by hand: Cpu.linear loads it on first use.
-				low, high = 1, 0
-			elseif not real then
-				high = cpu.segLimit[name]
-				if band(cpu.segAccess[name], 0x1C) == 0x14 then -- expand-down
-					low = high + 1
-					high = if band(cpu.segFlags[name], 0x40) ~= 0 then M32 else 0xFFFF
-				end
+	-- Segment record `at` from the CPU's descriptor cache.
+	local function loadRecord(at: number, name: string, real: boolean)
+		wf64(S, at, cpu.segBase[name])
+		local low, high = 0, math.huge
+		if cpu.segSel[name] ~= cpu[name] then
+			-- Selector assigned by hand: Cpu.linear loads it on first use.
+			low, high = 1, 0
+		elseif not real then
+			high = cpu.segLimit[name]
+			if band(cpu.segAccess[name], 0x1C) == 0x14 then -- expand-down
+				low = high + 1
+				high = if band(cpu.segFlags[name], 0x40) ~= 0 then M32 else 0xFFFF
 			end
-			wf64(S, at + 8, low)
-			wf64(S, at + 16, high)
+		end
+		wf64(S, at + 8, low)
+		wf64(S, at + 16, high)
+	end
+
+	function loadSegs()
+		const real = band(cpu.cr0, 1) == 0
+		const csBase = rf64(S, SEG_CS)
+		seenSeg = cpu.segGen
+		for i, name in SEG_NAMES do
+			loadRecord((i - 1) * 24, name, real)
 		end
 		sp32 = not real and band(cpu.segFlags.ss, 0x40) ~= 0
-		csLimit = cpu.segLimit.cs
-		ipMask = if not real and band(cpu.segFlags.cs, 0x40) ~= 0 then M32 else 0xFFFF
+		const mask = if not real and band(cpu.segFlags.cs, 0x40) ~= 0 then M32 else 0xFFFF
+		if
+			rf64(S, SEG_CS) ~= csBase
+			or csLimit ~= cpu.segLimit.cs
+			or ipMask ~= mask
+			or cpu.segSel.cs ~= cpu.cs
+		then
+			csLimit = cpu.segLimit.cs
+			ipMask = mask
+			lo, hi = 1, 0
+		end
 	end
 
 	-- Pick up whatever the CPU changed outside this module.
@@ -520,12 +558,11 @@ function Fast.new(
 		end
 		if cpu.segGen ~= seenSeg then
 			loadSegs()
-			lo, hi = 1, 0
 		end
 		if band(cr0, 1) ~= 0 and (band(cpu.cs, 3) == 3 or band(cpu.flags, 0x20000) ~= 0) then
-			RT, WT = rtU, wtU
+			RT, WT, CT = rtU, wtU, ctU
 		else
-			RT, WT = rtS, wtS
+			RT, WT, CT = rtS, wtS, ctS
 		end
 	end
 
@@ -570,18 +607,20 @@ function Fast.new(
 	-- A store reached physical [phys, phys+size): drop the instructions it may
 	-- have changed. One is at most 15 bytes, so only starts that close before
 	-- the store can cover it.
-	mem.codeHook = function(phys: number, size: number)
+	function dropCode(phys: number, size: number)
 		for frame = rshift(phys, 12), rshift(phys + size - 1, 12) do
 			if frames[frame] then
-				const first = math.max(phys - frame * 4096, 0)
+				const first = math.max(phys - 14 - frame * 4096, 0)
 				const last = math.min(phys + size - 1 - frame * 4096, 0xFFF)
 				for key = frame * 2, frame * 2 + 1 do
 					const p = pages[key]
 					if p then
 						const pm = p.map
-						for at = math.max(first - 14, 0), last do
-							if r16(pm, at * 2) ~= 0 then
-								w16(pm, at * 2, 0)
+						-- Four map entries per step; clearing a few more than
+						-- needed only costs decoding them again.
+						for at = first * 2 - band(first * 2, 7), last * 2, 8 do
+							if rf64(pm, at) ~= 0 then
+								wf64(pm, at, 0)
 							end
 						end
 					end
@@ -589,6 +628,7 @@ function Fast.new(
 			end
 		end
 	end
+	mem.codeHook = dropCode
 
 	-- Execute the instruction at `ip` with the interpreter, then everything an
 	-- interrupt shadow covers. Ends the run if the machine loop has to act.
@@ -1686,6 +1726,131 @@ function Fast.new(
 		end
 		return function()
 			wr16(sg, band(r32(R, b) + r32(R, x) * s + d, m), imm)
+			ip += len
+		end
+	end
+
+	-- Load ES, DS, FS or GS (record `at`). False when the selector raised a fault
+	-- that the guest now handles: the instruction is over. SS stays with the
+	-- interpreter, which knows its interrupt shadow.
+	local function setSeg(at: number, selector: number): boolean
+		const name = SEG_NAMES[at / 24 + 1]
+		const real = band(cpu.cr0, 1) == 0
+		if real or band(cpu.flags, 0x20000) ~= 0 then
+			cpu[name] = selector
+			cpu.segSel[name] = selector
+			cpu.segBase[name] = selector * 16
+			cpu.segLimit[name] = 0xFFFF
+			cpu.segAccess[name] = 0x93
+			cpu.segFlags[name] = 0
+			wf64(S, at, selector * 16)
+			wf64(S, at + 8, 0)
+			wf64(S, at + 16, if real then math.huge else 0xFFFF)
+			return true
+		end
+		settle()
+		if not cpu:loadSeg(name, selector) then
+			refresh()
+			return false
+		end
+		seenSeg = cpu.segGen
+		loadRecord(at, name, false)
+		checkTlb()
+		return true
+	end
+	B[0x8E] = function(start: number): Op?
+		modrm()
+		if mReg == 1 or mReg == 2 or mReg > 5 then
+			return nil
+		end
+		const len = dp - start
+		const at = mReg * 24
+		const isReg = mMod == 3
+		const src = mRm * 4
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const v = if isReg
+				then r16(R, src)
+				else rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			if setSeg(at, v) then
+				ip += len
+			end
+		end
+	end
+	local function popSeg(at: number): Builder
+		return function(start: number): Op?
+			const len = dp - start
+			const wide = O32
+			return function()
+				const v = if wide then band(top32(), 0xFFFF) else top16()
+				if setSeg(at, v) then
+					drop(if wide then 4 else 2)
+					ip += len
+				end
+			end
+		end
+	end
+	B[0x07], B[0x1F], B0F[0xA1], B0F[0xA9] = popSeg(0), popSeg(72), popSeg(96), popSeg(120)
+	local function farPointer(at: number): Builder
+		return function(start: number): Op?
+			modrm()
+			if mMod == 3 then
+				return nil
+			end
+			const len = dp - start
+			const wide = O32
+			const dst = mReg * 4
+			const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+			return function()
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				const v = if wide then rd32(sg, off) else rd16(sg, off)
+				-- The register is written last, so a bad selector can restart.
+				if setSeg(at, rd16(sg, off + (if wide then 4 else 2))) then
+					if wide then
+						w32(R, dst, v)
+					else
+						w16(R, dst, v)
+					end
+					ip += len
+				end
+			end
+		end
+	end
+	B[0xC4], B[0xC5], B0F[0xB4], B0F[0xB5] =
+		farPointer(0), farPointer(72), farPointer(96), farPointer(120)
+
+	-- PUSHF and CLI. V86 code below IOPL 3 traps on them, ring 3 code on CLI.
+	B[0x9C] = function(start: number): Op?
+		const len = dp - start
+		const wide = O32
+		return function()
+			if lk ~= 0 then
+				syncFlags()
+			end
+			const f = cpu.flags
+			if band(f, 0x20000) ~= 0 and band(f, 0x3000) ~= 0x3000 then
+				slow()
+				return
+			end
+			if wide then
+				push32(bor(band(f, 0xFFFCFFFF), 2))
+			else
+				push16(band(f, 0xFFFF))
+			end
+			ip += len
+		end
+	end
+	B[0xFA] = function(start: number): Op?
+		const len = dp - start
+		return function()
+			const f = cpu.flags
+			if band(cpu.cr0, 1) ~= 0 and band(f, 0x3000) ~= 0x3000 then
+				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
+					slow()
+					return
+				end
+			end
+			cpu.flags = band(f, 0xFFFFFDFF)
 			ip += len
 		end
 	end

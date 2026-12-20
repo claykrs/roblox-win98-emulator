@@ -247,7 +247,7 @@ export type Cpu = {
 	flushTlb: (self: Cpu) -> (),
 	flushTlbPage: (self: Cpu, addr: number) -> (),
 	trackPageFrame: (self: Cpu, frame: number, kind: number) -> (),
-	invalidatePageTableWrite: (self: Cpu, addr: number) -> (),
+	invalidatePageTableWrite: (self: Cpu, addr: number, value: number, size: number) -> (),
 	pageFault: (
 		self: Cpu,
 		addr: number,
@@ -679,21 +679,31 @@ function Cpu.trackPageFrame(self: Cpu, frame: number, kind: number)
 	end
 end
 
--- A paged store landed inside a tracked page-directory/page-table frame. Drop
--- entries that read the changed slot: one PDE slot covers a 4 MiB linear
--- region, one PTE slot the same offset in every page table. The walker's own
+-- A paged store is about to land inside a tracked page-directory/page-table
+-- frame. Drop entries that read the changed slot: one PDE slot covers a 4 MiB
+-- linear region, one PTE slot the same offset in every page table. A slot that
+-- was not present, or does not change, has nothing cached; that is most stores,
+-- since the OS fills fresh tables and reuses old ones as data. The walker's own
 -- accessed/dirty writeback bypasses this path on purpose - A/D updates never
 -- change the mapping. Device/DMA writes to page tables are not tracked; no
 -- real guest programs page tables over DMA.
-function Cpu.invalidatePageTableWrite(self: Cpu, addr: number)
+function Cpu.invalidatePageTableWrite(self: Cpu, addr: number, value: number, size: number)
 	const frame = band(addr, 0xFFFFF000)
 	const kind = self.pfTrack[frame]
 	if kind == nil or self.tlb == nil then
 		return
 	end
+	const at = band(addr, 3)
+	if at + size <= 4 then
+		const old = buffer.readu32((self.mem :: any).buf, addr - at)
+		const mask = if size == 4 then 0xFFFFFFFF else lshift(lshift(1, size * 8) - 1, at * 8)
+		if band(old, 1) == 0 or band(bxor(old, lshift(value, at * 8)), mask) == 0 then
+			return
+		end
+	end
 	self.tlbGen += 1
 	local slot = rshift(addr - frame, 2)
-	const slotEnd = rshift(addr + 3 - frame, 2)
+	const slotEnd = rshift(addr + size - 1 - frame, 2)
 	while slot <= slotEnd and slot < 1024 do
 		if band(kind, 1) ~= 0 then
 			const base = lshift(slot, 10)
@@ -925,6 +935,9 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 	if self.aborting then
 		return
 	end
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+		self:invalidatePageTableWrite(phys, value, 1)
+	end
 	const mem = self.mem :: any
 	if
 		mem.a20
@@ -938,9 +951,6 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 		end
 	else
 		mem:write8(phys, value)
-	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
-		self:invalidatePageTableWrite(phys)
 	end
 end
 
@@ -961,6 +971,9 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+		self:invalidatePageTableWrite(phys, value, 2)
+	end
 	const mem = self.mem :: any
 	if
 		mem.a20
@@ -974,9 +987,6 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 		end
 	else
 		mem:write16(phys, value)
-	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
-		self:invalidatePageTableWrite(phys)
 	end
 end
 
@@ -997,6 +1007,9 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+		self:invalidatePageTableWrite(phys, value, 4)
+	end
 	const mem = self.mem :: any
 	if
 		mem.a20
@@ -1010,9 +1023,6 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 		end
 	else
 		mem:write32(phys, value)
-	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
-		self:invalidatePageTableWrite(phys)
 	end
 end
 
@@ -1248,7 +1258,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 		end
 		setSeg(self, reg, selector)
 		self.segBase[reg] = 0
-		self.segLimit[reg] = 0
+		self.segLimit[reg] = -1 -- not even offset 0 is valid
 		self.segAccess[reg] = 0
 		self.segFlags[reg] = 0
 		self.segSel[reg] = selector

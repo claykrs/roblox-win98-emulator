@@ -19,7 +19,7 @@ const PIT_BASE = 0x40
 const CMOS_INDEX = 0x70
 const CMOS_DATA = 0x71
 const PORT_A20 = 0x92
-const DEVICE_BATCH = 8
+const DEVICE_BATCH = 32 -- instructions between device passes
 const PCI_ADDRESS = 0xCF8
 const PCI_DATA = 0xCFC
 -- The ISP side must not share the guest NIC's default MAC (52:54:00:12:34:56).
@@ -1196,7 +1196,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					idle += 1
 					-- Nothing can wake the CPU before the next timer edge: skip to
 					-- just before it in one go. Device service treats the skipped
-					-- steps as one pending batch, exactly as it does for 8 steps.
+					-- steps as one pending batch, exactly as it does for a burst.
 					if pit then
 						const leap = math.min(pit:stepsToIrq0() - 1, budget - steps - 1, 65535)
 						if leap > 0 then

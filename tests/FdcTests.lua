@@ -301,7 +301,7 @@ T("machine_routes_fdc_and_irq6", function(expect)
 	for index, byte in ipairs(code) do
 		m.mem:write8(0x6000 + 0x100 + index - 1, byte)
 	end
-	m:run(30)
+	m:run(100)
 	expect(m.fdc ~= nil, "machine did not create an FDC")
 	expect(m.fdc.dor == 0x0C, ("FDC DOR=%02X"):format(m.fdc.dor))
 	expect(m.fdc.drives[1].motor == false, "motor A unexpectedly on")
