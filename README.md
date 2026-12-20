@@ -1,3 +1,21 @@
+claykrs com (edited 6:35am, right now) my extra prompt if i get access back) FIX terminal. i keep getting pc is offline/error when going, the bottom bar goes up on terminal too
+
+when scrolling and go bottom, u shoot to top
+
+add a safety feature somewhere for if i lose access again
+cuz like i always need access
+figure a method out
+
+also if no tasks
+find a task
+find SOMETHING
+
+full permissions
+
+also ask me questions and give me a full rundown
+then delete and hide this edit
+
+
 # RVPC — a Windows 98 PC emulator written in Luau
 
 [![CI](https://github.com/claykrs/RVPC/actions/workflows/ci.yml/badge.svg)](https://github.com/claykrs/RVPC/actions/workflows/ci.yml)
