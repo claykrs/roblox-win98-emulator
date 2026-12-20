@@ -1,24 +1,32 @@
+--!native
+--!optimize 2
 --!strict
 -- Fpu.lua -- 486 x87 with true 80-bit extended precision.
 --
 -- Registers hold exact 80-bit extended values: a 15-bit biased exponent, a
 -- sign bit and a 64-bit explicit-integer significand stored as two 32-bit
 -- halves. Add/sub/mul/div/sqrt/prem/scale run in software on those integers
--- with guard and sticky bits, honoring the control word's precision control
--- (24/53/64) and all four rounding modes, with IE/DE/ZE/OE/UE/PE raised per
--- the masked/unmasked exception rules. Transcendental results (FSIN/FCOS/
--- FPTAN/F2XM1/FYL2X/FYL2XP1/FPATAN) are computed at double precision and
--- widened losslessly: accurate to 53 bits, not the full 64.
+-- with a 32-bit extension limb (guard bits plus sticky), honoring the control
+-- word's precision control (24/53/64) and all four rounding modes, with
+-- IE/DE/ZE/OE/UE/PE raised per the masked/unmasked exception rules.
+-- Transcendental results (FSIN/FCOS/FPTAN/F2XM1/FYL2X/FYL2XP1/FPATAN) are
+-- computed at double precision and widened losslessly: accurate to about 53
+-- bits, not the full 64.
 
 const band, bor = bit32.band, bit32.bor
-const bxor, lshift, rshift = bit32.bxor, bit32.lshift, bit32.rshift
+const bxor, bnot = bit32.bxor, bit32.bnot
+const lshift, rshift = bit32.lshift, bit32.rshift
+const countlz = bit32.countlz
+const floor = math.floor
 
-const TOP_MASK = 0x3800
 const C0 = 0x0100
 const C1 = 0x0200
 const C2 = 0x0400
 const C3 = 0x4000
-const COND_MASK = bor(C0, C1, C2, C3)
+const NOT_TOP = 0xC7FF
+const NOT_C1 = 0xFDFF
+const NOT_COND = 0xB8FF
+const UNORDERED = 0x4500 -- C3, C2 and C0
 const IE = 0x0001
 const DE = 0x0002
 const ZE = 0x0004
@@ -26,9 +34,18 @@ const OE = 0x0008
 const UE = 0x0010
 const PE = 0x0020
 const SF = 0x0040
-const ES = 0x0080
-const EXCEPTION_MASK = bor(IE, DE, ZE, OE, UE, PE, SF, ES)
+const ES = 0x8080 -- error summary, mirrored in the 8087's old busy bit
+const PE_C1 = 0x0220
+const CARRY = 0x10000 -- roundMantissa only: the significand wrapped to 1.0
 const DEFAULT_CONTROL = 0x037F
+const CONTROL_BITS = 0x1F3F -- bits 13-15 and 7 read back 0 ...
+const CONTROL_FIXED = 0x0040 -- ... and bit 6 always reads back 1
+const PC_MASK = 0x0300
+const PC_24 = 0x0000
+const PC_53 = 0x0200
+const RC_MASK = 0x0C00
+const RC_DOWN = 0x0400
+const RC_UP = 0x0800
 
 const TAG_VALID = 0
 const TAG_ZERO = 1
@@ -36,14 +53,27 @@ const TAG_SPECIAL = 2
 const TAG_EMPTY = 3
 
 const TWO32 = 4294967296
-const MIN_EXP = -16382
-const MAX_EXP = 16383
-const NAN_TOP_HI = 0xC0000000
+const HALF = 0x80000000
+const BIAS = 16383
 const NAN_EXP = 0x7FFF
-const INF_HI = 0x80000000
+const NAN_TOP_HI = 0xC0000000
+-- an unmasked overflow/underflow delivers the result with its exponent wrapped
+const WRAP = 24576
+
+-- operand classes
+const FINITE = 0
+const ZERO = 1
+const INFINITY = 2
+const QNAN = 3
+const SNAN = 4
+const UNSUPPORTED = 5
 
 -- shared 8-byte buffer for double bit conversion
 const cvt = buffer.create(8)
+
+-- Set when the current instruction raised an unmasked #IS, #IA, #Z or #D:
+-- such an instruction leaves its operands, the stack and memory untouched.
+local blocked = false
 
 const Fpu = {}
 Fpu.__index = Fpu
@@ -67,6 +97,7 @@ export type Fpu = typeof(setmetatable(
 		dataIP: number,
 		dataDS: number,
 		fop: number,
+		canonical: boolean,
 		reset: (self: Fpu) -> (),
 		st: (self: Fpu, index: number) -> number,
 		tagWord: (self: Fpu) -> number,
@@ -76,555 +107,349 @@ export type Fpu = typeof(setmetatable(
 	Fpu
 ))
 
+type Handler = (self: Fpu, cpu: any, e: any) -> ()
+
 ---------------------------------------------------------------------
--- integer helpers (32-bit limbs; every value stays exact in doubles)
+-- 64-bit shifts on 32-bit limbs
 ---------------------------------------------------------------------
 
-local function clz32(v: number): number
-	if v == 0 then
-		return 32
+-- shift right by n >= 0; the third result is the next 32 bits below, with
+-- everything lower folded into its bit 0 as a sticky bit
+local function shiftRight(hi: number, lo: number, n: number): (number, number, number)
+	if n < 32 then
+		if n == 0 then
+			return hi, lo, 0
+		end
+		return rshift(hi, n), bor(rshift(lo, n), lshift(hi, 32 - n)), lshift(lo, 32 - n)
 	end
-	local n = 0
-	if band(v, 0xFFFF0000) == 0 then
-		n += 16
-		v = lshift(v, 16)
+	if n < 64 then
+		const k = n - 32
+		local x = if k == 0 then lo else bor(lshift(hi, 32 - k), rshift(lo, k))
+		if k ~= 0 and lshift(lo, 32 - k) ~= 0 then
+			x = bor(x, 1)
+		end
+		return 0, rshift(hi, k), x
 	end
-	if band(v, 0xFF000000) == 0 then
-		n += 8
-		v = lshift(v, 8)
+	if n == 64 then
+		return 0, 0, if lo ~= 0 then bor(hi, 1) else hi
 	end
-	if band(v, 0xF0000000) == 0 then
-		n += 4
-		v = lshift(v, 4)
+	-- a quarter ulp still matters after a one-bit renormalisation
+	if n == 65 then
+		return 0, 0, if lo ~= 0 or hi % 2 == 1 then bor(rshift(hi, 1), 1) else rshift(hi, 1)
 	end
-	if band(v, 0xC0000000) == 0 then
-		n += 2
-		v = lshift(v, 2)
-	end
-	if band(v, 0x80000000) == 0 then
-		n += 1
-	end
-	return n
+	return 0, 0, if hi ~= 0 or lo ~= 0 then 1 else 0
 end
 
-local function clz64(hi: number, lo: number): number
-	if hi ~= 0 then
-		return clz32(hi)
+local function shiftLeft(hi: number, lo: number, n: number): (number, number)
+	if n >= 32 then
+		return lshift(lo, n - 32), 0
 	end
-	return 32 + clz32(lo)
-end
-
--- shift a 64-bit value right by n (n >= 1), extracting guard and sticky;
--- stIn merges into the resulting sticky
-local function shr64gs(
-	hi: number,
-	lo: number,
-	n: number,
-	stIn: number
-): (number, number, number, number)
-	if n >= 64 then
-		local any = if hi ~= 0 or lo ~= 0 then 1 else 0
-		return 0, 0, 0, if any ~= 0 or stIn ~= 0 then 1 else 0
-	end
-	local guard, sticky
-	if n == 32 then
-		guard = math.floor(lo / 2 ^ 31) % 2
-		sticky = if lo % 2 ^ 31 ~= 0 or stIn ~= 0 then 1 else 0
-		return 0, hi, guard, sticky
-	elseif n < 32 then
-		local div = 2 ^ n
-		guard = math.floor(lo / div * 2) % 2
-		sticky = if lo % 2 ^ (n - 1) ~= 0 or stIn ~= 0 then 1 else 0
-		local hiRem = hi % div
-		local newLo = math.floor(lo / div) + hiRem * 2 ^ (32 - n)
-		local newHi = math.floor(hi / div)
-		return newHi % TWO32, newLo % TWO32, guard, sticky
-	end
-	local m = n - 32
-	local div = 2 ^ m
-	guard = math.floor(hi / div * 2) % 2
-	sticky = if hi % 2 ^ (m - 1) ~= 0 or lo ~= 0 or stIn ~= 0 then 1 else 0
-	lo = math.floor(hi / div)
-	hi = 0
-	return hi, lo, guard, sticky
-end
-
--- shift a 64-bit value left by n (0..64); when the result exceeds 64 bits the
--- excess is assumed zero (callers guarantee it)
-local function shl64(hi: number, lo: number, n: number): (number, number)
 	if n == 0 then
 		return hi, lo
 	end
-	if n == 32 then
-		return lo, 0
-	end
-	if n > 32 then
-		return lo * 2 ^ (n - 32) % TWO32, 0
-	end
-	local div = 2 ^ n
-	return (hi * div + math.floor(lo / 2 ^ (32 - n))) % TWO32, lo * div % TWO32
+	return bor(lshift(hi, n), rshift(lo, 32 - n)), lshift(lo, n)
 end
 
--- 32x32 to 64-bit product via 16-bit halves (exact); returns (hi, lo)
-local function mul32(a: number, b: number): (number, number)
-	const a0 = a % 65536
-	const a1 = math.floor(a / 65536)
-	const b0 = b % 65536
-	const b1 = math.floor(b / 65536)
-	const mid = a0 * b1 + a1 * b0 + math.floor(a0 * b0 / 65536)
-	const lo = (mid % 65536) * 65536 + a0 * b0 % 65536
-	return (a1 * b1 + math.floor(mid / 65536)) % TWO32, lo % TWO32
-end
-
--- (mhi*2^32 + mlo) * 2^d as four limbs (n3, n2, n1, n0), d in 0..64
-local function shl2to4(mhi: number, mlo: number, d: number): (number, number, number, number)
-	local lw = math.floor(d / 32)
-	local bb = d % 32
-	local n3, n2, n1, n0 = 0, 0, mhi, mlo
-	if bb > 0 then
-		const inv = 2 ^ (32 - bb)
-		local c = math.floor(n0 / inv)
-		n0 = (n0 % inv) * 2 ^ bb
-		local t = (n1 % inv) * 2 ^ bb + c
-		c = math.floor(n1 / inv) + math.floor(t / TWO32)
-		n1 = t % TWO32
-		t = (n2 % inv) * 2 ^ bb + c
-		c = math.floor(n2 / inv) + math.floor(t / TWO32)
-		n2 = t % TWO32
-		n3 = (n3 % inv) * 2 ^ bb + c
+-- move a nonzero significand's leading one up to bit 63; a zero exponent field
+-- means the same scale as exponent 1
+local function normalize(e: number, hi: number, lo: number): (number, number, number)
+	if e == 0 then
+		e = 1
 	end
-	if lw == 1 then
-		return n2, n1, n0, 0
-	elseif lw == 2 then
-		return n1, n0, 0, 0
+	if hi >= HALF then
+		return e, hi, lo
 	end
-	return n3, n2, n1, n0
-end
-
--- split an exact nonzero value W = n3*2^96 + n2*2^64 + n1*2^32 + n0 scaled by
--- 2^(K-63) into (E, Mhi, Mlo, guard, sticky) with M's bit63 set
-local function split128(
-	K: number,
-	n3: number,
-	n2: number,
-	n1: number,
-	n0: number
-): (number, number, number, number, number)
-	local p = 127
-	if n3 ~= 0 then
-		p = 96 + 31 - clz32(n3)
-	elseif n2 ~= 0 then
-		p = 64 + 31 - clz32(n2)
-	elseif n1 ~= 0 then
-		p = 32 + 31 - clz32(n1)
-	else
-		p = 31 - clz32(n0)
-	end
-	if p < 63 then
-		local n = 63 - p
-		local hi, lo = shl64(n1, n0, n)
-		return K - n, hi, lo, 0, 0
-	end
-	local sh = p - 63
-	local lw = math.floor(sh / 32)
-	local bb = sh % 32
-	local k0, k1, k2
-	if lw == 0 then
-		k0, k1, k2 = n0, n1, n2
-	elseif lw == 1 then
-		k0, k1, k2 = n1, n2, n3
-	elseif lw == 2 then
-		k0, k1, k2 = n2, n3, 0
-	else
-		k0, k1, k2 = n3, 0, 0
-	end
-	local sticky = 0
-	if lw >= 1 and n0 ~= 0 then
-		sticky = 1
-	end
-	if lw >= 2 and n1 ~= 0 then
-		sticky = 1
-	end
-	if lw >= 3 and n2 ~= 0 then
-		sticky = 1
-	end
-	if bb >= 1 then
-		const guard = math.floor(k0 / 2 ^ (bb - 1)) % 2
-		if k0 % 2 ^ (bb - 1) ~= 0 then
-			sticky = 1
-		end
-		-- top 64 bits of (k2:k1:k0) shifted right by bb, in exact 32-bit limbs
-		const mhi = math.floor(k1 / 2 ^ bb) + (k2 % 2 ^ bb) * 2 ^ (32 - bb)
-		const mlo = math.floor(k0 / 2 ^ bb) + (k1 % 2 ^ bb) * 2 ^ (32 - bb)
-		return K + p - 63, mhi % TWO32, mlo % TWO32, guard, sticky
-	end
-	-- whole-limb shift: the guard is bit 31 of the limb just below the kept part
-	local gl: number
-	if lw == 1 then
-		gl = n0
-	elseif lw == 2 then
-		gl = n1
-	elseif lw == 3 then
-		gl = n2
-	else
-		gl = 0
-	end
-	local guard = 0
-	if gl >= 0x80000000 then
-		guard = 1
-		if gl ~= 0x80000000 then
-			sticky = 1
-		end
-	elseif gl ~= 0 then
-		sticky = 1
-	end
-	return K + p - 63, k1 % TWO32, k0 % TWO32, guard, sticky
+	const n = if hi ~= 0 then countlz(hi) else 32 + countlz(lo)
+	hi, lo = shiftLeft(hi, lo, n)
+	return e - n, hi, lo
 end
 
 ---------------------------------------------------------------------
--- register state
+-- exceptions, tags and the register stack
 ---------------------------------------------------------------------
 
-local function syncTop(self: Fpu)
-	self.status = bor(band(self.status, bit32.bnot(TOP_MASK)), lshift(self.top, 11))
-end
-
-local function exceptionUnmasked(self: Fpu, bits: number): boolean
-	const exceptions = band(bits, 0x3F)
-	return exceptions ~= 0 and band(exceptions, bit32.bnot(self.control)) ~= 0
-end
-
-local function refreshPending(self: Fpu)
-	self.pendingMf = exceptionUnmasked(self, self.status)
-end
-
-local function raiseException(self: Fpu, bits: number)
+local function raise(self: Fpu, bits: number)
+	const unmasked = band(bits, 0x3F, bnot(self.control))
+	if unmasked ~= 0 then
+		bits = bor(bits, ES)
+		self.pendingMf = true
+		if band(unmasked, bor(IE, DE, ZE)) ~= 0 then
+			blocked = true
+		end
+	end
 	self.status = bor(self.status, bits)
-	if exceptionUnmasked(self, bits) then
+end
+
+-- the summary bit follows the masks whenever either word is loaded
+local function refreshPending(self: Fpu)
+	if band(self.status, 0x3F, bnot(self.control)) ~= 0 then
 		self.status = bor(self.status, ES)
 		self.pendingMf = true
+	else
+		self.status = band(self.status, 0x7F7F)
+		self.pendingMf = false
 	end
 end
 
 local function invalid(self: Fpu)
 	self.invalidCount += 1
-	raiseException(self, IE)
+	raise(self, IE)
 end
 
-local function stackFault(self: Fpu)
+-- C1 tells the two stack faults apart: 0 underflow, 1 overflow
+local function stackUnderflow(self: Fpu)
 	self.stackFaultCount += 1
-	raiseException(self, bor(IE, SF))
+	self.status = band(self.status, NOT_C1)
+	raise(self, bor(IE, SF))
 end
 
-local function setCondition(self: Fpu, c0: boolean, c1: boolean, c2: boolean, c3: boolean)
-	local status = band(self.status, bit32.bnot(COND_MASK))
-	if c0 then
-		status = bor(status, C0)
-	end
-	if c1 then
-		status = bor(status, C1)
-	end
-	if c2 then
-		status = bor(status, C2)
-	end
-	if c3 then
-		status = bor(status, C3)
-	end
-	self.status = status
+local function stackOverflow(self: Fpu)
+	self.stackFaultCount += 1
+	raise(self, bor(IE, SF, C1))
 end
 
 local function tagFor(e: number, hi: number, lo: number): number
-	if e == NAN_EXP then
-		return TAG_SPECIAL
+	if e == 0 then
+		return if hi == 0 and lo == 0 then TAG_ZERO else TAG_SPECIAL
 	end
-	if hi == 0 and lo == 0 then
-		return TAG_ZERO
-	end
-	return TAG_VALID
+	return if e == NAN_EXP or hi < HALF then TAG_SPECIAL else TAG_VALID
 end
 
-local function setRegister(
-	self: Fpu,
-	physical: number,
-	s: number,
-	e: number,
-	hi: number,
-	lo: number
-)
-	self.rSign[physical] = s
-	self.rExp[physical] = e
-	self.rHi[physical] = hi
-	self.rLo[physical] = lo
-	self.tags[physical] = tagFor(e, hi, lo)
+local function setPhysical(self: Fpu, p: number, s: number, e: number, hi: number, lo: number)
+	self.rSign[p] = s
+	self.rExp[p] = e
+	self.rHi[p] = hi
+	self.rLo[p] = lo
+	self.tags[p] = if hi >= HALF and e ~= 0 and e ~= NAN_EXP then TAG_VALID else tagFor(e, hi, lo)
 end
 
-local function getStPacked(self: Fpu, index: number): (number, number, number, number)
-	const physical = (self.top + index) % 8
-	return self.rSign[physical], self.rExp[physical], self.rHi[physical], self.rLo[physical]
-end
-
-local function setStPacked(self: Fpu, index: number, s: number, e: number, hi: number, lo: number)
-	setRegister(self, (self.top + index) % 8, s, e, hi, lo)
-end
-
-local function stackTag(self: Fpu, index: number): number
-	return self.tags[(self.top + index) % 8]
-end
-
-local function ensureStack(self: Fpu, count: number): boolean
-	for index = 0, count - 1 do
-		if stackTag(self, index) == TAG_EMPTY then
-			stackFault(self)
-			return false
-		end
-	end
-	return true
-end
-
-local function canPush(self: Fpu): boolean
-	return self.tags[(self.top + 7) % 8] == TAG_EMPTY
-end
-
-local function push(self: Fpu, s: number, e: number, hi: number, lo: number): boolean
-	if not canPush(self) then
-		stackFault(self)
-		return false
-	end
-	self.top = (self.top + 7) % 8
-	setRegister(self, self.top, s, e, hi, lo)
-	syncTop(self)
-	return true
+local function setTop(self: Fpu, top: number)
+	self.top = top
+	self.status = bor(band(self.status, NOT_TOP), lshift(top, 11))
 end
 
 local function pop(self: Fpu)
-	self.tags[self.top] = TAG_EMPTY
-	self.rSign[self.top] = 0
-	self.rExp[self.top] = 0
-	self.rHi[self.top] = 0
-	self.rLo[self.top] = 0
-	self.top = (self.top + 1) % 8
-	syncTop(self)
+	const top = self.top
+	self.tags[top] = TAG_EMPTY
+	setTop(self, band(top + 1, 7))
+end
+
+-- an overflowing push still moves TOP and delivers the indefinite NaN
+local function push(self: Fpu, s: number, e: number, hi: number, lo: number)
+	const top = band(self.top + 7, 7)
+	if self.tags[top] ~= TAG_EMPTY then
+		stackOverflow(self)
+		if blocked then
+			return
+		end
+		s, e, hi, lo = 1, NAN_EXP, NAN_TOP_HI, 0
+	else
+		self.status = band(self.status, NOT_C1)
+	end
+	setPhysical(self, top, s, e, hi, lo)
+	setTop(self, top)
+end
+
+-- deliver an instruction's result to a physical register unless it was blocked
+local function deliver(self: Fpu, p: number, s: number, e: number, hi: number, lo: number)
+	if not blocked then
+		setPhysical(self, p, s, e, hi, lo)
+	end
+end
+
+local function classOf(e: number, hi: number, lo: number): number
+	if e == NAN_EXP then
+		if hi >= NAN_TOP_HI then
+			return QNAN
+		end
+		if hi < HALF then
+			return UNSUPPORTED -- pseudo-infinity or pseudo-NaN
+		end
+		return if hi == HALF and lo == 0 then INFINITY else SNAN
+	end
+	if hi >= HALF then
+		return FINITE
+	end
+	if e ~= 0 then
+		return UNSUPPORTED -- unnormal: the 387 dropped support for these
+	end
+	return if hi == 0 and lo == 0 then ZERO else FINITE
 end
 
 ---------------------------------------------------------------------
--- classification, rounding, packing
+-- rounding
 ---------------------------------------------------------------------
 
--- kinds: 0 number, 1 zero, 2 infinity, 3 quiet nan, 4 signalling nan.
--- returns kind, sign, unbiased exponent, mantissa (hi, lo) with bit63 set.
-local function classify(
+-- does a significand with extension x (2^31 = half an ulp) round away?
+local function roundsUp(control: number, s: number, odd: boolean, x: number): boolean
+	if x == 0 then
+		return false
+	end
+	const rc = band(control, RC_MASK)
+	if rc == 0 then
+		return x > HALF or (x == HALF and odd)
+	end
+	return rc == (if s == 1 then RC_DOWN else RC_UP)
+end
+
+-- round hi:lo:x to the control word's precision. The third result collects the
+-- PE and C1 status bits, plus CARRY when the significand wrapped to 1.0.
+local function roundMantissa(
+	control: number,
+	s: number,
+	hi: number,
+	lo: number,
+	x: number
+): (number, number, number)
+	const pc = band(control, PC_MASK)
+	local loStep, hiStep = 1, 0
+	local odd: boolean
+	if pc == PC_53 then
+		const rest = band(lo, 0x7FF)
+		x = if x ~= 0 then bor(lshift(rest, 21), 1) else lshift(rest, 21)
+		lo -= rest
+		loStep = 0x800
+		odd = band(lo, 0x800) ~= 0
+	elseif pc == PC_24 then
+		const rest = band(hi, 0xFF)
+		x = if x ~= 0 or lo ~= 0 then bor(lshift(rest, 24), 1) else lshift(rest, 24)
+		hi -= rest
+		lo = 0
+		loStep, hiStep = 0, 0x100
+		odd = band(hi, 0x100) ~= 0
+	else
+		odd = lo % 2 == 1
+	end
+	if x == 0 then
+		return hi, lo, 0
+	end
+	if not roundsUp(control, s, odd, x) then
+		return hi, lo, PE
+	end
+	lo += loStep
+	hi += hiStep
+	if lo == TWO32 then
+		lo = 0
+		hi += 1
+	end
+	if hi == TWO32 then
+		return HALF, 0, PE_C1 + CARRY
+	end
+	return hi, lo, PE_C1
+end
+
+-- results whose exponent may leave the normal range
+local function roundPackExtreme(
+	self: Fpu,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	x: number
+): (number, number, number, number)
+	const control = self.control
+	self.status = band(self.status, NOT_C1)
+	local rhi, rlo, flags = roundMantissa(control, s, hi, lo, x)
+	local re = e
+	if flags >= CARRY then
+		flags -= CARRY
+		re += 1
+	end
+	if re >= NAN_EXP then
+		if band(control, OE) == 0 and re - WRAP < NAN_EXP then
+			raise(self, bor(OE, flags))
+			return s, re - WRAP, rhi, rlo
+		end
+		const rc = band(control, RC_MASK)
+		if rc == 0 or rc == (if s == 1 then RC_DOWN else RC_UP) then
+			raise(self, bor(OE, PE_C1))
+			return s, NAN_EXP, HALF, 0
+		end
+		raise(self, bor(OE, PE))
+		const pc = band(control, PC_MASK)
+		if pc == PC_24 then
+			return s, NAN_EXP - 1, 0xFFFFFF00, 0
+		end
+		return s, NAN_EXP - 1, 0xFFFFFFFF, if pc == PC_53 then 0xFFFFF800 else 0xFFFFFFFF
+	end
+	if re < 1 then
+		-- tiny after rounding
+		if band(control, UE) == 0 and re + WRAP > 0 then
+			raise(self, bor(UE, flags))
+			return s, re + WRAP, rhi, rlo
+		end
+		local dhi, dlo, dx = shiftRight(hi, lo, 1 - e)
+		if x ~= 0 then
+			dx = bor(dx, 1)
+		end
+		dhi, dlo, flags = roundMantissa(control, s, dhi, dlo, dx)
+		if flags ~= 0 then
+			raise(self, bor(UE, flags))
+		end
+		return s, if dhi >= HALF then 1 else 0, dhi, dlo
+	end
+	if flags ~= 0 then
+		raise(self, flags)
+	end
+	return s, re, rhi, rlo
+end
+
+-- round the normalized value hi:lo:x (biased exponent e, any integer)
+local function roundPack(
+	self: Fpu,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	x: number
+): (number, number, number, number)
+	if e < 1 or e >= NAN_EXP - 1 then
+		return roundPackExtreme(self, s, e, hi, lo, x)
+	end
+	const control = self.control
+	local flags = 0
+	if x ~= 0 or band(control, PC_MASK) ~= PC_MASK then
+		hi, lo, flags = roundMantissa(control, s, hi, lo, x)
+		if flags >= CARRY then
+			flags -= CARRY
+			e += 1
+		end
+		if flags ~= 0 and band(control, PE) == 0 then
+			flags = bor(flags, ES)
+			self.pendingMf = true
+		end
+	end
+	self.status = bor(band(self.status, NOT_C1), flags)
+	return s, e, hi, lo
+end
+
+-- FSCALE and FPREM ignore precision control
+local function roundPack64(
+	self: Fpu,
 	s: number,
 	e: number,
 	hi: number,
 	lo: number
-): (number, number, number, number, number)
-	if e == NAN_EXP then
-		if hi == INF_HI and lo == 0 then
-			return 2, s, 0, 0, 0
-		end
-		if hi >= 0x80000000 then
-			return 3, s, 0, hi, lo
-		end
-		return 4, s, 0, hi, lo
-	end
-	if e == 0 then
-		if hi == 0 and lo == 0 then
-			return 1, s, 0, 0, 0
-		end
-		if hi >= 0x80000000 then
-			return 0, s, MIN_EXP, hi, lo -- pseudo-denormal acts as exponent 1
-		end
-		local n = clz64(hi, lo)
-		local nhi, nlo = shl64(hi, lo, n)
-		return 0, s, MIN_EXP - n, nhi, nlo
-	end
-	if hi >= 0x80000000 then
-		return 0, s, e - 16383, hi, lo
-	end
-	local n = clz64(hi, lo)
-	local nhi, nlo = shl64(hi, lo, n)
-	return 0, s, e - 16383 - n, nhi, nlo
-end
-
-local function denormalOperand(self: Fpu, e: number, hi: number, lo: number)
-	if e == 0 and (hi ~= 0 or lo ~= 0) then
-		raiseException(self, DE)
-	end
-end
-
-local function roundMode(self: Fpu): number
-	return band(rshift(self.control, 10), 3)
-end
-
-local function roundIncr(self: Fpu, sign: number, lo: number, g: number, st: number): number
-	const rc = roundMode(self)
-	if g ~= 0 then
-		if rc == 0 then
-			return if st ~= 0 or lo % 2 == 1 then 1 else 0
-		end
-		if rc == 1 then
-			return if sign == 1 then 1 else 0
-		end
-		if rc == 2 then
-			return if sign == 0 then 1 else 0
-		end
-		return 0
-	end
-	if st ~= 0 then
-		if rc == 1 then
-			return if sign == 1 then 1 else 0
-		end
-		if rc == 2 then
-			return if sign == 0 then 1 else 0
-		end
-	end
-	return 0
-end
-
-local function precision(self: Fpu): number
-	const pc = band(rshift(self.control, 8), 3)
-	if pc == 2 then
-		return 53
-	end
-	if pc == 3 then
-		return 64
-	end
-	return 24
-end
-
-local function setRoundC1(self: Fpu, incr: number)
-	self.status = bor(band(self.status, bit32.bnot(C1)), if incr ~= 0 then C1 else 0)
-end
-
-local function addOne(hi: number, lo: number): (number, number)
-	local nhi, nlo = hi, lo + 1
-	if nlo >= TWO32 then
-		nlo -= TWO32
-		nhi += 1
-	end
-	return nhi, nlo
-end
-
--- round value = M*2^(E-63) + (guard/2 + sticky*[0,1/2)) ulps to the target
--- format and return the stored (s, eb, hi, lo)
-local function pack(
-	self: Fpu,
-	sign: number,
-	E: number,
-	hi: number,
-	lo: number,
-	g: number,
-	st: number,
-	prec: number,
-	minExp: number,
-	maxExp: number,
-	dw: number
 ): (number, number, number, number)
-	setRoundC1(self, 0)
-	if prec < 64 then
-		local dhi, dlo, g2, s2 = shr64gs(hi, lo, 64 - prec, st)
-		hi, lo, g, st = dhi, dlo, g2, s2
-		E += 64 - prec
-	end
-	if E < minExp + 64 - prec then
-		-- single round at the target's denormal precision (no 64-bit pre-round)
-		const s = minExp + 63 - dw - E
-		if s >= 64 then
-			local any = if hi ~= 0 or lo ~= 0 or g ~= 0 or st ~= 0 then 1 else 0
-			hi, lo, g, st = 0, 0, 0, any
-		else
-			local nhi, nlo, g2, s2 = shr64gs(hi, lo, s, st)
-			hi, lo, g, st = nhi, nlo, g2, s2
-		end
-		E = minExp
-		const incr = roundIncr(self, sign, lo, g, st)
-		setRoundC1(self, incr)
-		const inexact = if g ~= 0 or st ~= 0 then 1 else 0
-		if incr ~= 0 then
-			hi, lo = addOne(hi, lo)
-		end
-		if inexact ~= 0 then
-			raiseException(self, PE)
-			raiseException(self, UE)
-		end
-		if hi == 0 and lo == 0 then
-			return sign, 0, 0, 0
-		end
-		-- m >= 2^dw (rounded up to the minimum normal)?
-		local big: boolean
-		if dw >= 32 then
-			big = hi >= 2 ^ (dw - 32)
-		else
-			big = hi > 0 or lo >= 2 ^ dw
-		end
-		if big then
-			return sign, E + 16383, hi, lo
-		end
-		raiseException(self, DE)
-		return sign, 0, hi, lo
-	end
-	local incr = roundIncr(self, sign, lo, g, st)
-	setRoundC1(self, incr)
-	local carried = false
-	if incr ~= 0 then
-		hi, lo = addOne(hi, lo)
-		if prec >= 32 then
-			carried = hi == 2 ^ (prec - 32) and lo == 0
-		else
-			carried = hi == 0 and lo == 2 ^ prec
-		end
-		if carried then
-			hi, lo = INF_HI, 0
-			E += 1 - (64 - prec)
-		end
-	end
-	-- overflow: true exponent = E - (64 - prec) unless the increment carried
-	-- out (then the mantissa is 1.0 and the exponent is already true-scale)
-	local overflow: boolean
-	if carried or prec >= 64 then
-		overflow = E > maxExp
-	else
-		overflow = E > maxExp + 64 - prec
-	end
-	if overflow then
-		raiseException(self, OE)
-		if g ~= 0 or st ~= 0 then
-			raiseException(self, PE)
-		end
-		local mh, ml = 0xFFFFFFFF, 0xFFFFFFFF
-		if prec == 53 then
-			mh, ml = 0xFFFFFFFF, 0xFFFFF800
-		elseif prec == 24 then
-			mh, ml = 0xFFFFFF00, 0
-		end
-		const rc = roundMode(self)
-		if rc == 0 then
-			return sign, NAN_EXP, INF_HI, 0
-		end
-		if rc == 3 then
-			return sign, maxExp + 16383, mh, ml
-		end
-		if rc == 2 then
-			if sign == 0 then
-				return 0, NAN_EXP, INF_HI, 0
-			end
-			return 1, maxExp + 16383, mh, ml
-		end
-		if sign == 1 then
-			return 1, NAN_EXP, INF_HI, 0
-		end
-		return 0, maxExp + 16383, mh, ml
-	end
-	if g ~= 0 or st ~= 0 then
-		raiseException(self, PE)
-	end
-	return sign, E + 16383, hi, lo
+	const control = self.control
+	self.control = bor(control, PC_MASK)
+	const rs, re, rhi, rlo = roundPack(self, s, e, hi, lo, 0)
+	self.control = control
+	return rs, re, rhi, rlo
 end
 
 ---------------------------------------------------------------------
--- NaN propagation and the subtract-magnitudes core
+-- NaNs
 ---------------------------------------------------------------------
 
+local function indefinite(self: Fpu): (number, number, number, number)
+	invalid(self)
+	return 1, NAN_EXP, NAN_TOP_HI, 0
+end
+
+-- at least one operand is a NaN or unsupported. The x87 rule: a lone NaN
+-- wins; a quiet one beats a signalling one; otherwise the larger significand,
+-- and the positive one of two equal significands.
 local function propagateNan(
 	self: Fpu,
 	ka: number,
@@ -636,99 +461,236 @@ local function propagateNan(
 	hb: number,
 	lb: number
 ): (number, number, number, number)
-	if ka == 4 or kb == 4 then
+	if ka == UNSUPPORTED or kb == UNSUPPORTED then
+		return indefinite(self)
+	end
+	if ka == SNAN or kb == SNAN then
 		invalid(self)
 	end
-	const na = if ka >= 3 then true else false
-	const nb = if kb >= 3 then true else false
-	if na and nb then
-		const qa = bor(ha, NAN_TOP_HI)
-		const qb = bor(hb, NAN_TOP_HI)
-		if qa > qb or (qa == qb and la >= lb) then
-			return sa, NAN_EXP, qa, la
-		end
-		return sb, NAN_EXP, qb, lb
+	local first: boolean
+	if ka < QNAN or kb < QNAN then
+		first = ka >= QNAN
+	elseif ka ~= kb then
+		first = ka == QNAN
+	elseif ha ~= hb then
+		first = ha > hb
+	elseif la ~= lb then
+		first = la > lb
+	else
+		first = sa == 0
 	end
-	if na then
+	if first then
 		return sa, NAN_EXP, bor(ha, NAN_TOP_HI), la
 	end
 	return sb, NAN_EXP, bor(hb, NAN_TOP_HI), lb
 end
 
--- |first - second| where first = M1*2^(E1-63), second = M2*2^(E2-63), E1 >= E2.
--- Returns dom (1 first dominates, -1 second, 0 equal), E, Mhi, Mlo, g, st.
-local function subMag(
-	E1: number,
-	M1h: number,
-	M1l: number,
-	E2: number,
-	M2h: number,
-	M2l: number
-): (number, number, number, number, number, number)
-	local d = E1 - E2
-	if d >= 65 then
-		if M2h == 0 and M2l == 0 then
-			return 1, E1, M1h, M1l, 0, 0
+---------------------------------------------------------------------
+-- arithmetic on normalized finite operands
+---------------------------------------------------------------------
+
+local function addFinite(
+	self: Fpu,
+	sa: number,
+	ea: number,
+	ha: number,
+	la: number,
+	sb: number,
+	eb: number,
+	hb: number,
+	lb: number
+): (number, number, number, number)
+	if ea < eb or (ea == eb and (ha < hb or (ha == hb and la < lb))) then
+		sa, ea, ha, la, sb, eb, hb, lb = sb, eb, hb, lb, sa, ea, ha, la
+	end
+	local x = 0
+	if ea ~= eb then
+		hb, lb, x = shiftRight(hb, lb, ea - eb)
+	end
+	if sa == sb then
+		local lo = la + lb
+		local hi = ha + hb
+		if lo >= TWO32 then
+			lo -= TWO32
+			hi += 1
 		end
-		if M1h == 0x80000000 and M1l == 0 then
-			local E = E1 - 1
-			local g, st = 1, 1
-			if d == 65 then
-				if M2h == 0x80000000 and M2l == 0 then
-					g, st = 1, 0
-				elseif M2h > 0x80000000 then
-					g, st = 0, 1
-				end
+		if hi >= TWO32 then
+			x = bor(rshift(x, 1), band(x, 1), lshift(lo, 31))
+			lo = bor(rshift(lo, 1), lshift(hi - TWO32, 31))
+			hi = bor(rshift(hi - TWO32, 1), HALF)
+			ea += 1
+		end
+		return roundPack(self, sa, ea, hi, lo, x)
+	end
+	local lo = la - lb
+	local hi = ha - hb
+	if x ~= 0 then
+		x = TWO32 - x
+		lo -= 1
+	end
+	if lo < 0 then
+		lo += TWO32
+		hi -= 1
+	end
+	if hi < HALF then
+		if hi == 0 then
+			if lo == 0 and x == 0 then
+				self.status = band(self.status, NOT_C1)
+				return if band(self.control, RC_MASK) == RC_DOWN then 1 else 0, 0, 0, 0
 			end
-			return 1, E, 0xFFFFFFFF, 0xFFFFFFFF, g, st
-		end
-		return 1, E1, M1h - 1, M1l, 1, 1
-	end
-	if d == 0 then
-		if M1h == M2h and M1l == M2l then
-			return 0, E1, 0, 0, 0, 0
-		end
-		if M1h < M2h or (M1h == M2h and M1l < M2l) then
-			local d0 = M2l - M1l
-			if d0 < 0 then
-				d0 += TWO32
+			-- deep cancellation only happens when at most one bit was shifted out
+			hi, lo, x = lo, x, 0
+			ea -= 32
+			if hi == 0 then
+				hi, lo = lo, 0
+				ea -= 32
 			end
-			local d1 = M2h - M1h
-			if d1 < 0 then
-				d1 += TWO32
-			end
-			local E, hi, lo, g, st = split128(E2, 0, 0, d1, d0)
-			return -1, E, hi, lo, g, st
+		end
+		const n = countlz(hi)
+		if n ~= 0 then
+			hi = bor(lshift(hi, n), rshift(lo, 32 - n))
+			lo = bor(lshift(lo, n), rshift(x, 32 - n))
+			x = lshift(x, n)
+			ea -= n
 		end
 	end
-	local n3, n2, n1, n0 = shl2to4(M1h, M1l, d)
-	local d0 = n0 - M2l
-	if d0 < 0 then
-		d0 += TWO32
+	return roundPack(self, sa, ea, hi, lo, x)
+end
+
+local function mulFinite(
+	self: Fpu,
+	s: number,
+	ea: number,
+	ha: number,
+	la: number,
+	eb: number,
+	hb: number,
+	lb: number
+): (number, number, number, number)
+	-- 32x16-bit partial products stay below 2^48, so the column sums are exact
+	const b0 = lb % 65536
+	const b1 = floor(lb / 65536)
+	const b2 = hb % 65536
+	const b3 = floor(hb / 65536)
+	const t1 = la * b1
+	const t3 = la * b3 + ha * b1
+	const t5 = ha * b3
+	const t1h = floor(t1 / 65536)
+	const t3h = floor(t3 / 65536)
+	const t5h = floor(t5 / 65536)
+	const w0 = la * b0 + (t1 - t1h * 65536) * 65536
+	local carry = floor(w0 / TWO32)
+	const sticky = w0 - carry * TWO32
+	const w1 = la * b2 + ha * b0 + t1h + (t3 - t3h * 65536) * 65536 + carry
+	carry = floor(w1 / TWO32)
+	local x = w1 - carry * TWO32
+	const w2 = ha * b2 + t3h + (t5 - t5h * 65536) * 65536 + carry
+	carry = floor(w2 / TWO32)
+	local lo = w2 - carry * TWO32
+	local hi = t5h + carry
+	local e = ea + eb - BIAS + 1
+	if hi < HALF then
+		hi = bor(lshift(hi, 1), rshift(lo, 31))
+		lo = bor(lshift(lo, 1), rshift(x, 31))
+		x = lshift(x, 1)
+		e -= 1
 	end
-	local b1 = if n0 < M2l then 1 else 0
-	local d1 = n1 - M2h - b1
-	if d1 < 0 then
-		d1 += TWO32
+	if sticky ~= 0 then
+		x = bor(x, 1)
 	end
-	local b2 = if n1 - M2h - b1 < 0 then 1 else 0
-	local d2 = n2 - b2
-	if d2 < 0 then
-		d2 += TWO32
+	return roundPack(self, s, e, hi, lo, x)
+end
+
+-- one 21-bit quotient digit: given r < b returns floor(r * 2^21 / b) and the
+-- new remainder. 2^21 * 2^32 = 2^53 keeps every partial product exact; the
+-- double-precision estimate is at most one off.
+local function quotientDigit(
+	rh: number,
+	rl: number,
+	hb: number,
+	lb: number,
+	scale: number
+): (number, number, number)
+	local q = floor((rh * TWO32 + rl) / (hb * TWO32 + lb) * scale)
+	local lo = rl * scale - q * lb
+	const borrow = floor(lo / TWO32)
+	lo -= borrow * TWO32
+	local hi = rh * scale - q * hb + borrow
+	if hi < 0 then
+		q -= 1
+		lo += lb
+		hi += hb
+		if lo >= TWO32 then
+			lo -= TWO32
+			hi += 1
+		end
+	elseif hi > hb or (hi == hb and lo >= lb) then
+		q += 1
+		lo -= lb
+		hi -= hb
+		if lo < 0 then
+			lo += TWO32
+			hi -= 1
+		end
 	end
-	local b3 = if n2 < b2 then 1 else 0
-	n3 -= b3
-	local E, hi, lo, g, st = split128(E2, n3, d2, d1, d0)
-	return 1, E, hi, lo, g, st
+	return q, hi, lo
+end
+
+local function divFinite(
+	self: Fpu,
+	s: number,
+	ea: number,
+	ha: number,
+	la: number,
+	eb: number,
+	hb: number,
+	lb: number
+): (number, number, number, number)
+	const whole = ha > hb or (ha == hb and la >= lb)
+	if whole then
+		la -= lb
+		ha -= hb
+		if la < 0 then
+			la += TWO32
+			ha -= 1
+		end
+	end
+	local d1, d2, d3, d4 = 0, 0, 0, 0
+	if ha ~= 0 or la ~= 0 then
+		d1, ha, la = quotientDigit(ha, la, hb, lb, 0x200000)
+		d2, ha, la = quotientDigit(ha, la, hb, lb, 0x200000)
+		d3, ha, la = quotientDigit(ha, la, hb, lb, 0x200000)
+		d4, ha, la = quotientDigit(ha, la, hb, lb, 0x200000)
+	end
+	const sticky = if ha ~= 0 or la ~= 0 then 1 else 0
+	if whole then
+		return roundPack(
+			self,
+			s,
+			ea - eb + BIAS,
+			HALF + d1 * 1024 + rshift(d2, 11),
+			lshift(d2, 21) + d3,
+			lshift(d4, 11) + sticky
+		)
+	end
+	return roundPack(
+		self,
+		s,
+		ea - eb + BIAS - 1,
+		d1 * 2048 + rshift(d2, 10),
+		lshift(d2, 22) + d3 * 2 + rshift(d4, 20),
+		lshift(d4, 12) + sticky
+	)
 end
 
 ---------------------------------------------------------------------
--- arithmetic engines (packed 80-bit values in and out)
+-- arithmetic on arbitrary operands
 ---------------------------------------------------------------------
 
-local function addEngine(
+-- ops use the ESC reg-field numbering: 0 a+b, 1 a*b, 4 a-b, 5 b-a, 6 a/b, 7 b/a
+local function arithSpecial(
 	self: Fpu,
-	flipB: boolean,
+	op: number,
 	sa: number,
 	ea: number,
 	ha: number,
@@ -736,89 +698,106 @@ local function addEngine(
 	sb: number,
 	eb: number,
 	hb: number,
-	lb: number
+	lb: number,
+	minExp: number
 ): (number, number, number, number)
-	const ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	local kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	if flipB then
-		sb2 = bxor(sb2, 1)
+	const ka = classOf(ea, ha, la)
+	const kb = classOf(eb, hb, lb)
+	self.status = band(self.status, NOT_C1)
+	if ka >= QNAN or kb >= QNAN then
+		return propagateNan(self, ka, sa, ha, la, kb, sb, hb, lb)
 	end
-	denormalOperand(self, ea, ha, la)
-	denormalOperand(self, eb, hb, lb)
-	if ka >= 3 or kb >= 3 then
-		return propagateNan(self, ka, sa2, Mha, Mla, kb, sb2, Mhb, Mlb)
-	end
-	const prec = precision(self)
-	if ka == 2 and kb == 2 then
-		if sa2 ~= sb2 then
-			invalid(self)
-			return 1, NAN_EXP, NAN_TOP_HI, 0
+	const denormal = (ka == FINITE and ea == 0) or (kb == FINITE and (eb == 0 or eb < minExp))
+	if op >= 6 then
+		const s = bxor(sa, sb)
+		const kn = if op == 6 then ka else kb
+		const kd = if op == 6 then kb else ka
+		if kn == kd and kn ~= FINITE then
+			return indefinite(self)
 		end
-		return sa2, NAN_EXP, INF_HI, 0
-	end
-	if ka == 2 then
-		return sa2, NAN_EXP, INF_HI, 0
-	end
-	if kb == 2 then
-		return sb2, NAN_EXP, INF_HI, 0
-	end
-	if ka == 1 and kb == 1 then
-		if sa2 == sb2 then
-			return sa2, 0, 0, 0
+		if kd == ZERO and kn == FINITE then
+			raise(self, ZE)
+			return s, NAN_EXP, HALF, 0
 		end
-		return (if roundMode(self) == 1 then 1 else 0), 0, 0, 0
-	end
-	if ka == 1 then
-		-- surviving operand, canonically encoded
-		if Eb >= MIN_EXP then
-			return sb2, Eb + 16383, Mhb, Mlb
+		if denormal then
+			raise(self, DE)
 		end
-		local dhi, dlo = shr64gs(Mhb, Mlb, MIN_EXP - Eb, 0)
-		return sb2, 0, dhi, dlo
-	end
-	if kb == 1 then
-		if Ea >= MIN_EXP then
-			return sa2, Ea + 16383, Mha, Mla
+		if kn == INFINITY or kd == ZERO then
+			return s, NAN_EXP, HALF, 0
 		end
-		local dhi, dlo = shr64gs(Mha, Mla, MIN_EXP - Ea, 0)
-		return sa2, 0, dhi, dlo
-	end
-	local d = Ea - Eb
-	local fa, fEa, fMha, fMla = sa2, Ea, Mha, Mla
-	local fb, fEb, fMhb, fMlb = sb2, Eb, Mhb, Mlb
-	if d < 0 then
-		fa, fEa, fMha, fMla, fb, fEb, fMhb, fMlb = fb, fEb, fMhb, fMlb, fa, fEa, fMha, fMla
-		d = -d
-	end
-	if sa2 == sb2 then
-		if d >= 65 then
-			const st = if fMhb ~= 0 or fMlb ~= 0 then 1 else 0
-			return pack(self, fa, fEa, fMha, fMla, 0, st, prec, MIN_EXP, MAX_EXP, 63)
+		if kn == ZERO or kd == INFINITY then
+			return s, 0, 0, 0
 		end
-		local n3, n2, n1, n0 = shl2to4(fMha, fMla, d)
-		local s0 = n0 + fMlb
-		n0 = s0 % TWO32
-		local c = math.floor(s0 / TWO32)
-		local s1 = n1 + fMhb + c
-		n1 = s1 % TWO32
-		c = math.floor(s1 / TWO32)
-		local s2 = n2 + c
-		n2 = s2 % TWO32
-		c = math.floor(s2 / TWO32)
-		n3 += c
-		local E, hi, lo, g, st = split128(fEb, n3, n2, n1, n0)
-		return pack(self, fa, E, hi, lo, g, st, prec, MIN_EXP, MAX_EXP, 63)
+		ea, ha, la = normalize(ea, ha, la)
+		eb, hb, lb = normalize(eb, hb, lb)
+		if blocked then
+			return 0, 0, 0, 0
+		elseif op == 6 then
+			return divFinite(self, s, ea, ha, la, eb, hb, lb)
+		end
+		return divFinite(self, s, eb, hb, lb, ea, ha, la)
 	end
-	local dom, E, hi, lo, g, st = subMag(fEa, fMha, fMla, fEb, fMhb, fMlb)
-	if dom == 0 then
-		return (if roundMode(self) == 1 then 1 else 0), 0, 0, 0
+	if op == 1 then
+		const s = bxor(sa, sb)
+		if (ka == ZERO and kb == INFINITY) or (ka == INFINITY and kb == ZERO) then
+			return indefinite(self)
+		end
+		if denormal then
+			raise(self, DE)
+		end
+		if ka == INFINITY or kb == INFINITY then
+			return s, NAN_EXP, HALF, 0
+		end
+		if ka == ZERO or kb == ZERO or blocked then
+			return s, 0, 0, 0
+		end
+		ea, ha, la = normalize(ea, ha, la)
+		eb, hb, lb = normalize(eb, hb, lb)
+		return mulFinite(self, s, ea, ha, la, eb, hb, lb)
 	end
-	local rsign = if dom == 1 then fa else fb
-	return pack(self, rsign, E, hi, lo, g, st, prec, MIN_EXP, MAX_EXP, 63)
+	if op == 4 then
+		sb = 1 - sb
+	elseif op == 5 then
+		sa = 1 - sa
+	end
+	if ka == INFINITY and kb == INFINITY and sa ~= sb then
+		return indefinite(self)
+	end
+	if denormal then
+		raise(self, DE)
+		if blocked then
+			return 0, 0, 0, 0
+		end
+	end
+	if ka == INFINITY then
+		return sa, NAN_EXP, HALF, 0
+	end
+	if kb == INFINITY then
+		return sb, NAN_EXP, HALF, 0
+	end
+	if ka == ZERO and kb == ZERO then
+		if sa ~= sb then
+			sa = if band(self.control, RC_MASK) == RC_DOWN then 1 else 0
+		end
+		return sa, 0, 0, 0
+	end
+	if ka == ZERO then
+		eb, hb, lb = normalize(eb, hb, lb)
+		return roundPack(self, sb, eb, hb, lb, 0)
+	end
+	ea, ha, la = normalize(ea, ha, la)
+	if kb == ZERO then
+		return roundPack(self, sa, ea, ha, la, 0)
+	end
+	eb, hb, lb = normalize(eb, hb, lb)
+	return addFinite(self, sa, ea, ha, la, sb, eb, hb, lb)
 end
 
-local function mulEngine(
+-- minExp is the smallest exponent a normal number of b's memory format has: a
+-- widened m32/m64 denormal sits below it and must still raise #D
+local function arith(
 	self: Fpu,
+	op: number,
 	sa: number,
 	ea: number,
 	ha: number,
@@ -826,170 +805,742 @@ local function mulEngine(
 	sb: number,
 	eb: number,
 	hb: number,
-	lb: number
+	lb: number,
+	minExp: number
 ): (number, number, number, number)
-	const ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	const kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	const sign = bxor(sa2, sb2)
-	denormalOperand(self, ea, ha, la)
-	denormalOperand(self, eb, hb, lb)
-	if ka >= 3 or kb >= 3 then
-		return propagateNan(self, ka, sa2, Mha, Mla, kb, sb2, Mhb, Mlb)
+	if
+		ha < HALF
+		or hb < HALF
+		or ea == 0
+		or ea == NAN_EXP
+		or eb == 0
+		or eb == NAN_EXP
+		or eb < minExp
+	then
+		return arithSpecial(self, op, sa, ea, ha, la, sb, eb, hb, lb, minExp)
+	elseif op == 0 then
+		return addFinite(self, sa, ea, ha, la, sb, eb, hb, lb)
+	elseif op == 1 then
+		return mulFinite(self, if sa == sb then 0 else 1, ea, ha, la, eb, hb, lb)
+	elseif op == 4 then
+		return addFinite(self, sa, ea, ha, la, 1 - sb, eb, hb, lb)
+	elseif op == 5 then
+		return addFinite(self, 1 - sa, ea, ha, la, sb, eb, hb, lb)
+	elseif op == 6 then
+		return divFinite(self, if sa == sb then 0 else 1, ea, ha, la, eb, hb, lb)
 	end
-	const prec = precision(self)
-	if ka == 2 or kb == 2 then
-		if ka == 1 or kb == 1 then
-			invalid(self)
-			return 1, NAN_EXP, NAN_TOP_HI, 0
-		end
-		return sign, NAN_EXP, INF_HI, 0
-	end
-	if ka == 1 or kb == 1 then
-		return sign, 0, 0, 0
-	end
-	local p1h, p1l = mul32(Mla, Mlb) -- bits 0..63
-	local p2h, p2l = mul32(Mla, Mhb) -- bits 32..95
-	local p3h, p3l = mul32(Mha, Mlb) -- bits 32..95
-	local p4h, p4l = mul32(Mha, Mhb) -- bits 64..127
-	local s0 = p1l
-	const b0 = s0 % TWO32
-	local s1 = p1h + p2l + p3l + math.floor(s0 / TWO32)
-	const b1 = s1 % TWO32
-	local s2 = p2h + p3h + p4l + math.floor(s1 / TWO32)
-	const b2 = s2 % TWO32
-	const b3 = p4h + math.floor(s2 / TWO32)
-	local E, hi, lo, g, st = split128(Ea + Eb - 63, b3, b2, b1, b0)
-	return pack(self, sign, E, hi, lo, g, st, prec, MIN_EXP, MAX_EXP, 63)
+	return divFinite(self, if sa == sb then 0 else 1, eb, hb, lb, ea, ha, la)
 end
 
--- 67-bit restoring division: q = floor(Ma * 2^67 / Mb) as (qh, ql) plus the
--- 65-bit remainder (r2, rh, rl)
-local function div67(
-	mha: number,
-	mla: number,
-	mhb: number,
-	mlb: number
-): (number, number, number, number, number)
-	local r2, rh, rl = 0, mha, mla
-	local qh, ql = 0, 0
-	if mha > mhb or (mha == mhb and mla >= mlb) then
-		-- dividend >= divisor: consume the 2^67 quotient bit so the loop's
-		-- restoring invariant r < divisor holds (the preset bit lands at
-		-- position 67 after the 67 shifts)
-		ql = 1
-		local d0 = mla - mlb
-		if d0 < 0 then
-			d0 += TWO32
-		end
-		local b1 = if mla < mlb then 1 else 0
-		rh = mha - mhb - b1
-		rl = d0
-	end
-	for _ = 1, 67 do
-		r2 = math.floor(rh / 2 ^ 31)
-		rh = (rh * 2 + math.floor(rl / 2 ^ 31)) % TWO32
-		rl = rl * 2 % TWO32
-		local qbit = 0
-		if r2 == 1 or rh > mhb or (rh == mhb and rl >= mlb) then
-			qbit = 1
-			local d0 = rl - mlb
-			if d0 < 0 then
-				d0 += TWO32
+-- Sets C3/C2/C0 for a compared with b and returns the same bits. Unordered
+-- operands raise #IA, except quiet NaNs in the FUCOM family.
+local function compare(
+	self: Fpu,
+	quiet: boolean,
+	sa: number,
+	ea: number,
+	ha: number,
+	la: number,
+	sb: number,
+	eb: number,
+	hb: number,
+	lb: number,
+	minExp: number
+): number
+	local result: number
+	if
+		ha < HALF
+		or hb < HALF
+		or ea == 0
+		or ea == NAN_EXP
+		or eb == 0
+		or eb == NAN_EXP
+		or eb < minExp
+	then
+		const ka = classOf(ea, ha, la)
+		const kb = classOf(eb, hb, lb)
+		if ka >= QNAN or kb >= QNAN then
+			self.status = band(self.status, NOT_C1)
+			if not quiet or ka > QNAN or kb > QNAN then
+				invalid(self)
 			end
-			local b1 = if rl < mlb then 1 else 0
-			local d1 = rh - mhb - b1
-			if d1 < 0 then
-				d1 += TWO32
+			if not blocked then
+				self.status = bor(self.status, UNORDERED)
 			end
-			local b2 = if rh - mhb - b1 < 0 then 1 else 0
-			r2 -= b2
-			rh, rl = d1, d0
+			return UNORDERED
 		end
-		qh = qh * 2 + math.floor(ql / 2 ^ 31)
-		ql = (ql * 2 + qbit) % TWO32
+		if (ka == FINITE and ea == 0) or (kb == FINITE and (eb == 0 or eb < minExp)) then
+			raise(self, DE)
+			if blocked then
+				self.status = band(self.status, NOT_C1)
+				return UNORDERED
+			end
+		end
+		if ka == ZERO and kb == ZERO then
+			sa, sb = 0, 0
+		elseif ka == ZERO then
+			sa = sb
+		elseif kb == ZERO then
+			sb = sa
+		end
+		-- a pseudo-denormal has the scale of exponent 1
+		if ea == 0 and ha >= HALF then
+			ea = 1
+		end
+		if eb == 0 and hb >= HALF then
+			eb = 1
+		end
 	end
-	return qh, ql, r2, rh, rl
-end
-
-local function divEngine(
-	self: Fpu,
-	sa: number,
-	ea: number,
-	ha: number,
-	la: number,
-	sb: number,
-	eb: number,
-	hb: number,
-	lb: number
-): (number, number, number, number)
-	const ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	const kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	const sign = bxor(sa2, sb2)
-	denormalOperand(self, ea, ha, la)
-	denormalOperand(self, eb, hb, lb)
-	if ka >= 3 or kb >= 3 then
-		return propagateNan(self, ka, sa2, Mha, Mla, kb, sb2, Mhb, Mlb)
-	end
-	const prec = precision(self)
-	if (ka == 2 and kb == 2) or (ka == 1 and kb == 1) then
-		invalid(self)
-		return 1, NAN_EXP, NAN_TOP_HI, 0
-	end
-	if ka == 2 then
-		return sign, NAN_EXP, INF_HI, 0
-	end
-	if kb == 1 then
-		raiseException(self, ZE)
-		return sign, NAN_EXP, INF_HI, 0
-	end
-	if kb == 2 then
-		return sign, 0, 0, 0
-	end
-	if ka == 1 then
-		return sign, 0, 0, 0
-	end
-	const qh, ql, r2, rh, rl = div67(Mha, Mla, Mhb, Mlb)
-	const p = if qh >= 2 ^ 35 then 67 else 66
-	const sh = p - 63
-	local mhi, mlo, dropped
-	if sh == 3 then
-		mhi = math.floor(qh / 8)
-		mlo = ((qh % 8) * 2 ^ 29 + math.floor(ql / 8)) % TWO32
-		dropped = ql % 8
+	if sa ~= sb then
+		result = if sa == 1 then C0 else 0
+	elseif ea ~= eb then
+		result = if (ea < eb) == (sa == 0) then C0 else 0
+	elseif ha ~= hb then
+		result = if (ha < hb) == (sa == 0) then C0 else 0
+	elseif la ~= lb then
+		result = if (la < lb) == (sa == 0) then C0 else 0
 	else
-		mhi = math.floor(qh / 16)
-		mlo = ((qh % 16) * 2 ^ 28 + math.floor(ql / 16)) % TWO32
-		dropped = ql % 16
+		result = C3
 	end
-	const g = math.floor(dropped / 2 ^ (sh - 1)) % 2
-	const st = if dropped % 2 ^ (sh - 1) ~= 0 or r2 ~= 0 or rh ~= 0 or rl ~= 0 then 1 else 0
-	const E = Ea - Eb + p - 67
-	return pack(self, sign, E, mhi, mlo, g, st, prec, MIN_EXP, MAX_EXP, 63)
+	self.status = bor(band(self.status, NOT_COND), result)
+	return result
 end
 
-local function sqrtEngine(
-	self: Fpu,
+---------------------------------------------------------------------
+-- narrowing to memory formats; none of these touch the FPU state, the
+-- caller applies the returned status bits once the store went through
+---------------------------------------------------------------------
+
+-- returns sign, biased target exponent, `precision`-bit significand and flags
+local function narrow(
+	control: number,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	precision: number,
+	bias: number
+): (number, number, number, number, number)
+	const k = classOf(e, hi, lo)
+	const drop = 64 - precision
+	if k == ZERO then
+		return s, 0, 0, 0, 0
+	elseif k == UNSUPPORTED then
+		const mhi, mlo = shiftRight(NAN_TOP_HI, 0, drop)
+		return 1, 2 * bias + 1, mhi, mlo, IE
+	elseif k >= INFINITY then
+		const mhi, mlo = shiftRight(if k == INFINITY then hi else bor(hi, NAN_TOP_HI), lo, drop)
+		return s, 2 * bias + 1, mhi, mlo, if k == SNAN then IE else 0
+	end
+	e, hi, lo = normalize(e, hi, lo)
+	e += bias - BIAS
+	local mhi, mlo, x = shiftRight(hi, lo, drop)
+	local flags = if x ~= 0 then PE else 0
+	local re = e
+	if roundsUp(control, s, mlo % 2 == 1, x) then
+		flags = PE_C1
+		mlo += 1
+		if mlo == TWO32 then
+			mlo = 0
+			mhi += 1
+		end
+		if mhi * TWO32 + mlo == 2 ^ precision then
+			mhi, mlo = shiftRight(mhi, mlo, 1)
+			re += 1
+		end
+	end
+	if re > 2 * bias then
+		if band(control, OE) == 0 then
+			return s, 0, 0, 0, OE
+		end
+		const rc = band(control, RC_MASK)
+		if rc == 0 or rc == (if s == 1 then RC_DOWN else RC_UP) then
+			mhi, mlo = shiftRight(HALF, 0, drop)
+			return s, 2 * bias + 1, mhi, mlo, bor(OE, PE_C1)
+		end
+		mhi, mlo = shiftRight(0xFFFFFFFF, 0xFFFFFFFF, drop)
+		return s, 2 * bias, mhi, mlo, bor(OE, PE)
+	end
+	if re < 1 then
+		if band(control, UE) == 0 then
+			return s, 0, 0, 0, UE
+		end
+		mhi, mlo, x = shiftRight(hi, lo, drop + 1 - e)
+		flags = if x ~= 0 then bor(UE, PE) else 0
+		if roundsUp(control, s, mlo % 2 == 1, x) then
+			flags = bor(UE, PE_C1)
+			mlo += 1
+			if mlo == TWO32 then
+				mlo = 0
+				mhi += 1
+			end
+		end
+		return s, if mhi * TWO32 + mlo >= 2 ^ (precision - 1) then 1 else 0, mhi, mlo, flags
+	end
+	return s, re, mhi, mlo, flags
+end
+
+-- returns the 32-bit pattern and the status bits
+local function toF32(
+	control: number,
 	s: number,
 	e: number,
 	hi: number,
 	lo: number
-): (number, number, number, number)
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		return propagateNan(self, kind, s2, Mhi, Mlo, 0, 0, 0, 0)
+): (number, number)
+	if hi >= HALF and e > 0x3F80 and e < 0x407E then
+		const rest = band(hi, 0xFF)
+		const bits = lshift(s, 31) + (e - 0x3F80) * 0x800000 + band(rshift(hi, 8), 0x7FFFFF)
+		if rest == 0 and lo == 0 then
+			return bits, 0
+		end
+		const x = if lo ~= 0 then bor(lshift(rest, 24), 1) else lshift(rest, 24)
+		if roundsUp(control, s, bits % 2 == 1, x) then
+			return bits + 1, PE_C1
+		end
+		return bits, PE
 	end
-	if kind == 2 then
-		return 0, NAN_EXP, INF_HI, 0
+	const rs, re, _, m, flags = narrow(control, s, e, hi, lo, 24, 127)
+	return lshift(rs, 31) + re * 0x800000 + band(m, 0x7FFFFF), flags
+end
+
+-- returns the high and low halves of the 64-bit pattern and the status bits
+local function toF64(
+	control: number,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number
+): (number, number, number)
+	if hi >= HALF and e > 0x3C00 and e < 0x43FE then
+		const rest = band(lo, 0x7FF)
+		local bh = lshift(s, 31) + (e - 0x3C00) * 0x100000 + band(rshift(hi, 11), 0xFFFFF)
+		local bl = bor(lshift(hi, 21), rshift(lo, 11))
+		if rest == 0 then
+			return bh, bl, 0
+		end
+		if roundsUp(control, s, bl % 2 == 1, lshift(rest, 21)) then
+			bl += 1
+			if bl == TWO32 then
+				bl = 0
+				bh += 1
+			end
+			return bh, bl, PE_C1
+		end
+		return bh, bl, PE
 	end
-	if kind == 1 then
-		return s2, 0, 0, 0
+	const rs, re, mhi, mlo, flags = narrow(control, s, e, hi, lo, 53, 1023)
+	return lshift(rs, 31) + re * 0x100000 + band(mhi, 0xFFFFF), mlo, flags
+end
+
+-- magnitude of the value rounded to an integer that must fit a signed integer
+-- of `bits` bits; IE in the flags means it does not
+local function toInteger(
+	control: number,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	bits: number
+): (number, number, number)
+	if hi < HALF then
+		if hi == 0 and lo == 0 and e == 0 then
+			return 0, 0, 0
+		elseif e ~= 0 then
+			return 0, 0, IE
+		end
+	elseif e >= BIAS + bits then
+		return 0, 0, IE
 	end
-	if s2 == 1 then
-		invalid(self)
-		return 1, NAN_EXP, NAN_TOP_HI, 0
+	local mhi, mlo, x = shiftRight(hi, lo, BIAS + 63 - e)
+	local flags = if x ~= 0 then PE else 0
+	if roundsUp(control, s, mlo % 2 == 1, x) then
+		flags = PE_C1
+		mlo += 1
+		if mlo == TWO32 then
+			mlo = 0
+			mhi += 1
+		end
 	end
-	denormalOperand(self, e, hi, lo)
-	const prec = precision(self)
+	if bits == 64 then
+		if mhi >= HALF and (s == 0 or mhi > HALF or mlo ~= 0) then
+			return 0, 0, IE
+		end
+	else
+		const limit = if bits == 32 then HALF else 0x8000
+		if mhi ~= 0 or mlo > limit or (mlo == limit and s == 0) then
+			return 0, 0, IE
+		end
+	end
+	return mhi, mlo, flags
+end
+
+---------------------------------------------------------------------
+-- widening from memory formats (exact)
+---------------------------------------------------------------------
+
+const F32_MIN_EXP = BIAS - 126
+const F64_MIN_EXP = BIAS - 1022
+
+local function fromF32(bits: number): (number, number, number, number)
+	const s = rshift(bits, 31)
+	const e = band(rshift(bits, 23), 0xFF)
+	const m = band(bits, 0x7FFFFF)
+	if e == 0 then
+		if m == 0 then
+			return s, 0, 0, 0
+		end
+		const n = countlz(m)
+		return s, F32_MIN_EXP + 8 - n, lshift(m, n), 0
+	end
+	return s, if e == 0xFF then NAN_EXP else e + (BIAS - 127), HALF + m * 256, 0
+end
+
+local function fromF64(bh: number, bl: number): (number, number, number, number)
+	const s = rshift(bh, 31)
+	const e = band(rshift(bh, 20), 0x7FF)
+	const hi = bor(lshift(band(bh, 0xFFFFF), 11), rshift(bl, 21))
+	const lo = lshift(bl, 11)
+	if e == 0 then
+		if hi == 0 and lo == 0 then
+			return s, 0, 0, 0
+		end
+		const ne, nhi, nlo = normalize(F64_MIN_EXP, hi, lo)
+		return s, ne, nhi, nlo
+	end
+	return s, if e == 0x7FF then NAN_EXP else e + (BIAS - 1023), HALF + hi, lo
+end
+
+-- two's complement 32-bit integer
+local function fromI32(raw: number): (number, number, number, number)
+	if raw == 0 then
+		return 0, 0, 0, 0
+	end
+	local s = 0
+	if raw >= HALF then
+		s = 1
+		raw = TWO32 - raw
+	end
+	const n = countlz(raw)
+	return s, BIAS + 31 - n, lshift(raw, n), 0
+end
+
+local function fromI16(raw: number): (number, number, number, number)
+	return fromI32(if raw >= 0x8000 then raw + 0xFFFF0000 else raw)
+end
+
+local function fromMagnitude(s: number, hi: number, lo: number): (number, number, number, number)
+	if hi == 0 and lo == 0 then
+		return s, 0, 0, 0
+	end
+	const e, nhi, nlo = normalize(BIAS + 63, hi, lo)
+	return s, e, nhi, nlo
+end
+
+local function fromDouble(d: number): (number, number, number, number)
+	buffer.writef64(cvt, 0, d)
+	return fromF64(buffer.readu32(cvt, 4), buffer.readu32(cvt, 0))
+end
+
+local function toDouble(s: number, e: number, hi: number, lo: number): number
+	const k = classOf(e, hi, lo)
+	if k >= QNAN then
+		return 0 / 0
+	end
+	local value: number
+	if k == INFINITY then
+		value = math.huge
+	else
+		value = (hi * TWO32 + lo) / 2 ^ 63 * 2 ^ ((if e == 0 then 1 else e) - BIAS)
+	end
+	return if s == 1 then -value else value
+end
+
+---------------------------------------------------------------------
+-- memory operands
+---------------------------------------------------------------------
+
+local function readM80(cpu: any, address: number): (number, number, number, number)
+	const lo = cpu:read32(address)
+	const hi = cpu:read32(address + 4)
+	const se = cpu:read16(address + 8)
+	return rshift(se, 15), band(se, 0x7FFF), hi, lo
+end
+
+local function writeM80(cpu: any, address: number, s: number, e: number, hi: number, lo: number)
+	cpu:write32(address, lo)
+	cpu:write32(address + 4, hi)
+	cpu:write16(address + 8, bor(e, lshift(s, 15)))
+end
+
+-- does an unmasked exception among these flags suppress a store?
+local function storeBlocked(self: Fpu, flags: number): boolean
+	if band(flags, bor(IE, OE, UE), bnot(self.control)) == 0 then
+		return false
+	end
+	self.status = band(self.status, NOT_C1)
+	raise(self, flags)
+	return true
+end
+
+local function applyStoreFlags(self: Fpu, flags: number)
+	self.status = band(self.status, NOT_C1)
+	if flags ~= 0 then
+		if band(flags, IE) ~= 0 then
+			self.invalidCount += 1
+		end
+		raise(self, flags)
+	end
+end
+
+local function storeF32(self: Fpu, cpu: any, e: any)
+	const p = self.top
+	const address = cpu:linear(e.seg, e.off, 4)
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			cpu:write32(address, 0xFFC00000)
+		end
+		return
+	end
+	const bits, flags = toF32(self.control, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+	if flags ~= 0 and storeBlocked(self, flags) then
+		blocked = true
+		return
+	end
+	cpu:write32(address, bits)
+	applyStoreFlags(self, flags)
+end
+
+local function storeF64(self: Fpu, cpu: any, e: any)
+	const p = self.top
+	const address = cpu:linear(e.seg, e.off, 8)
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			cpu:write32(address, 0)
+			cpu:write32(address + 4, 0xFFF80000)
+		end
+		return
+	end
+	const bh, bl, flags = toF64(self.control, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+	if flags ~= 0 and storeBlocked(self, flags) then
+		blocked = true
+		return
+	end
+	cpu:write32(address, bl)
+	cpu:write32(address + 4, bh)
+	applyStoreFlags(self, flags)
+end
+
+local function storeInteger(self: Fpu, cpu: any, e: any, bits: number)
+	const p = self.top
+	const address = cpu:linear(e.seg, e.off, bits / 8)
+	local hi, lo, flags = 0, 0, IE
+	const s = self.rSign[p]
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if blocked then
+			return
+		end
+		flags = bor(IE, SF)
+	else
+		hi, lo, flags = toInteger(self.control, s, self.rExp[p], self.rHi[p], self.rLo[p], bits)
+		if flags ~= 0 and storeBlocked(self, flags) then
+			return
+		end
+	end
+	if band(flags, IE) ~= 0 then
+		-- integer indefinite: the most negative value
+		hi, lo = HALF, if bits == 64 then 0 elseif bits == 32 then HALF else 0x8000
+	elseif s == 1 then
+		lo = if lo == 0 then 0 else TWO32 - lo
+		hi = bnot(if lo == 0 then hi - 1 else hi)
+	end
+	if bits == 16 then
+		cpu:write16(address, band(lo, 0xFFFF))
+	else
+		cpu:write32(address, lo)
+		if bits == 64 then
+			cpu:write32(address + 4, hi)
+		end
+	end
+	applyStoreFlags(self, flags)
+end
+
+---------------------------------------------------------------------
+-- instruction implementations
+---------------------------------------------------------------------
+
+-- FLD m32/m64: the conversion raises #IA for a signalling NaN and #D for a
+-- denormal (FLD m80 does neither)
+local function load(self: Fpu, s: number, e: number, hi: number, lo: number, minExp: number)
+	if self.tags[band(self.top + 7, 7)] == TAG_EMPTY then
+		if e == NAN_EXP then
+			if classOf(e, hi, lo) == SNAN then
+				invalid(self)
+				hi = bor(hi, NAN_TOP_HI)
+			end
+		elseif e < minExp and e ~= 0 then
+			raise(self, DE)
+		end
+		if blocked then
+			self.status = band(self.status, NOT_C1)
+			return
+		end
+	end
+	push(self, s, e, hi, lo)
+end
+
+-- FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR ST0 with a memory operand
+local function arithMemory(
+	self: Fpu,
+	op: number,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	minExp: number
+)
+	const p = self.top
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	const rs, re, rhi, rlo =
+		arith(self, op, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p], s, e, hi, lo, minExp)
+	if not blocked then
+		setPhysical(self, p, rs, re, rhi, rlo)
+	end
+end
+
+local function compareMemory(
+	self: Fpu,
+	popAfter: boolean,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	minExp: number
+)
+	const p = self.top
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			self.status = bor(self.status, UNORDERED)
+		end
+	else
+		compare(
+			self,
+			false,
+			self.rSign[p],
+			self.rExp[p],
+			self.rHi[p],
+			self.rLo[p],
+			s,
+			e,
+			hi,
+			lo,
+			minExp
+		)
+	end
+	if popAfter and not blocked then
+		pop(self)
+	end
+end
+
+-- reg-field dispatch shared by every m32/m64/integer arithmetic group
+local function operateMemory(
+	self: Fpu,
+	op: number,
+	s: number,
+	e: number,
+	hi: number,
+	lo: number,
+	minExp: number
+)
+	if op == 2 or op == 3 then
+		compareMemory(self, op == 3, s, e, hi, lo, minExp)
+	else
+		arithMemory(self, op, s, e, hi, lo, minExp)
+	end
+end
+
+-- ST0 op ST(i) into ST(dest). The DC/DE forms use the same operand order for a
+-- given reg field as D8; only Intel's mnemonics swap (DC /4 is "FSUBR ST(i)").
+local function arithRegister(self: Fpu, op: number, index: number, dest: number)
+	const p = self.top
+	const q = band(p + index, 7)
+	const tags = self.tags
+	const target = band(p + dest, 7)
+	if tags[p] == TAG_EMPTY or tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, target, 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	const rSign, rExp, rHi, rLo = self.rSign, self.rExp, self.rHi, self.rLo
+	const rs, re, rhi, rlo =
+		arith(self, op, rSign[p], rExp[p], rHi[p], rLo[p], rSign[q], rExp[q], rHi[q], rLo[q], 0)
+	if not blocked then
+		setPhysical(self, target, rs, re, rhi, rlo)
+	end
+end
+
+-- compares ST0 with ST(index); returns the C3/C2/C0 result
+local function compareRegister(self: Fpu, index: number, quiet: boolean): number
+	const p = self.top
+	const q = band(p + index, 7)
+	const tags = self.tags
+	if tags[p] == TAG_EMPTY or tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			self.status = bor(self.status, UNORDERED)
+		end
+		return UNORDERED
+	end
+	const rSign, rExp, rHi, rLo = self.rSign, self.rExp, self.rHi, self.rLo
+	return compare(
+		self,
+		quiet,
+		rSign[p],
+		rExp[p],
+		rHi[p],
+		rLo[p],
+		rSign[q],
+		rExp[q],
+		rHi[q],
+		rLo[q],
+		0
+	)
+end
+
+-- FCOMI and friends report in ZF, PF and CF instead of C3, C2 and C0
+local function compareToFlags(self: Fpu, cpu: any, index: number, quiet: boolean)
+	const saved = band(self.status, bor(C0, C2, C3))
+	const result = compareRegister(self, index, quiet)
+	self.status = bor(band(self.status, NOT_COND), saved)
+	local flags = band(cpu.flags, bnot(0x0045))
+	if band(result, C0) ~= 0 then
+		flags = bor(flags, 0x0001)
+	end
+	if band(result, C2) ~= 0 then
+		flags = bor(flags, 0x0004)
+	end
+	if band(result, C3) ~= 0 then
+		flags = bor(flags, 0x0040)
+	end
+	cpu.flags = flags
+end
+
+local function fxch(self: Fpu, _cpu: any, e: any)
+	const p = self.top
+	const q = band(p + e.rm, 7)
+	const rSign, rExp, rHi, rLo, tags = self.rSign, self.rExp, self.rHi, self.rLo, self.tags
+	if tags[p] == TAG_EMPTY or tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		if blocked then
+			return
+		end
+		if tags[p] == TAG_EMPTY then
+			setPhysical(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+		end
+		if tags[q] == TAG_EMPTY then
+			setPhysical(self, q, 1, NAN_EXP, NAN_TOP_HI, 0)
+		end
+	else
+		self.status = band(self.status, NOT_C1)
+	end
+	rSign[p], rSign[q] = rSign[q], rSign[p]
+	rExp[p], rExp[q] = rExp[q], rExp[p]
+	rHi[p], rHi[q] = rHi[q], rHi[p]
+	rLo[p], rLo[q] = rLo[q], rLo[p]
+	tags[p], tags[q] = tags[q], tags[p]
+end
+
+local function storeRegister(self: Fpu, index: number)
+	const p = self.top
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, band(p + index, 7), 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	self.status = band(self.status, NOT_C1)
+	setPhysical(self, band(p + index, 7), self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+end
+
+local function fxam(self: Fpu)
+	const p = self.top
+	const e, hi, lo = self.rExp[p], self.rHi[p], self.rLo[p]
+	-- C1 is the sign of whatever the register holds, even when it is empty
+	local cond = if self.rSign[p] == 1 then C1 else 0
+	if self.tags[p] == TAG_EMPTY then
+		cond = bor(cond, C3, C0)
+	else
+		const k = classOf(e, hi, lo)
+		if k == QNAN or k == SNAN then
+			cond = bor(cond, C0)
+		elseif k == INFINITY then
+			cond = bor(cond, C2, C0)
+		elseif k == ZERO then
+			cond = bor(cond, C3)
+		elseif k == FINITE then
+			cond = bor(cond, if e == 0 then bor(C3, C2) else C2)
+		end
+	end
+	self.status = bor(band(self.status, NOT_COND), cond)
+end
+
+-- Underflow check for ST0. When it fails the masked response (the indefinite
+-- NaN in ST0) has been delivered.
+local function needTop(self: Fpu): boolean
+	const p = self.top
+	self.status = band(self.status, NOT_C1)
+	if self.tags[p] ~= TAG_EMPTY then
+		return true
+	end
+	stackUnderflow(self)
+	deliver(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+	return false
+end
+
+-- A NaN or unsupported ST0: deliver its propagated form and report true.
+local function nanTop(self: Fpu, k: number): boolean
+	if k < QNAN then
+		return false
+	end
+	const p = self.top
+	const s, e, hi, lo =
+		propagateNan(self, k, self.rSign[p], self.rHi[p], self.rLo[p], ZERO, 0, 0, 0)
+	deliver(self, p, s, e, hi, lo)
+	return true
+end
+
+local function fsqrt(self: Fpu)
+	if not needTop(self) then
+		return
+	end
+	const p = self.top
+	const k = classOf(self.rExp[p], self.rHi[p], self.rLo[p])
+	if nanTop(self, k) or k == ZERO then
+		return
+	end
+	if self.rSign[p] == 1 then
+		const s, e, hi, lo = indefinite(self)
+		deliver(self, p, s, e, hi, lo)
+		return
+	end
+	if k == INFINITY then
+		return
+	end
+	if self.rExp[p] == 0 then
+		raise(self, DE)
+		if blocked then
+			return
+		end
+	end
+	const biased, Mhi, Mlo = normalize(self.rExp[p], self.rHi[p], self.rLo[p])
+	const E = biased - BIAS
 	const pp = (E - 63) % 2
 	-- radicand N = M * 2^pp * 2^64 (129 bits for pp=1, 128 for pp=0); the
 	-- digit recurrence yields Q with the root scaled to a whole power of two
@@ -1099,1073 +1650,682 @@ local function sqrtEngine(
 		b4 = math.floor(b4 / 4)
 	end
 	-- root Q = (q4..q0); remainder (r4..r0)
-	local g, st
-	local Rnz = if r4 ~= 0 or r3 ~= 0 or r2 ~= 0 or r1 ~= 0 or r0 ~= 0 then true else false
+	const inexact = r4 ~= 0 or r3 ~= 0 or r2 ~= 0 or r1 ~= 0 or r0 ~= 0
+	local e, hi, lo, x
 	if pp == 0 then
-		-- Q < 2^64: fraction = sqrt(N) - Q; guard iff remainder > Q
-		local gt: boolean
-		if r2 ~= 0 then
-			gt = true
-		elseif r1 ~= q1 then
-			gt = r1 > q1
-		else
-			gt = r0 > q0
-		end
-		g = if gt then 1 else 0
-		st = if Rnz then 1 else 0
-		local base = math.floor((E - 63) / 2) + 31
-		return pack(self, 0, base, q1, q0, g, st, prec, MIN_EXP, MAX_EXP, 63)
-	end
-	-- pp == 1: Q is 65 bits; M = floor(Q / 2) with the dropped bit as guard
-	g = q0 % 2
-	st = if Rnz then 1 else 0
-	local mlo = math.floor(q0 / 2) + (q1 % 2) * 2 ^ 31
-	local mhi = (math.floor(q1 / 2) + (q2 % 2) * 2 ^ 31) % TWO32
-	const base = math.floor((E - 64) / 2) + 32
-	return pack(self, 0, base, mhi, mlo % TWO32, g, st, prec, MIN_EXP, MAX_EXP, 63)
-end
-
----------------------------------------------------------------------
--- scale / extract / round-to-integer / compare / prem
----------------------------------------------------------------------
-
-local function scaleEngine(
-	self: Fpu,
-	sa: number,
-	ea: number,
-	ha: number,
-	la: number,
-	sb: number,
-	eb: number,
-	hb: number,
-	lb: number
-): (number, number, number, number)
-	const ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	const kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	denormalOperand(self, ea, ha, la)
-	if ka >= 3 or kb >= 3 then
-		return propagateNan(self, ka, sa2, Mha, Mla, kb, sb2, Mhb, Mlb)
-	end
-	const prec = precision(self)
-	if kb == 2 then
-		invalid(self)
-		return 1, NAN_EXP, NAN_TOP_HI, 0
-	end
-	if ka == 2 then
-		return sa2, NAN_EXP, INF_HI, 0
-	end
-	if ka == 1 then
-		return sa2, 0, 0, 0
-	end
-	local n: number
-	if kb == 1 then
-		n = 0
-	elseif Eb >= 63 then
-		-- magnitude at least 2^33: always saturates
-		n = 2 ^ 62
+		-- Q < 2^64: the fraction is at least one half iff the remainder > Q
+		const above = r2 ~= 0 or r1 > q1 or (r1 == q1 and r0 > q0)
+		e = floor((E - 63) / 2) + 31
+		hi, lo, x = q1, q0, if above then HALF else 0
 	else
-		-- floor((Mhb*2^32 + Mlb) / 2^(63 - Eb)), exact in limbs
-		local k = 63 - Eb
-		if k <= 32 then
-			n = Mhb * 2 ^ (32 - k) + math.floor(Mlb / 2 ^ k)
-		else
-			-- Mlb/2^k < 1 cannot carry into the quotient: floor(M/2^k) = floor(Mhb/2^(k-32))
-			n = math.floor(Mhb / 2 ^ (k - 32))
-		end
+		-- Q is 65 bits: the dropped bit is the guard
+		e = floor((E - 64) / 2) + 32
+		hi = bor(rshift(q1, 1), lshift(q2, 31))
+		lo = bor(rshift(q0, 1), lshift(q1, 31))
+		x = lshift(q0, 31)
 	end
-	if sb2 == 1 then
-		n = -n
+	if inexact then
+		x = bor(x, 1)
 	end
-	if n > 2 ^ 62 then
-		n = 2 ^ 62
-	elseif n < -(2 ^ 62) then
-		n = -(2 ^ 62)
-	end
-	return pack(self, sa2, Ea + n, Mha, Mla, 0, 0, prec, MIN_EXP, MAX_EXP, 63)
+	const rs, re, rhi, rlo = roundPack(self, 0, e + BIAS, hi, lo, x)
+	setPhysical(self, p, rs, re, rhi, rlo)
 end
 
--- returns significand (s, eb, hi, lo) then exponent (s, eb, hi, lo)
-local function xtractEngine(
-	self: Fpu,
-	s: number,
-	e: number,
-	hi: number,
-	lo: number
-): (number, number, number, number, number, number, number, number)
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		invalid(self)
-		return 1, NAN_EXP, NAN_TOP_HI, 0, 1, NAN_EXP, NAN_TOP_HI, 0
-	end
-	if kind == 2 then
-		return s2, NAN_EXP, INF_HI, 0, s2, NAN_EXP, INF_HI, 0
-	end
-	if kind == 1 then
-		return s2, 0, 0, 0, s2, NAN_EXP, INF_HI, 0
-	end
-	denormalOperand(self, e, hi, lo)
-	-- exponent as a real number: |E| encoded with a 64-bit mantissa
-	local mag = math.abs(E)
-	local expSe = if E < 0 then 1 else 0
-	if mag == 0 then
-		return s2, 0x3FFF, Mhi, Mlo, expSe, 0, 0, 0
-	end
-	local bl = 32 - clz32(mag)
-	return s2, 0x3FFF, Mhi, Mlo, expSe, 16382 + bl, mag * 2 ^ (32 - bl) % TWO32, 0
-end
-
-local function roundIntEngine(
-	self: Fpu,
-	s: number,
-	e: number,
-	hi: number,
-	lo: number
-): (number, number, number, number)
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		return propagateNan(self, kind, s2, Mhi, Mlo, 0, 0, 0, 0)
-	end
-	if kind == 2 then
-		return s2, NAN_EXP, INF_HI, 0
-	end
-	if kind == 1 then
-		return s2, 0, 0, 0
-	end
-	denormalOperand(self, e, hi, lo)
-	if E >= 63 then
-		return s2, E + 16383, Mhi, Mlo
-	end
-	const nhi, nlo, g, st = shr64gs(Mhi, Mlo, 63 - E, 0)
-	const incr = roundIncr(self, s2, nlo, g, st)
-	setRoundC1(self, incr)
-	local uhi, ulo = nhi, nlo
-	if incr ~= 0 then
-		uhi, ulo = addOne(uhi, ulo)
-	end
-	if g ~= 0 or st ~= 0 then
-		raiseException(self, PE)
-	end
-	if uhi == 0 and ulo == 0 then
-		return s2, 0, 0, 0
-	end
-	const n = clz64(uhi, ulo)
-	local fhi, flo = shl64(uhi, ulo, n)
-	return s2, 16383 + 63 - n, fhi, flo
-end
-
--- relation: 0 greater, 1 less, 2 equal, 3 unordered
-local function compareEngine(
-	self: Fpu,
-	quiet: boolean,
-	sa: number,
-	ea: number,
-	ha: number,
-	la: number,
-	sb: number,
-	eb: number,
-	hb: number,
-	lb: number
-): number
-	const ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	const kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	if ka >= 3 or kb >= 3 then
-		if not quiet or ka == 4 or kb == 4 then
-			invalid(self)
-		end
-		setCondition(self, true, false, true, true)
-		return 3
-	end
-	local rel: number
-	if ka == 1 and kb ~= 1 then
-		rel = if sb2 == 0 then 1 else 0
-	elseif kb == 1 and ka ~= 1 then
-		rel = if sa2 == 0 then 0 else 1
-	elseif ka == 2 or kb == 2 then
-		if ka == 2 and kb == 2 then
-			rel = if sa2 == sb2 then 2 else if sa2 == 0 then 0 else 1
-		elseif ka == 2 then
-			rel = if sa2 == 0 then 0 else 1
-		else
-			rel = if sb2 ~= 0 then 0 else 1
-		end
-	elseif ka ~= 1 and kb ~= 1 and sa2 ~= sb2 then
-		rel = if sb2 ~= 0 then 0 else 1
-	elseif Ea ~= Eb then
-		rel = if Ea > Eb then 0 else 1
-	elseif Mha ~= Mhb then
-		rel = if Mha > Mhb then 0 else 1
-	elseif Mla ~= Mlb then
-		rel = if Mla > Mlb then 0 else 1
-	else
-		rel = 2
-	end
-	setCondition(self, rel == 1, false, false, rel == 2)
-	return rel
-end
-
-local function premEngine(
-	self: Fpu,
-	nearest: boolean,
-	sa: number,
-	ea: number,
-	ha: number,
-	la: number,
-	sb: number,
-	eb: number,
-	hb: number,
-	lb: number
-): (number, number, number, number)
-	local ka, sa2, Ea, Mha, Mla = classify(sa, ea, ha, la)
-	const kb, sb2, Eb, Mhb, Mlb = classify(sb, eb, hb, lb)
-	denormalOperand(self, ea, ha, la)
-	denormalOperand(self, eb, hb, lb)
-	if ka >= 3 or kb >= 3 then
-		local r1, r2v, r3v, r4v = propagateNan(self, ka, sa2, Mha, Mla, kb, sb2, Mhb, Mlb)
-		setCondition(self, false, false, false, false)
-		return r1, r2v, r3v, r4v
-	end
-	setCondition(self, false, false, false, false)
-	if ka == 2 or kb == 1 then
-		invalid(self)
-		return 1, NAN_EXP, NAN_TOP_HI, 0
-	end
-	if ka == 1 then
-		return sa2, 0, 0, 0
-	end
-	if kb == 2 then
-		return sa2, ea, ha, la
-	end
-	local sign = sa2
-	local D = Ea - Eb
-	while D >= 64 do
-		local r2, rh, rl = 0, Mha, Mla
-		for _ = 1, 32 do
-			r2 = math.floor(rh / 2 ^ 31)
-			rh = (rh * 2 + math.floor(rl / 2 ^ 31)) % TWO32
-			rl = rl * 2 % TWO32
-			if r2 == 1 or rh > Mhb or (rh == Mhb and rl >= Mlb) then
-				local d0 = rl - Mlb
-				if d0 < 0 then
-					d0 += TWO32
-				end
-				const b1 = if rl < Mlb then 1 else 0
-				local d1 = rh - Mhb - b1
-				if d1 < 0 then
-					d1 += TWO32
-				end
-				rh, rl = d1, d0
-			end
-		end
-		local bl = 64 - clz64(rh, rl)
-		Mha, Mla = shl64(rh, rl, 64 - bl)
-		Ea = Eb + D - 32 + bl - 64
-		D = Ea - Eb
-	end
-	local qmod = 0
-	if D >= 0 then
-		-- 65-bit restoring division: r2 holds R's bit 64 across the shift
-		local r2, rh, rl = 0, 0, 0
-		for t = 0, 63 + D do
-			local bit: number
-			if t < 32 then
-				bit = math.floor(Mha / 2 ^ (31 - t)) % 2
-			elseif t < 64 then
-				bit = math.floor(Mla / 2 ^ (63 - t)) % 2
-			else
-				bit = 0
-			end
-			r2 = math.floor(rh / 2 ^ 31)
-			rh = (rh * 2 + math.floor(rl / 2 ^ 31)) % TWO32
-			rl = (rl * 2 + bit) % TWO32
-			if r2 == 1 or rh > Mhb or (rh == Mhb and rl >= Mlb) then
-				local d0 = rl - Mlb
-				if d0 < 0 then
-					d0 += TWO32
-				end
-				const b1 = if rl < Mlb then 1 else 0
-				local d1 = rh - Mhb - b1
-				if d1 < 0 then
-					d1 += TWO32
-				end
-				rh, rl = d1, d0
-				qmod = (qmod * 2 + 1) % 8
-			else
-				qmod = qmod * 2 % 8
-			end
-		end
-		local rounded = false
-		if nearest then
-			const carry = math.floor(rh / 2 ^ 31)
-			const tl = rl * 2 % TWO32
-			const th = (rh * 2 + math.floor(rl / 2 ^ 31)) % TWO32
-			if carry == 1 or th > Mhb or (th == Mhb and tl >= Mlb) then
-				if not (carry == 0 and th == Mhb and tl == Mlb and qmod % 2 == 0) then
-					rounded = true
-				end
-			end
-		end
-		local E, hi, lo
-		if rounded then
-			qmod = (qmod + 1) % 8
-			sign = bxor(sa2, 1)
-			local d0 = Mlb - rl
-			if d0 < 0 then
-				d0 += TWO32
-			end
-			local d1 = Mhb - rh
-			if d1 < 0 then
-				d1 += TWO32
-			end
-			local n = clz64(d1, d0)
-			hi, lo = shl64(d1, d0, n)
-			E = Eb - n
-		elseif rh == 0 and rl == 0 then
-			setCondition(
-				self,
-				math.floor(qmod / 4) % 2 == 1,
-				qmod % 2 == 1,
-				false,
-				math.floor(qmod / 2) % 2 == 1
-			)
-			return sa2, 0, 0, 0
-		else
-			local n = clz64(rh, rl)
-			hi, lo = shl64(rh, rl, n)
-			E = Eb - n
-		end
-		local r1, r2v, r3v, r4v = pack(self, sign, E, hi, lo, 0, 0, 64, MIN_EXP, MAX_EXP, 63)
-		setCondition(
-			self,
-			math.floor(qmod / 4) % 2 == 1,
-			qmod % 2 == 1,
-			false,
-			math.floor(qmod / 2) % 2 == 1
-		)
-		return r1, r2v, r3v, r4v
-	end
-	-- D less than zero: quotient 0 (or 1 when FPREM1 rounds up).
-	-- Q = 1 iff ST0 >= ST1/2, i.e. the (Ea, Ma) pair dominates (Eb - 1, Mb).
-	local q1 = nearest
-		and (Ea > Eb - 1 or (Ea == Eb - 1 and (Mha > Mhb or (Mha == Mhb and Mla >= Mlb))))
-	local r1, r2v, r3v, r4v
-	if not q1 then
-		r1, r2v, r3v, r4v = pack(self, sa2, Ea, Mha, Mla, 0, 0, 64, MIN_EXP, MAX_EXP, 63)
-	else
-		local _, E, hi, lo, g, st = subMag(Eb, Mhb, Mlb, Ea, Mha, Mla)
-		r1, r2v, r3v, r4v = pack(self, bxor(sa2, 1), E, hi, lo, g, st, 64, MIN_EXP, MAX_EXP, 63)
-	end
-	setCondition(self, false, q1, false, false)
-	return r1, r2v, r3v, r4v
-end
-
----------------------------------------------------------------------
--- double conversion (exact widening and nearest narrowing)
----------------------------------------------------------------------
-
-local function fromDouble(d: number): (number, number, number, number)
-	buffer.writef64(cvt, 0, d)
-	const lo = buffer.readu32(cvt, 0)
-	const hi = buffer.readu32(cvt, 4)
-	const s = math.floor(hi / 2 ^ 31)
-	const e11 = math.floor(hi / 2 ^ 20) % 0x800
-	const m52 = hi % 2 ^ 20
-	if e11 == 0x7FF then
-		if m52 == 0 and lo == 0 then
-			return s, NAN_EXP, INF_HI, 0
-		end
-		return s, NAN_EXP, NAN_TOP_HI, 0
-	end
-	if e11 == 0 then
-		if m52 == 0 and lo == 0 then
-			return s, 0, 0, 0
-		end
-		-- 64-bit mantissa (m52:lo) scaled by 2^11, assembled in exact limbs
-		local mhi = m52 * 2 ^ 11 + math.floor(lo / 2 ^ 21)
-		local mlo = (lo % 2 ^ 21) * 2 ^ 11
-		local n = clz64(mhi, mlo)
-		local fhi, flo = shl64(mhi, mlo, n)
-		return s, 16383 - 1022 - n, fhi, flo
-	end
-	const carry = math.floor(lo / 2 ^ 21)
-	return s, e11 - 1023 + 16383, (INF_HI + m52 * 2 ^ 11 + carry) % TWO32, lo * 2 ^ 11 % TWO32
-end
-
--- narrow to a double with round-to-nearest (ignoring the control word's RC)
-local function toDoubleNearest(self: Fpu, s: number, e: number, hi: number, lo: number): number
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		return 0 / 0
-	end
-	if kind == 2 then
-		return if s2 == 1 then -math.huge else math.huge
-	end
-	if kind == 1 then
-		return if s2 == 1 then -0.0 else 0.0
-	end
-	const saved = self.control
-	self.control = band(saved, bit32.bnot(0x0C00))
-	const savedStatus = self.status
-	const rs, reb, rhi, rlo = pack(self, s2, E, Mhi, Mlo, 0, 0, 53, -1022, 1023, 52)
-	self.control = saved
-	self.status = savedStatus
-	if reb == NAN_EXP then
-		return if rs == 1 then -math.huge else math.huge
-	end
-	if reb == 0 then
-		if rhi == 0 and rlo == 0 then
-			return if rs == 1 then -0.0 else 0.0
-		end
-		buffer.writeu32(cvt, 0, rlo)
-		buffer.writeu32(cvt, 4, rs * 2 ^ 31)
-	else
-		buffer.writeu32(cvt, 0, rlo)
-		buffer.writeu32(cvt, 4, rs * 2 ^ 31 + (reb - 16383 - 11 + 1023) * 2 ^ 20 + rhi % 2 ^ 20)
-	end
-	return buffer.readf64(cvt, 0)
-end
-
--- returns the two u32 halves of the f64 bit pattern
-local function f64BitsFrom(
-	s: number,
-	eb: number,
-	hi: number,
-	lo: number,
-	eScale: number
-): (number, number)
-	if eb == NAN_EXP then
-		return s * 2 ^ 31 + 0x7FF00000, 0
-	end
-	if eb == 0 then
-		if hi == 0 and lo == 0 then
-			return s * 2 ^ 31, 0
-		end
-		return s * 2 ^ 31, lo
-	end
-	return s * 2 ^ 31 + (eb - 16383 - eScale + 1023) * 2 ^ 20 + hi % 2 ^ 20, lo
-end
-
-local function f32BitsFrom(s: number, eb: number, hi: number, lo: number, eScale: number): number
-	if eb == NAN_EXP then
-		return s * 2 ^ 31 + 0x7F800000
-	end
-	if eb == 0 then
-		if hi == 0 and lo == 0 then
-			return s * 2 ^ 31
-		end
-		return s * 2 ^ 31 + lo
-	end
-	return s * 2 ^ 31 + (eb - 16383 - eScale + 127) * 2 ^ 23 + lo % 2 ^ 23
-end
-
-local function storeF64(self: Fpu, s: number, e: number, hi: number, lo: number): (number, number)
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		return s2 * 2 ^ 31 + 0x7FF80000, 0
-	end
-	if kind == 2 then
-		return s2 * 2 ^ 31 + 0x7FF00000, 0
-	end
-	if kind == 1 then
-		return s2 * 2 ^ 31, 0
-	end
-	const savedStatus = self.status
-	const rs, reb, rhi, rlo = pack(self, s2, E, Mhi, Mlo, 0, 0, 53, -1022, 1023, 52)
-	-- narrowing stores report PE plus the rounding direction (C1)
-	self.status = bor(band(savedStatus, bit32.bnot(bor(PE, C1))), band(self.status, bor(PE, C1)))
-	return f64BitsFrom(rs, reb, rhi, rlo, 11)
-end
-
-local function storeF32(self: Fpu, s: number, e: number, hi: number, lo: number): number
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 3 then
-		return s2 * 2 ^ 31 + 0x7FC00000
-	end
-	if kind == 2 then
-		return s2 * 2 ^ 31 + 0x7F800000
-	end
-	if kind == 1 then
-		return s2 * 2 ^ 31
-	end
-	const savedStatus = self.status
-	const rs, reb, rhi, rlo = pack(self, s2, E, Mhi, Mlo, 0, 0, 24, -126, 127, 23)
-	-- narrowing stores report PE plus the rounding direction (C1)
-	self.status = bor(band(savedStatus, bit32.bnot(bor(PE, C1))), band(self.status, bor(PE, C1)))
-	return f32BitsFrom(rs, reb, rhi, rlo, 40)
-end
-
--- convert to a 64-bit integer with control-word rounding; returns
--- (uhi, ulo, overflow)
-local function toInt64(
-	self: Fpu,
-	s: number,
-	e: number,
-	hi: number,
-	lo: number,
-	limitBits: number
-): (number, number, boolean)
-	const kind, s2, E, Mhi, Mlo = classify(s, e, hi, lo)
-	if kind >= 2 then
-		invalid(self)
-		return 0x80000000, 0, true
-	end
-	local uhi, ulo
-	local inexact = false
-	if E >= 63 then
-		if E > 63 then
-			return 0x80000000, 0, true
-		end
-		uhi, ulo = Mhi, Mlo
-	else
-		local nhi, nlo, g, st = shr64gs(Mhi, Mlo, 63 - E, 0)
-		uhi, ulo = nhi, nlo
-		inexact = g ~= 0 or st ~= 0
-		const incr = roundIncr(self, s2, nlo, g, st)
-		setRoundC1(self, incr)
-		if incr ~= 0 then
-			uhi, ulo = addOne(uhi, ulo)
-			if uhi >= TWO32 then
-				return 0x80000000, 0, true
-			end
-		end
-		if inexact then
-			raiseException(self, PE)
-		end
-	end
-	-- range check in limbs: limit = 2^limitBits
-	local limH = math.floor(2 ^ limitBits / TWO32) % TWO32
-	local limL = 2 ^ limitBits % TWO32
-	local above: boolean
-	if uhi ~= limH then
-		above = uhi > limH
-	else
-		above = ulo > limL
-	end
-	if s2 == 1 then
-		if above then
-			return 0x80000000, 0, true
-		end
-	else
-		if above or (uhi == limH and ulo == limL) then
-			return 0x80000000, 0, true
-		end
-	end
-	return uhi, ulo, false
-end
-
-local function fromInt64(hi: number, lo: number, neg: boolean): (number, number, number, number)
-	if hi == 0 and lo == 0 then
-		return if neg then 1 else 0, 0, 0, 0
-	end
-	const bl = 64 - clz64(hi, lo)
-	local mhi, mlo = shl64(hi, lo, 64 - bl)
-	return if neg then 1 else 0, 16383 + bl - 1, mhi, mlo
-end
-
-local function fromInt(v: number): (number, number, number, number)
-	local neg = v < 0
-	if neg then
-		v = -v
-	end
-	return fromInt64(math.floor(v / TWO32) % TWO32, v % TWO32, neg)
-end
-
----------------------------------------------------------------------
--- memory operands
----------------------------------------------------------------------
-
-local function memoryAddress(cpu: any, e: any, size: number): number
-	return cpu:linear(e.seg or "ds", e.off or 0, size)
-end
-
-local function readM32(cpu: any, e: any): number
-	buffer.writeu32(cvt, 0, cpu:read32(memoryAddress(cpu, e, 4)))
-	return buffer.readf32(cvt, 0)
-end
-
-local function readM64(cpu: any, e: any): number
-	buffer.writeu32(cvt, 0, cpu:read32(memoryAddress(cpu, e, 8)))
-	buffer.writeu32(cvt, 4, cpu:read32(memoryAddress(cpu, e, 8) + 4))
-	return buffer.readf64(cvt, 0)
-end
-
-local function readM80At(cpu: any, address: number): (number, number, number, number)
-	const lo = cpu:read32(address)
-	const hi = cpu:read32(address + 4)
-	const se = cpu:read16(address + 8)
-	return math.floor(se / 2 ^ 15), band(se, 0x7FFF), hi, lo
-end
-
-local function writeM80At(cpu: any, address: number, s: number, exp: number, hi: number, lo: number)
-	cpu:write32(address, lo)
-	cpu:write32(address + 4, hi)
-	cpu:write16(address + 8, bor(band(exp, 0x7FFF), lshift(band(s, 1), 15)))
-end
-
-local function readM80(cpu: any, e: any): (number, number, number, number)
-	return readM80At(cpu, memoryAddress(cpu, e, 10))
-end
-
-local function writeM80(cpu: any, e: any, s: number, exp: number, hi: number, lo: number)
-	writeM80At(cpu, memoryAddress(cpu, e, 10), s, exp, hi, lo)
-end
-
-local function addI(h1: number, l1: number, h2: number, l2: number): (number, number)
-	local l = l1 + l2
-	local carry = math.floor(l / TWO32)
-	local h = h1 + h2 + carry
-	return h % TWO32, l % TWO32
-end
-
-local function shlI(h: number, l: number, n: number): (number, number)
-	if n == 0 then
-		return h, l
-	end
-	if n >= 32 then
-		return l * 2 ^ (n - 32) % TWO32, 0
-	end
-	local div = 2 ^ n
-	return (h * div + math.floor(l / 2 ^ (32 - n))) % TWO32, l * div % TWO32
-end
-
-local function readBcd(cpu: any, e: any): (number, number)
-	const address = memoryAddress(cpu, e, 10)
-	local h, l = 0, 0
-	for index = 8, 0, -1 do
-		const byte = cpu:read8(address + index)
-		const d = rshift(byte, 4) * 10 + band(byte, 0x0F)
-		-- value = value * 100 + d, via (v*16 + v*8 + v) * 4 + d? use v*96 + v*4
-		local a1, a0 = shlI(h, l, 5) -- 32
-		local b1, b0 = shlI(h, l, 6) -- 64
-		local c1, c0 = shlI(h, l, 2) -- 4
-		local t1, t0 = addI(a1, a0, b1, b0) -- 96
-		local m1, m0 = addI(t1, t0, c1, c0) -- 100
-		h, l = addI(m1, m0, 0, d)
-	end
-	if band(cpu:read8(address + 9), 0x80) ~= 0 then
-		h = bxor(h, 0x80000000)
-	end
-	return h, l
-end
-
----------------------------------------------------------------------
--- instruction implementations
----------------------------------------------------------------------
-
-local function doFld(self: Fpu, s: number, e: number, hi: number, lo: number)
-	push(self, s, e, hi, lo)
-end
-
-local function doFstNarrow(self: Fpu, cpu: any, e: any, is32: boolean, popAfter: boolean)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const s, exp, hi, lo = getStPacked(self, 0)
-	const address = memoryAddress(cpu, e, if is32 then 4 else 8)
-	if is32 then
-		cpu:write32(address, storeF32(self, s, exp, hi, lo))
-	else
-		local bh, bl = storeF64(self, s, exp, hi, lo)
-		cpu:write32(address, bl)
-		cpu:write32(address + 4, bh)
-	end
-	if popAfter then
-		pop(self)
-	end
-end
-
-local function doFcom(
-	self: Fpu,
-	quiet: boolean,
-	s: number,
-	e: number,
-	hi: number,
-	lo: number,
-	popAfter: boolean
-)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const sa, ea, ha, la = getStPacked(self, 0)
-	compareEngine(self, quiet, sa, ea, ha, la, s, e, hi, lo)
-	if popAfter then
-		pop(self)
-	end
-end
-
-local function fcomRegister(self: Fpu, index: number, popAfter: boolean, quiet: boolean)
-	if not ensureStack(self, 1) or stackTag(self, index) == TAG_EMPTY then
-		stackFault(self)
-		return
-	end
-	const sa, ea, ha, la = getStPacked(self, 0)
-	const sb, eb, hb, lb = getStPacked(self, index)
-	compareEngine(self, quiet, sa, ea, ha, la, sb, eb, hb, lb)
-	if popAfter then
-		pop(self)
-	end
-end
-
-local function fxch(self: Fpu, index: number)
-	if index == 0 then
-		return
-	end
-	if stackTag(self, 0) == TAG_EMPTY or stackTag(self, index) == TAG_EMPTY then
-		stackFault(self)
-		return
-	end
-	const p0 = (self.top + 0) % 8
-	const p1 = (self.top + index) % 8
-	self.rSign[p0], self.rSign[p1] = self.rSign[p1], self.rSign[p0]
-	self.rExp[p0], self.rExp[p1] = self.rExp[p1], self.rExp[p0]
-	self.rHi[p0], self.rHi[p1] = self.rHi[p1], self.rHi[p0]
-	self.rLo[p0], self.rLo[p1] = self.rLo[p1], self.rLo[p0]
-	local tag = self.tags[p0]
-	self.tags[p0], self.tags[p1] = self.tags[p1], tag
-end
-
--- computes (first OP second) where first = ST0 and second = ST(index) unless
--- reverse swaps them; the result lands in ST(targetIndex), then pops on demand
-local function topArithmetic(
-	self: Fpu,
-	index: number,
-	op: number,
-	reverse: boolean,
-	targetIndex: number,
-	popAfter: boolean
-)
-	if not ensureStack(self, 1) then
-		return
-	end
-	if index ~= 0 and stackTag(self, index) == TAG_EMPTY then
-		stackFault(self)
-		return
-	end
-	local a0, a1, a2, a3 = getStPacked(self, 0)
-	local b0, b1, b2, b3 = getStPacked(self, index)
-	if reverse then
-		a0, a1, a2, a3, b0, b1, b2, b3 = b0, b1, b2, b3, a0, a1, a2, a3
-	end
-	local r1, r2v, r3v, r4v
-	if op == 0 then
-		r1, r2v, r3v, r4v = addEngine(self, false, a0, a1, a2, a3, b0, b1, b2, b3)
-	elseif op == 1 then
-		r1, r2v, r3v, r4v = addEngine(self, true, a0, a1, a2, a3, b0, b1, b2, b3)
-	elseif op == 2 then
-		r1, r2v, r3v, r4v = mulEngine(self, a0, a1, a2, a3, b0, b1, b2, b3)
-	else
-		r1, r2v, r3v, r4v = divEngine(self, a0, a1, a2, a3, b0, b1, b2, b3)
-	end
-	setStPacked(self, targetIndex, r1, r2v, r3v, r4v)
-	if popAfter then
-		pop(self)
-	end
-end
-
-local function binaryTopConstant(
-	self: Fpu,
-	op: number,
-	cs: number,
-	ce: number,
-	ch: number,
-	cl: number,
-	reverse: boolean
-)
-	if not ensureStack(self, 1) then
-		return
-	end
-	local a0, a1, a2, a3 = getStPacked(self, 0)
-	if reverse then
-		local t0, t1, t2, t3 = a0, a1, a2, a3
-		a0, a1, a2, a3 = cs, ce, ch, cl
-		cs, ce, ch, cl = t0, t1, t2, t3
-	end
-	local r1, r2v, r3v, r4v
-	if op == 0 then
-		r1, r2v, r3v, r4v = addEngine(self, false, cs, ce, ch, cl, a0, a1, a2, a3)
-	elseif op == 1 then
-		r1, r2v, r3v, r4v = addEngine(self, true, cs, ce, ch, cl, a0, a1, a2, a3)
-	elseif op == 2 then
-		r1, r2v, r3v, r4v = mulEngine(self, cs, ce, ch, cl, a0, a1, a2, a3)
-	else
-		r1, r2v, r3v, r4v = divEngine(self, cs, ce, ch, cl, a0, a1, a2, a3)
-	end
-	setStPacked(self, 0, r1, r2v, r3v, r4v)
-end
-
-local function ftst(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const sa, ea, ha, la = getStPacked(self, 0)
-	compareEngine(self, false, sa, ea, ha, la, 0, 0, 0, 0)
-end
-
-local function fxam(self: Fpu)
-	const tag = stackTag(self, 0)
-	if tag == TAG_EMPTY then
-		setCondition(self, true, false, false, true)
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const negative = s == 1
-	if e == NAN_EXP then
-		if hi == INF_HI and lo == 0 then
-			setCondition(self, true, negative, true, false) -- infinity
-		else
-			setCondition(self, true, negative, false, false) -- nan
-		end
-	elseif e == 0 then
-		if hi == 0 and lo == 0 then
-			setCondition(self, false, negative, false, true) -- zero
-		else
-			setCondition(self, false, negative, true, true) -- denormal
-		end
-	else
-		setCondition(self, false, negative, true, false) -- normal
-	end
-end
-
-local function f2xm1(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const kind = classify(s, e, hi, lo)
-	const value = toDoubleNearest(self, s, e, hi, lo)
-	if kind >= 2 or value < -1 or value > 1 then
-		invalid(self)
-		setStPacked(self, 0, 1, NAN_EXP, NAN_TOP_HI, 0)
-		return
-	end
-	if value == 0 then
-		return -- -0 stays -0
-	end
-	const ns, ne, nhi, nlo = fromDouble(2 ^ value - 1)
-	setStPacked(self, 0, ns, ne, nhi, nlo)
-end
-
-local function fyl2x(self: Fpu)
-	if not ensureStack(self, 2) then
-		return
-	end
-	const xs, xe, xhi, xlo = getStPacked(self, 0)
-	const ys, ye, yhi, ylo = getStPacked(self, 1)
-	const xkind = classify(xs, xe, xhi, xlo)
-	const ykind = classify(ys, ye, yhi, ylo)
-	if xkind >= 3 or ykind >= 3 or (xkind == 0 and xs == 1) then
-		invalid(self)
-		setStPacked(self, 1, 1, NAN_EXP, NAN_TOP_HI, 0)
-	else
-		if xkind == 1 then
-			raiseException(self, ZE)
-		end
-		const x = toDoubleNearest(self, xs, xe, xhi, xlo)
-		const y = toDoubleNearest(self, ys, ye, yhi, ylo)
-		const r = y * (math.log(x) / math.log(2))
-		const ns, ne, nhi, nlo = fromDouble(r)
-		setStPacked(self, 1, ns, ne, nhi, nlo)
-	end
-	pop(self)
-end
-
-local function fyl2xp1(self: Fpu)
-	if not ensureStack(self, 2) then
-		return
-	end
-	const xs, xe, xhi, xlo = getStPacked(self, 0)
-	const ys, ye, yhi, ylo = getStPacked(self, 1)
-	const xkind = classify(xs, xe, xhi, xlo)
-	const ykind = classify(ys, ye, yhi, ylo)
-	const x = toDoubleNearest(self, xs, xe, xhi, xlo)
-	if xkind >= 3 or ykind >= 3 or x <= -1 then
-		invalid(self)
-		setStPacked(self, 1, 1, NAN_EXP, NAN_TOP_HI, 0)
-	else
-		const y = toDoubleNearest(self, ys, ye, yhi, ylo)
-		const r = y * (math.log(1 + x) / math.log(2))
-		const ns, ne, nhi, nlo = fromDouble(r)
-		setStPacked(self, 1, ns, ne, nhi, nlo)
-	end
-	pop(self)
-end
-
-local function trigDomainCheck(self: Fpu): boolean
-	const s, e, hi, lo = getStPacked(self, 0)
-	const kind = classify(s, e, hi, lo)
-	if kind >= 2 then
-		invalid(self)
-		setStPacked(self, 0, 1, NAN_EXP, NAN_TOP_HI, 0)
-		return false
-	end
-	if kind == 0 and e - 16383 >= 63 then
-		-- argument too large for exact reduction
-		setCondition(self, false, false, true, false)
-		return false
-	end
-	return true
-end
-
-local function fsin(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	if not trigDomainCheck(self) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const value = toDoubleNearest(self, s, e, hi, lo)
-	if value == 0 then
-		return
-	end
-	const ns, ne, nhi, nlo = fromDouble(math.sin(value))
-	setStPacked(self, 0, ns, ne, nhi, nlo)
-end
-
-local function fcos(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	if not trigDomainCheck(self) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const value = toDoubleNearest(self, s, e, hi, lo)
-	if value == 0 then
-		setStPacked(self, 0, 0, 0x3FFF, 0x80000000, 0)
-		return
-	end
-	const ns, ne, nhi, nlo = fromDouble(math.cos(value))
-	setStPacked(self, 0, ns, ne, nhi, nlo)
-end
-
-local function fsincos(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	if not canPush(self) then
-		stackFault(self)
-		return
-	end
-	if not trigDomainCheck(self) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const value = toDoubleNearest(self, s, e, hi, lo)
-	if value == 0 then
-		setStPacked(self, 0, 0, 0x3FFF, 0x80000000, 0)
-		push(self, s, 0, 0, 0)
-		return
-	end
-	const ns, ne, nhi, nlo = fromDouble(math.sin(value))
-	const cs, ce, chi, clo = fromDouble(math.cos(value))
-	setStPacked(self, 0, cs, ce, chi, clo)
-	push(self, ns, ne, nhi, nlo)
-end
-
-local function fptan(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	if not canPush(self) then
-		stackFault(self)
-		return
-	end
-	if not trigDomainCheck(self) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const value = toDoubleNearest(self, s, e, hi, lo)
-	if value == 0 then
-		push(self, 0, 0x3FFF, 0x80000000, 0)
-		return
-	end
-	const ns, ne, nhi, nlo = fromDouble(math.tan(value))
-	setStPacked(self, 0, ns, ne, nhi, nlo)
-	push(self, 0, 0x3FFF, 0x80000000, 0)
-end
-
-local function fpatan(self: Fpu)
-	if not ensureStack(self, 2) then
-		return
-	end
-	const xs, xe, xhi, xlo = getStPacked(self, 0)
-	const ys, ye, yhi, ylo = getStPacked(self, 1)
-	const xkind = classify(xs, xe, xhi, xlo)
-	const ykind = classify(ys, ye, yhi, ylo)
-	if xkind >= 3 or ykind >= 3 then
-		invalid(self)
-		setStPacked(self, 1, 1, NAN_EXP, NAN_TOP_HI, 0)
-	else
-		const x = toDoubleNearest(self, xs, xe, xhi, xlo)
-		const y = toDoubleNearest(self, ys, ye, yhi, ylo)
-		const ns, ne, nhi, nlo = fromDouble(math.atan2(y, x))
-		setStPacked(self, 1, ns, ne, nhi, nlo)
-	end
-	pop(self)
-end
-
+-- FXTRACT: the exponent replaces ST0, then the significand is pushed, so ST0
+-- is the significand and ST1 the unbiased exponent
 local function fxtract(self: Fpu)
-	if not ensureStack(self, 1) then
+	const p = self.top
+	const q = band(p + 7, 7)
+	if self.tags[p] == TAG_EMPTY or self.tags[q] ~= TAG_EMPTY then
+		if self.tags[p] == TAG_EMPTY then
+			stackUnderflow(self)
+		else
+			stackOverflow(self)
+		end
+		if not blocked then
+			setPhysical(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+			setPhysical(self, q, 1, NAN_EXP, NAN_TOP_HI, 0)
+			setTop(self, q)
+		end
 		return
 	end
-	if not canPush(self) then
-		stackFault(self)
+	self.status = band(self.status, NOT_C1)
+	const s = self.rSign[p]
+	local e, hi, lo = self.rExp[p], self.rHi[p], self.rLo[p]
+	const k = classOf(e, hi, lo)
+	if nanTop(self, k) then
+		if not blocked then
+			push(self, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+		end
 		return
 	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const ss, se, sh, sl, es, ee, eh, el = xtractEngine(self, s, e, hi, lo)
-	setStPacked(self, 0, ss, se, sh, sl)
-	push(self, es, ee, eh, el)
+	if k == ZERO then
+		raise(self, ZE)
+		deliver(self, p, 1, NAN_EXP, HALF, 0)
+	elseif k == INFINITY then
+		setPhysical(self, p, 0, NAN_EXP, HALF, 0)
+	else
+		if e == 0 then
+			raise(self, DE)
+		end
+		e, hi, lo = normalize(e, hi, lo)
+		const es, ee, ehi, elo = fromI32(band(e - BIAS, 0xFFFFFFFF))
+		deliver(self, p, es, ee, ehi, elo)
+		e = BIAS
+	end
+	if not blocked then
+		push(self, s, e, hi, lo)
+	end
 end
 
 local function fscale(self: Fpu)
-	if not ensureStack(self, 2) then
+	const p = self.top
+	const q = band(p + 1, 7)
+	if not needTop(self) then
 		return
 	end
-	const a0, a1, a2, a3 = getStPacked(self, 0)
-	const b0, b1, b2, b3 = getStPacked(self, 1)
-	const r1, r2v, r3v, r4v = scaleEngine(self, b0, b1, b2, b3, a0, a1, a2, a3)
-	setStPacked(self, 0, r1, r2v, r3v, r4v)
+	if self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	const sa, sb = self.rSign[p], self.rSign[q]
+	local ea, ha, la = self.rExp[p], self.rHi[p], self.rLo[p]
+	local eb, hb, lb = self.rExp[q], self.rHi[q], self.rLo[q]
+	const ka, kb = classOf(ea, ha, la), classOf(eb, hb, lb)
+	if ka >= QNAN or kb >= QNAN then
+		const s, e, hi, lo = propagateNan(self, ka, sa, ha, la, kb, sb, hb, lb)
+		deliver(self, p, s, e, hi, lo)
+		return
+	end
+	if kb == INFINITY and ka == (if sb == 0 then ZERO else INFINITY) then
+		const s, e, hi, lo = indefinite(self) -- 0 * 2^inf, inf * 2^-inf
+		deliver(self, p, s, e, hi, lo)
+		return
+	end
+	if (ka == FINITE and ea == 0) or (kb == FINITE and eb == 0) then
+		raise(self, DE)
+	end
+	if blocked or ka ~= FINITE or kb == ZERO then
+		return
+	end
+	if kb == INFINITY then
+		setPhysical(self, p, sa, if sb == 0 then NAN_EXP else 0, if sb == 0 then HALF else 0, 0)
+		return
+	end
+	-- the scale truncates toward zero; anything past 2^16 saturates
+	const unbiased = eb - BIAS
+	local n = 0
+	if unbiased >= 16 then
+		n = 65536
+	elseif unbiased >= 0 then
+		n = rshift(hb, 31 - unbiased)
+	end
+	ea, ha, la = normalize(ea, ha, la)
+	const s, e, hi, lo = roundPack64(self, sa, if sb == 1 then ea - n else ea + n, ha, la)
+	setPhysical(self, p, s, e, hi, lo)
 end
 
 local function frndint(self: Fpu)
-	if not ensureStack(self, 1) then
+	if not needTop(self) then
 		return
 	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const r1, r2v, r3v, r4v = roundIntEngine(self, s, e, hi, lo)
-	setStPacked(self, 0, r1, r2v, r3v, r4v)
+	const p = self.top
+	const s = self.rSign[p]
+	const e, hi, lo = self.rExp[p], self.rHi[p], self.rLo[p]
+	const k = classOf(e, hi, lo)
+	if nanTop(self, k) or k ~= FINITE then
+		return
+	end
+	if e == 0 then
+		raise(self, DE)
+	end
+	if blocked or e >= BIAS + 63 then
+		return
+	end
+	local mhi, mlo, x = shiftRight(hi, lo, BIAS + 63 - e)
+	if x == 0 then
+		return
+	end
+	if roundsUp(self.control, s, mlo % 2 == 1, x) then
+		mlo += 1
+		if mlo == TWO32 then
+			mlo = 0
+			mhi += 1
+		end
+		raise(self, PE_C1)
+	else
+		raise(self, PE)
+	end
+	const rs, re, rhi, rlo = fromMagnitude(s, mhi, mlo)
+	setPhysical(self, p, rs, re, rhi, rlo)
 end
 
+-- FPREM (truncating) and FPREM1 (round to nearest even). Exponent gaps of 64
+-- or more take several passes, as on hardware: C2 stays set until the
+-- remainder is final, and only then do C0/C3/C1 hold quotient bits 2/1/0.
 local function fprem(self: Fpu, nearest: boolean)
-	if not ensureStack(self, 2) then
+	const p = self.top
+	const q = band(p + 1, 7)
+	self.status = band(self.status, bnot(C2))
+	if not needTop(self) then
 		return
 	end
-	const a0, a1, a2, a3 = getStPacked(self, 0)
-	const b0, b1, b2, b3 = getStPacked(self, 1)
-	const r1, r2v, r3v, r4v = premEngine(self, nearest, a0, a1, a2, a3, b0, b1, b2, b3)
-	setStPacked(self, 0, r1, r2v, r3v, r4v)
+	if self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	local s = self.rSign[p]
+	local ea, ha, la = self.rExp[p], self.rHi[p], self.rLo[p]
+	local eb, hb, lb = self.rExp[q], self.rHi[q], self.rLo[q]
+	const ka, kb = classOf(ea, ha, la), classOf(eb, hb, lb)
+	if ka >= QNAN or kb >= QNAN or ka == INFINITY or kb == ZERO then
+		local rs, re, rhi, rlo = 0, 0, 0, 0
+		if ka >= QNAN or kb >= QNAN then
+			rs, re, rhi, rlo = propagateNan(self, ka, s, ha, la, kb, self.rSign[q], hb, lb)
+		else
+			rs, re, rhi, rlo = indefinite(self)
+		end
+		deliver(self, p, rs, re, rhi, rlo)
+		return
+	end
+	if (ka == FINITE and ea == 0) or (kb == FINITE and eb == 0) then
+		raise(self, DE)
+	end
+	if blocked then
+		return
+	end
+	self.status = band(self.status, NOT_COND)
+	if ka == ZERO or kb == INFINITY then
+		return
+	end
+	ea, ha, la = normalize(ea, ha, la)
+	eb, hb, lb = normalize(eb, hb, lb)
+	local gap = ea - eb
+	local quotient = 0
+	local partial = false
+	if gap >= 0 then
+		local steps = gap
+		if gap >= 64 then
+			partial = true
+			steps = bor(band(gap, 31), 32)
+		end
+		if ha > hb or (ha == hb and la >= lb) then
+			quotient = 1
+			la -= lb
+			ha -= hb
+			if la < 0 then
+				la += TWO32
+				ha -= 1
+			end
+		end
+		gap -= steps
+		while steps > 0 do
+			const bits = math.min(steps, 21)
+			local digit
+			digit, ha, la = quotientDigit(ha, la, hb, lb, lshift(1, bits))
+			quotient = band(quotient * lshift(1, bits) + digit, 7)
+			steps -= bits
+		end
+		ea = eb + gap
+	end
+	if nearest and not partial and gap >= -1 then
+		if gap == -1 then
+			-- ST0 in [b/2, b): the quotient rounds to 1 above the half
+			if ha > hb or (ha == hb and la > lb) then
+				la = lb * 2 - la
+				ha = hb * 2 - ha
+				const carry = floor(la / TWO32)
+				la -= carry * TWO32
+				ha += carry
+				quotient = 1
+				s = 1 - s
+			end
+		else
+			const twice = la * 2
+			const thi = ha * 2 + (if twice >= TWO32 then 1 else 0)
+			const tlo = twice % TWO32
+			if thi > hb or (thi == hb and (tlo > lb or (tlo == lb and quotient % 2 == 1))) then
+				la = lb - la
+				ha = hb - ha
+				if la < 0 then
+					la += TWO32
+					ha -= 1
+				end
+				quotient = band(quotient + 1, 7)
+				s = 1 - s
+			end
+		end
+	end
+	local e = 0
+	if ha ~= 0 or la ~= 0 then
+		e, ha, la = normalize(math.max(ea, 0), ha, la)
+		if ea < 1 then
+			e += ea - 1
+		end
+		s, e, ha, la = roundPack64(self, s, e, ha, la)
+	end
+	if partial then
+		self.status = bor(self.status, C2)
+	else
+		self.status = bor(
+			self.status,
+			if band(quotient, 4) ~= 0 then C0 else 0,
+			if band(quotient, 2) ~= 0 then C3 else 0,
+			if band(quotient, 1) ~= 0 then C1 else 0
+		)
+	end
+	setPhysical(self, p, s, e, ha, la)
 end
 
-local function fsqrt(self: Fpu)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const s, e, hi, lo = getStPacked(self, 0)
-	const r1, r2v, r3v, r4v = sqrtEngine(self, s, e, hi, lo)
-	setStPacked(self, 0, r1, r2v, r3v, r4v)
+---------------------------------------------------------------------
+-- transcendentals (double precision inside, 80-bit range outside)
+---------------------------------------------------------------------
+
+const LN2 = math.log(2)
+
+-- log(1 + t) and exp(t) - 1 without cancellation for small t
+local function log1p(t: number): number
+	const u = 1 + t
+	return if u == 1 then t else math.log(u) * t / (u - 1)
 end
 
-local function fcmov(self: Fpu, index: number, condition: boolean)
-	if not ensureStack(self, 1) or stackTag(self, index) == TAG_EMPTY then
-		stackFault(self)
+local function expm1(t: number): number
+	const u = math.exp(t)
+	if u == 1 then
+		return t
+	end
+	return if u - 1 == -1 then -1 else (u - 1) * t / math.log(u)
+end
+
+-- log2 of a positive normalized value
+local function log2Of(e: number, hi: number, lo: number): number
+	if hi >= 0xB504F334 then -- above sqrt(2): measure from the next power of two
+		return e - BIAS + 1 + log1p(-((TWO32 - hi) * TWO32 - lo) / 2 ^ 64) / LN2
+	end
+	return e - BIAS + log1p(((hi - HALF) * TWO32 + lo) / 2 ^ 63) / LN2
+end
+
+-- sine and cosine of an 80-bit operand: the 11 bits a double cannot hold are
+-- added back through the angle-sum identities
+local function sinCos(s: number, e: number, hi: number, lo: number): (number, number)
+	const rest = band(lo, 0x7FF)
+	const a = toDouble(0, e, hi, lo - rest)
+	const b = rest * 2 ^ (e - BIAS - 63)
+	local sine, cosine = math.sin(a), math.cos(a)
+	if rest ~= 0 then
+		const sb, cb = math.sin(b), math.cos(b)
+		sine, cosine = sine * cb + cosine * sb, cosine * cb - sine * sb
+	end
+	return if s == 1 then -sine else sine, cosine
+end
+
+-- every inexact transcendental result reports PE, and UE when it is denormal
+local function deliverInexact(self: Fpu, p: number, s: number, e: number, hi: number, lo: number)
+	raise(self, if e == 0 then bor(UE, PE) else PE)
+	setPhysical(self, p, s, e, hi, lo)
+end
+
+local function f2xm1(self: Fpu)
+	if not needTop(self) then
 		return
 	end
-	if condition then
-		const s, e, hi, lo = getStPacked(self, index)
-		setStPacked(self, 0, s, e, hi, lo)
+	const p = self.top
+	const s = self.rSign[p]
+	local e, hi, lo = self.rExp[p], self.rHi[p], self.rLo[p]
+	const k = classOf(e, hi, lo)
+	if nanTop(self, k) or k == ZERO then
+		return
+	end
+	if k == INFINITY then
+		if s == 1 then
+			setPhysical(self, p, 1, BIAS, HALF, 0)
+		end
+		return
+	end
+	if e == 0 then
+		raise(self, DE)
+		if blocked then
+			return
+		end
+	end
+	local rs, re, rhi, rlo = 0, 0, 0, 0
+	if e < BIAS - 60 then
+		e, hi, lo = normalize(e, hi, lo)
+		rs, re, rhi, rlo = mulFinite(self, s, e, hi, lo, 0x3FFE, 0xB17217F7, 0xD1CF79AC)
+	else
+		const x = toDouble(s, e, hi, lo)
+		rs, re, rhi, rlo = fromDouble(if x == 1 then 1 elseif x == -1 then -0.5 else expm1(x * LN2))
+	end
+	deliverInexact(self, p, rs, re, rhi, rlo)
+end
+
+-- FYL2X (y * log2(x)) and FYL2XP1 (y * log2(x + 1)): x in ST0, y in ST1
+local function fyl2x(self: Fpu, plusOne: boolean)
+	const p = self.top
+	const q = band(p + 1, 7)
+	self.status = band(self.status, NOT_C1)
+	if self.tags[p] == TAG_EMPTY or self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			setPhysical(self, q, 1, NAN_EXP, NAN_TOP_HI, 0)
+			pop(self)
+		end
+		return
+	end
+	const sx, sy = self.rSign[p], self.rSign[q]
+	local ex, hx, lx = self.rExp[p], self.rHi[p], self.rLo[p]
+	local ey, hy, ly = self.rExp[q], self.rHi[q], self.rLo[q]
+	const kx, ky = classOf(ex, hx, lx), classOf(ey, hy, ly)
+	local rs, re, rhi, rlo = 0, 0, 0, 0
+	if kx >= QNAN or ky >= QNAN then
+		rs, re, rhi, rlo = propagateNan(self, kx, sx, hx, lx, ky, sy, hy, ly)
+	else
+		-- class and sign of the logarithm
+		local kl, sl = FINITE, 0
+		local bad = false
+		if plusOne then
+			bad = sx == 1 and (kx == INFINITY or (kx == FINITE and ex >= BIAS))
+			kl, sl = kx, sx
+		else
+			bad = sx == 1 and kx ~= ZERO
+			if kx == ZERO then
+				kl, sl = INFINITY, 1
+			elseif kx == INFINITY then
+				kl = INFINITY
+			elseif ex == BIAS and hx == HALF and lx == 0 then
+				kl = ZERO
+			elseif ex < BIAS then
+				sl = 1
+			end
+		end
+		const s = bxor(sl, sy)
+		if bad or (kl == INFINITY and ky == ZERO) or (kl == ZERO and ky == INFINITY) then
+			rs, re, rhi, rlo = indefinite(self)
+		elseif kl == INFINITY and kx == ZERO and ky == FINITE then
+			raise(self, ZE)
+			rs, re, rhi, rlo = s, NAN_EXP, HALF, 0
+		else
+			if (kx == FINITE and ex == 0) or (ky == FINITE and ey == 0) then
+				raise(self, DE)
+			end
+			if kl == INFINITY or ky == INFINITY then
+				rs, re, rhi, rlo = s, NAN_EXP, HALF, 0
+			elseif kl == ZERO or ky == ZERO then
+				rs, re, rhi, rlo = s, 0, 0, 0
+			elseif not blocked then
+				ex, hx, lx = normalize(ex, hx, lx)
+				ey, hy, ly = normalize(ey, hy, ly)
+				if plusOne and ex < BIAS - 60 then
+					-- log2(1 + x) = x * log2(e)
+					-- (scaled, so that only the final product can leave the range)
+					rs, re, rhi, rlo =
+						mulFinite(self, s, BIAS, hx, lx, 0x3FFF, 0xB8AA3B29, 0x5C17F0BC)
+					rs, re, rhi, rlo = mulFinite(self, s, re + ex - BIAS, rhi, rlo, ey, hy, ly)
+				else
+					const log = if plusOne and ex < BIAS + 60
+						then log1p(toDouble(sx, ex, hx, lx)) / LN2
+						else log2Of(ex, hx, lx)
+					const _, el, hl, ll = fromDouble(log)
+					rs, re, rhi, rlo = mulFinite(self, s, el, hl, ll, ey, hy, ly)
+				end
+				raise(self, if re == 0 then bor(UE, PE) else PE)
+			end
+		end
+	end
+	if not blocked then
+		setPhysical(self, q, rs, re, rhi, rlo)
+		pop(self)
 	end
 end
+
+-- Common entry of FSIN/FCOS/FSINCOS/FPTAN. Returns the class of ST0 when the
+-- instruction still has a result to compute, or nil when it is finished. The
+-- two-result forms also need a free register.
+local function trigOperand(self: Fpu, pushes: boolean): number?
+	const p = self.top
+	const free = band(p + 7, 7)
+	self.status = band(self.status, NOT_C1)
+	if self.tags[p] == TAG_EMPTY or (pushes and self.tags[free] ~= TAG_EMPTY) then
+		if self.tags[p] == TAG_EMPTY then
+			stackUnderflow(self)
+		else
+			stackOverflow(self)
+		end
+		self.status = band(self.status, bnot(C2))
+		if not blocked then
+			setPhysical(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+			if pushes then
+				setPhysical(self, free, 1, NAN_EXP, NAN_TOP_HI, 0)
+				setTop(self, free)
+			end
+		end
+		return nil
+	end
+	const e = self.rExp[p]
+	const k = classOf(e, self.rHi[p], self.rLo[p])
+	if k == FINITE and e >= BIAS + 63 then
+		self.status = bor(self.status, C2) -- out of range: operand unchanged
+		return nil
+	end
+	self.status = band(self.status, bnot(C2))
+	if k >= INFINITY then
+		if k == INFINITY then
+			const s, re, hi, lo = indefinite(self)
+			deliver(self, p, s, re, hi, lo)
+		else
+			nanTop(self, k)
+		end
+		if pushes and not blocked then
+			push(self, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+		end
+		return nil
+	end
+	if k == FINITE and e == 0 then
+		raise(self, DE)
+	end
+	return if blocked then nil else k
+end
+
+local function fsin(self: Fpu, withCosine: boolean)
+	const k = trigOperand(self, withCosine)
+	if k == nil then
+		return
+	end
+	const p = self.top
+	const s, e, hi, lo = self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p]
+	if k == FINITE then
+		raise(self, if e == 0 and hi < HALF then bor(UE, PE) else PE)
+	end
+	-- below 2^-32, sin(x) = x and cos(x) = 1 to working precision
+	local cosine = 1
+	if e >= BIAS - 32 then
+		local sine
+		sine, cosine = sinCos(s, e, hi, lo)
+		const rs, re, rhi, rlo = fromDouble(sine)
+		setPhysical(self, p, rs, re, rhi, rlo)
+	end
+	if withCosine then
+		const rs, re, rhi, rlo = fromDouble(cosine)
+		push(self, rs, re, rhi, rlo)
+	end
+end
+
+local function fcos(self: Fpu)
+	const k = trigOperand(self, false)
+	if k == nil then
+		return
+	end
+	const p = self.top
+	if k == FINITE then
+		raise(self, PE)
+	end
+	const _, cosine = sinCos(self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+	const s, e, hi, lo = fromDouble(cosine)
+	setPhysical(self, p, s, e, hi, lo)
+end
+
+local function fptan(self: Fpu)
+	const k = trigOperand(self, true)
+	if k == nil then
+		return
+	end
+	const p = self.top
+	const e, hi, lo = self.rExp[p], self.rHi[p], self.rLo[p]
+	if k == FINITE then
+		raise(self, if e == 0 and hi < HALF then bor(UE, PE) else PE)
+	end
+	if e >= BIAS - 32 then
+		const sine, cosine = sinCos(self.rSign[p], e, hi, lo)
+		const rs, re, rhi, rlo = fromDouble(sine / cosine)
+		setPhysical(self, p, rs, re, rhi, rlo)
+	end
+	push(self, 0, BIAS, HALF, 0)
+end
+
+-- arctan(ST1 / ST0) in the quadrant of the point (ST0, ST1), then pop
+local function fpatan(self: Fpu)
+	const p = self.top
+	const q = band(p + 1, 7)
+	self.status = band(self.status, NOT_C1)
+	if self.tags[p] == TAG_EMPTY or self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			setPhysical(self, q, 1, NAN_EXP, NAN_TOP_HI, 0)
+			pop(self)
+		end
+		return
+	end
+	const sx, sy = self.rSign[p], self.rSign[q]
+	local ex, hx, lx = self.rExp[p], self.rHi[p], self.rLo[p]
+	local ey, hy, ly = self.rExp[q], self.rHi[q], self.rLo[q]
+	const kx, ky = classOf(ex, hx, lx), classOf(ey, hy, ly)
+	local rs, re, rhi, rlo = 0, 0, 0, 0
+	if kx >= QNAN or ky >= QNAN then
+		rs, re, rhi, rlo = propagateNan(self, kx, sx, hx, lx, ky, sy, hy, ly)
+	else
+		if (kx == FINITE and ex == 0) or (ky == FINITE and ey == 0) then
+			raise(self, DE)
+			if blocked then
+				return
+			end
+		end
+		ex, hx, lx = normalize(ex, hx, lx)
+		ey, hy, ly = normalize(ey, hy, ly)
+		const gap = ey - ex
+		rs = sy
+		if ky == ZERO or (kx == INFINITY and ky == FINITE) then
+			if sx == 0 then
+				re, rhi, rlo = 0, 0, 0
+			else
+				re, rhi, rlo = 0x4000, 0xC90FDAA2, 0x2168C235 -- pi
+			end
+		elseif kx == INFINITY then
+			if sx == 0 then
+				re, rhi, rlo = 0x3FFE, 0xC90FDAA2, 0x2168C235 -- pi / 4
+			else
+				re, rhi, rlo = 0x4000, 0x96CBE3F9, 0x990E91A8 -- 3 pi / 4
+			end
+		elseif kx == ZERO or ky == INFINITY or gap > 70 then
+			re, rhi, rlo = 0x3FFF, 0xC90FDAA2, 0x2168C235 -- pi / 2
+		elseif gap < -40 and sx == 0 then
+			rs, re, rhi, rlo = divFinite(self, sy, ey, hy, ly, ex, hx, lx)
+		elseif gap < -70 then
+			re, rhi, rlo = 0x4000, 0xC90FDAA2, 0x2168C235
+		else
+			const y = toDouble(sy, BIAS + gap, hy, ly)
+			rs, re, rhi, rlo = fromDouble(math.atan2(y, toDouble(sx, BIAS, hx, lx)))
+		end
+		if re ~= 0 then
+			raise(self, PE)
+		end
+	end
+	if not blocked then
+		setPhysical(self, q, rs, re, rhi, rlo)
+		pop(self)
+	end
+end
+
+-- these four ignore precision control
+local function extended(self: Fpu, index: number)
+	const control = self.control
+	self.control = bor(control, PC_MASK)
+	if index == 0 then
+		f2xm1(self)
+	elseif index == 1 then
+		fyl2x(self, false)
+	elseif index == 3 then
+		fpatan(self)
+	else
+		fyl2x(self, true)
+	end
+	self.control = control
+end
+
+---------------------------------------------------------------------
+-- BCD
+---------------------------------------------------------------------
+
+local function fbld(self: Fpu, cpu: any, e: any)
+	const address = cpu:linear(e.seg, e.off, 10)
+	local hi, lo = 0, 0
+	for index = 8, 0, -1 do
+		const byte = cpu:read8(address + index)
+		-- value = value * 100 + two digits
+		lo = lo * 100 + rshift(byte, 4) * 10 + band(byte, 0x0F)
+		const carry = floor(lo / TWO32)
+		lo -= carry * TWO32
+		hi = hi * 100 + carry
+	end
+	const s, re, rhi, rlo = fromMagnitude(rshift(cpu:read8(address + 9), 7), hi, lo)
+	push(self, s, re, rhi, rlo)
+end
+
+local function fbstp(self: Fpu, cpu: any, e: any)
+	const p = self.top
+	const address = cpu:linear(e.seg, e.off, 10)
+	const s = self.rSign[p]
+	local hi, lo, flags = 0, 0, IE
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if blocked then
+			return
+		end
+		flags = bor(IE, SF)
+	else
+		hi, lo, flags = toInteger(self.control, s, self.rExp[p], self.rHi[p], self.rLo[p], 64)
+		-- 18 digits: 10^18 = 0x0DE0B6B3_A7640000
+		if hi > 0x0DE0B6B3 or (hi == 0x0DE0B6B3 and lo >= 0xA7640000) then
+			flags = IE
+		end
+		if flags ~= 0 and storeBlocked(self, flags) then
+			return
+		end
+	end
+	if band(flags, IE) ~= 0 then
+		-- packed BCD indefinite: FFFF C000 0000 0000 0000
+		cpu:write32(address, 0)
+		cpu:write32(address + 4, 0xC0000000)
+		cpu:write16(address + 8, 0xFFFF)
+	else
+		for index = 0, 8 do
+			const rest = (hi % 100) * TWO32 + lo
+			hi = floor(hi / 100)
+			lo = floor(rest / 100)
+			const pair = rest - lo * 100
+			const tens = floor(pair / 10)
+			cpu:write8(address + index, tens * 16 + pair - tens * 10)
+		end
+		cpu:write8(address + 9, s * 0x80)
+	end
+	applyStoreFlags(self, flags)
+	pop(self)
+end
+
+---------------------------------------------------------------------
+-- control: environment, full state, initialisation
+---------------------------------------------------------------------
 
 local function fninit(self: Fpu)
 	self.top = 0
@@ -2178,235 +2338,187 @@ local function fninit(self: Fpu)
 	self.dataDS = 0
 	self.fop = 0
 	for index = 0, 7 do
-		self.rSign[index] = 0
-		self.rExp[index] = 0
-		self.rHi[index] = 0
-		self.rLo[index] = 0
-		self.tags[index] = TAG_EMPTY
+		self.tags[index] = TAG_EMPTY -- the contents survive
 	end
-	syncTop(self)
 end
 
-local function environmentSize(cpu: any): number
-	if cpu.operand32 and not cpu:isV86() then
-		return 28
+-- Unnormals with a valid tag can only come from state saved by the first
+-- version of this file, which kept 53- and 24-bit results right-aligned.
+local function canonicalize(self: Fpu)
+	for index = 0, 7 do
+		const e, hi, lo = self.rExp[index], self.rHi[index], self.rLo[index]
+		if self.tags[index] == TAG_VALID and e ~= NAN_EXP and hi < HALF then
+			if e ~= 0 and (hi ~= 0 or lo ~= 0) then
+				const ne, nhi, nlo = normalize(e, hi, lo)
+				if ne > 0 then
+					self.rExp[index], self.rHi[index], self.rLo[index] = ne, nhi, nlo
+				end
+			end
+		end
+		if self.tags[index] ~= TAG_EMPTY then
+			self.tags[index] = tagFor(self.rExp[index], self.rHi[index], self.rLo[index])
+		end
 	end
-	return 14
+	self.canonical = true
 end
 
-local function writeEnvironment(self: Fpu, cpu: any, e: any): number
-	const size = environmentSize(cpu)
-	const address = memoryAddress(cpu, e, size)
-	const status = bor(band(self.status, bit32.bnot(TOP_MASK)), lshift(self.top, 11))
+-- real mode and V86 save 20/32-bit linear pointers instead of selector:offset
+local function linearPointers(cpu: any): boolean
+	return not cpu:isProtected() or cpu:isV86()
+end
+
+local function writeEnvironment(self: Fpu, cpu: any, address: number)
 	const tag = self:tagWord()
-	if size == 28 then
-		cpu:write32(address, band(self.control, 0xFFFF))
-		cpu:write32(address + 4, band(status, 0xFFFF))
-		cpu:write32(address + 8, band(tag, 0xFFFF))
-		cpu:write32(address + 12, band(self.instIP, 0xFFFFFFFF))
-		cpu:write32(address + 16, bor(band(self.instCS, 0xFFFF), lshift(band(self.fop, 0x7FF), 16)))
-		cpu:write32(address + 20, band(self.dataIP, 0xFFFFFFFF))
-		cpu:write32(address + 24, band(self.dataDS, 0xFFFF))
-	else
-		cpu:write16(address, band(self.control, 0xFFFF))
-		cpu:write16(address + 2, band(status, 0xFFFF))
-		cpu:write16(address + 4, band(tag, 0xFFFF))
-		cpu:write16(address + 6, band(self.instIP, 0xFFFF))
-		cpu:write16(address + 8, band(self.instCS, 0xFFFF))
-		cpu:write16(address + 10, band(self.dataIP, 0xFFFF))
-		cpu:write16(address + 12, band(self.dataDS, 0xFFFF))
+	local fip, fcs, fdp, fds = self.instIP, self.instCS, self.dataIP, self.dataDS
+	const real = linearPointers(cpu)
+	if real then
+		fip = band(fcs * 16 + fip, 0xFFFFFFFF)
+		fdp = band(fds * 16 + fdp, 0xFFFFFFFF)
+		fcs = bor(lshift(rshift(fip, 16), 12), self.fop)
+		fds = lshift(rshift(fdp, 16), 12)
 	end
-	-- FSTENV/FNSTENV/FNSAVE mask all exceptions after writing the image
+	if cpu.operand32 then
+		-- the unused upper halves are written as ones
+		cpu:write32(address, bor(0xFFFF0000, self.control))
+		cpu:write32(address + 4, bor(0xFFFF0000, self.status))
+		cpu:write32(address + 8, bor(0xFFFF0000, tag))
+		if real then
+			cpu:write32(address + 12, bor(0xFFFF0000, band(fip, 0xFFFF)))
+			cpu:write32(address + 16, fcs)
+			cpu:write32(address + 20, bor(0xFFFF0000, band(fdp, 0xFFFF)))
+			cpu:write32(address + 24, fds)
+		else
+			cpu:write32(address + 12, fip)
+			cpu:write32(address + 16, bor(fcs, lshift(self.fop, 16)))
+			cpu:write32(address + 20, fdp)
+			cpu:write32(address + 24, bor(0xFFFF0000, fds))
+		end
+	else
+		cpu:write16(address, self.control)
+		cpu:write16(address + 2, self.status)
+		cpu:write16(address + 4, tag)
+		cpu:write16(address + 6, band(fip, 0xFFFF))
+		cpu:write16(address + 8, band(fcs, 0xFFFF))
+		cpu:write16(address + 10, band(fdp, 0xFFFF))
+		cpu:write16(address + 12, band(fds, 0xFFFF))
+	end
+end
+
+-- loads everything but the per-register tags, which depend on the contents;
+-- returns the image's tag word
+local function readEnvironment(self: Fpu, cpu: any, address: number): number
+	const wide = cpu.operand32
+	const step = if wide then 4 else 2
+	const control = cpu:read16(address)
+	const status = cpu:read16(address + step)
+	const tag = cpu:read16(address + step * 2)
+	local fip, fcs, fdp, fds
+	if wide then
+		fip = cpu:read32(address + 12)
+		fcs = cpu:read32(address + 16)
+		fdp = cpu:read32(address + 20)
+		fds = cpu:read32(address + 24)
+	else
+		fip = cpu:read16(address + 6)
+		fcs = cpu:read16(address + 8)
+		fdp = cpu:read16(address + 10)
+		fds = cpu:read16(address + 12)
+	end
+	if linearPointers(cpu) then
+		self.fop = band(fcs, 0x7FF)
+		self.instIP = bor(band(fip, 0xFFFF), lshift(rshift(fcs, 12), 16))
+		self.instCS = 0
+		self.dataIP = bor(band(fdp, 0xFFFF), lshift(rshift(fds, 12), 16))
+		self.dataDS = 0
+	else
+		self.fop = band(rshift(fcs, 16), 0x7FF) -- 0 for the 16-bit image
+		self.instIP = fip
+		self.instCS = band(fcs, 0xFFFF)
+		self.dataIP = fdp
+		self.dataDS = band(fds, 0xFFFF)
+	end
+	self.control = bor(band(control, CONTROL_BITS), CONTROL_FIXED)
+	self.top = band(rshift(status, 11), 7)
+	self.status = status
+	refreshPending(self)
+	return tag
+end
+
+local function fldenv(self: Fpu, cpu: any, e: any)
+	const size = if cpu.operand32 then 28 else 14
+	const address = cpu:linear(e.seg, e.off, size)
+	cpu:read8(address + size - 1) -- take a page fault before changing any state
+	const tag = readEnvironment(self, cpu, address)
+	-- only "empty" is taken from the image; the rest follows the contents
+	for index = 0, 7 do
+		self.tags[index] = if band(rshift(tag, index * 2), 3) == TAG_EMPTY
+			then TAG_EMPTY
+			else tagFor(self.rExp[index], self.rHi[index], self.rLo[index])
+	end
+end
+
+local function fnstenv(self: Fpu, cpu: any, e: any)
+	writeEnvironment(self, cpu, cpu:linear(e.seg, e.off, if cpu.operand32 then 28 else 14))
+	-- FNSTENV masks every exception once the image is written
 	self.control = bor(self.control, 0x3F)
 	refreshPending(self)
-	return size
-end
-
-local function readEnvironment(self: Fpu, cpu: any, e: any): number
-	const size = environmentSize(cpu)
-	const address = memoryAddress(cpu, e, size)
-	local control, status, tag
-	if size == 28 then
-		control = cpu:read16(address)
-		status = cpu:read16(address + 4)
-		tag = cpu:read16(address + 8)
-		self.instIP = cpu:read32(address + 12)
-		const selectorOpcode = cpu:read32(address + 16)
-		self.instCS = band(selectorOpcode, 0xFFFF)
-		self.fop = band(rshift(selectorOpcode, 16), 0x7FF)
-		self.dataIP = cpu:read32(address + 20)
-		self.dataDS = band(cpu:read32(address + 24), 0xFFFF)
-	else
-		control = cpu:read16(address)
-		status = cpu:read16(address + 2)
-		tag = cpu:read16(address + 4)
-		self.instIP = cpu:read16(address + 6)
-		self.instCS = cpu:read16(address + 8)
-		self.dataIP = cpu:read16(address + 10)
-		self.dataDS = cpu:read16(address + 12)
-		self.fop = 0
-	end
-	self.control = band(control, 0xFFFF)
-	self.top = band(rshift(status, 11), 7)
-	self.status = band(status, bit32.bnot(TOP_MASK))
-	syncTop(self)
-	for index = 0, 7 do
-		self.tags[index] = band(rshift(tag, index * 2), 3)
-	end
-	refreshPending(self)
-	return size
 end
 
 local function fnsave(self: Fpu, cpu: any, e: any)
-	const size = writeEnvironment(self, cpu, e)
-	const address = memoryAddress(cpu, e, size) + size
+	const size = if cpu.operand32 then 28 else 14
+	const address = cpu:linear(e.seg, e.off, size + 80)
+	writeEnvironment(self, cpu, address)
 	for index = 0, 7 do
-		if self.tags[(self.top + index) % 8] == TAG_EMPTY then
-			cpu:write32(address + index * 10, 0)
-			cpu:write32(address + index * 10 + 4, 0)
-			cpu:write16(address + index * 10 + 8, 0)
-		else
-			const s, exp, hi, lo = getStPacked(self, index)
-			writeM80At(cpu, address + index * 10, s, exp, hi, lo)
-		end
+		const p = band(self.top + index, 7)
+		writeM80(
+			cpu,
+			address + size + index * 10,
+			self.rSign[p],
+			self.rExp[p],
+			self.rHi[p],
+			self.rLo[p]
+		)
 	end
 	fninit(self)
 end
 
 local function frstor(self: Fpu, cpu: any, e: any)
-	const size = readEnvironment(self, cpu, e)
-	const address = memoryAddress(cpu, e, size) + size
+	const size = if cpu.operand32 then 28 else 14
+	const address = cpu:linear(e.seg, e.off, size + 80)
+	cpu:read8(address + size + 79) -- take a page fault before changing any state
+	const tag = readEnvironment(self, cpu, address)
 	for index = 0, 7 do
-		const physical = (self.top + index) % 8
-		const s, exp, hi, lo = readM80At(cpu, address + index * 10)
-		self.rSign[physical] = s
-		self.rExp[physical] = exp
-		self.rHi[physical] = hi
-		self.rLo[physical] = lo
+		const p = band(self.top + index, 7)
+		self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p] =
+			readM80(cpu, address + size + index * 10)
+		self.tags[p] = band(rshift(tag, p * 2), 3)
 	end
+	canonicalize(self)
 end
 
-local function storeInteger(self: Fpu, cpu: any, e: any, size: number, popAfter: boolean)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const s, exp, hi, lo = getStPacked(self, 0)
-	const kind = classify(s, exp, hi, lo)
-	local uhi, ulo, ovf
-	if kind >= 2 then
-		invalid(self)
-		uhi, ulo, ovf = 0x80000000, 0, true
-	else
-		uhi, ulo, ovf = toInt64(self, s, exp, hi, lo, size - 1)
-	end
-	const address = memoryAddress(cpu, e, math.floor(size / 8))
-	if ovf then
-		invalid(self)
-		uhi, ulo = 0x80000000, 0
-		if size == 16 then
-			cpu:write16(address, 0x8000)
-		elseif size == 32 then
-			cpu:write32(address, 0x80000000)
-		else
-			cpu:write32(address, 0)
-			cpu:write32(address + 4, 0x80000000)
-		end
-	else
-		if s == 1 then
-			-- two's complement of the magnitude
-			if ulo == 0 then
-				uhi = (TWO32 - uhi) % TWO32
-			else
-				uhi = (TWO32 - 1 - uhi) % TWO32
-				ulo = TWO32 - ulo
-			end
-		end
-		if size == 16 then
-			cpu:write16(address, ulo % 0x10000)
-		elseif size == 32 then
-			cpu:write32(address, ulo)
-		else
-			cpu:write32(address, ulo)
-			cpu:write32(address + 4, uhi)
-		end
-	end
-	if popAfter then
-		pop(self)
-	end
-end
+-- FLDL2T, FLDL2E, FLDPI, FLDLG2, FLDLN2: the ROM holds 66+ bits and the load
+-- honors the rounding mode. Columns: exponent, high, low rounded down, low
+-- rounded up, low rounded to nearest.
+const CONSTANTS = {
+	{ 0x4000, 0xD49A784B, 0xCD1B8AFE, 0xCD1B8AFF, 0xCD1B8AFE },
+	{ 0x3FFF, 0xB8AA3B29, 0x5C17F0BB, 0x5C17F0BC, 0x5C17F0BC },
+	{ 0x4000, 0xC90FDAA2, 0x2168C234, 0x2168C235, 0x2168C235 },
+	{ 0x3FFD, 0x9A209A84, 0xFBCFF798, 0xFBCFF799, 0xFBCFF799 },
+	{ 0x3FFE, 0xB17217F7, 0xD1CF79AB, 0xD1CF79AC, 0xD1CF79AC },
+}
 
-local function writeBcd(self: Fpu, cpu: any, e: any)
-	if not ensureStack(self, 1) then
-		return
-	end
-	const s, exp, hi, lo = getStPacked(self, 0)
-	const kind = classify(s, exp, hi, lo)
-	local uhi, ulo, ovf
-	if kind >= 2 then
+local function loadConstant(self: Fpu, _cpu: any, e: any)
+	const index = e.rm
+	if index == 0 then
+		push(self, 0, BIAS, HALF, 0)
+	elseif index == 6 then
+		push(self, 0, 0, 0, 0)
+	elseif index == 7 then
 		invalid(self)
-		uhi, ulo, ovf = 0x80000000, 0, true
 	else
-		uhi, ulo, ovf = toInt64(self, s, exp, hi, lo, 63)
-	end
-	const address = memoryAddress(cpu, e, 10)
-	-- 10^18 = 0xDE0B6B3A7640000
-	if ovf or uhi > 0xDE0B6B3 or (uhi == 0xDE0B6B3 and ulo >= 0xA7640000) then
-		invalid(self)
-		for index = 0, 9 do
-			cpu:write8(address + index, 0xFF)
-		end
-	else
-		for index = 0, 8 do
-			-- two decimal digits per byte: divide by 10 twice in limb space
-			local rem = uhi % 10
-			uhi = math.floor(uhi / 10)
-			local num = rem * TWO32 + ulo
-			ulo = math.floor(num / 10) % TWO32
-			uhi += math.floor(num / 10 / TWO32)
-			const digit0 = num % 10
-			rem = uhi % 10
-			uhi = math.floor(uhi / 10)
-			num = rem * TWO32 + ulo
-			ulo = math.floor(num / 10) % TWO32
-			uhi += math.floor(num / 10 / TWO32)
-			const digit1 = num % 10
-			cpu:write8(address + index, bor(digit0, lshift(digit1, 4)))
-		end
-		cpu:write8(address + 9, if s == 1 then 0x80 else 0x00)
-	end
-	pop(self)
-end
-
-local function setCompareFlags(cpu: any, relation: number)
-	const mask = bor(0x0001, 0x0004, 0x0040) -- CF, PF and ZF
-	local flags = band(cpu.flags, bit32.bnot(mask))
-	if relation == 1 then
-		flags = bor(flags, 0x0001)
-	elseif relation == 2 then
-		flags = bor(flags, 0x0040)
-	elseif relation == 3 then
-		flags = bor(flags, 0x0001, 0x0004, 0x0040)
-	end
-	cpu.flags = flags
-end
-
-local function compareAndSetFlags(
-	self: Fpu,
-	cpu: any,
-	index: number,
-	quiet: boolean,
-	popAfter: boolean
-)
-	if not ensureStack(self, 1) or stackTag(self, index) == TAG_EMPTY then
-		stackFault(self)
-		return
-	end
-	const sa, ea, ha, la = getStPacked(self, 0)
-	const sb, eb, hb, lb = getStPacked(self, index)
-	const relation = compareEngine(self, quiet, sa, ea, ha, la, sb, eb, hb, lb)
-	setCompareFlags(cpu, relation)
-	if popAfter then
-		pop(self)
+		const row = CONSTANTS[index]
+		const rc = band(self.control, RC_MASK)
+		push(self, 0, row[1], row[2], row[if rc == 0 then 5 elseif rc == RC_UP then 4 else 3])
 	end
 end
 
@@ -2414,428 +2526,364 @@ end
 -- dispatch
 ---------------------------------------------------------------------
 
-local function executeMemory(self: Fpu, cpu: any, opcode: number, e: any)
-	const group = opcode - 0xD8
-	const reg = e.reg
-	if group == 0 then -- D8: m32 arithmetic
-		if reg == 0 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 0, d1, d2, d3, d4, false)
-		elseif reg == 1 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 2, d1, d2, d3, d4, false)
-		elseif reg == 2 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			doFcom(self, false, d1, d2, d3, d4, false)
-		elseif reg == 3 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			doFcom(self, false, d1, d2, d3, d4, true)
-		elseif reg == 4 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 1, d1, d2, d3, d4, true)
-		elseif reg == 5 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 1, d1, d2, d3, d4, false)
-		elseif reg == 6 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 3, d1, d2, d3, d4, true)
-		else
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			binaryTopConstant(self, 3, d1, d2, d3, d4, false)
-		end
-	elseif group == 1 then -- D9: m32 load/store, environment, control word
-		if reg == 0 then
-			const d1, d2, d3, d4 = fromDouble(readM32(cpu, e))
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 2 then
-			doFstNarrow(self, cpu, e, true, false)
-		elseif reg == 3 then
-			doFstNarrow(self, cpu, e, true, true)
-		elseif reg == 4 then
-			readEnvironment(self, cpu, e)
-		elseif reg == 5 then
-			self.control = cpu:read16(memoryAddress(cpu, e, 2))
-			refreshPending(self)
-		elseif reg == 6 then
-			writeEnvironment(self, cpu, e)
-		elseif reg == 7 then
-			cpu:write16(memoryAddress(cpu, e, 2), self.control)
-		else
-			invalid(self)
-		end
-	elseif group == 2 then -- DA: m32 integer arithmetic
-		const address = memoryAddress(cpu, e, 4)
-		const raw = cpu:read32(address)
-		const value = if raw >= 0x80000000 then raw - TWO32 else raw
-		local d1, d2, d3, d4 = fromInt(value)
-		if reg == 0 then
-			binaryTopConstant(self, 0, d1, d2, d3, d4, false)
-		elseif reg == 1 then
-			binaryTopConstant(self, 2, d1, d2, d3, d4, false)
-		elseif reg == 2 then
-			doFcom(self, false, d1, d2, d3, d4, false)
-		elseif reg == 3 then
-			doFcom(self, false, d1, d2, d3, d4, true)
-		elseif reg == 4 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, true)
-		elseif reg == 5 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, false)
-		elseif reg == 6 then
-			binaryTopConstant(self, 3, d1, d2, d3, d4, true)
-		else
-			binaryTopConstant(self, 3, d1, d2, d3, d4, false)
-		end
-	elseif group == 3 then -- DB: m32 integer, m80 load/store
-		if reg == 0 then
-			const address = memoryAddress(cpu, e, 4)
-			const raw = cpu:read32(address)
-			const value = if raw >= 0x80000000 then raw - TWO32 else raw
-			const d1, d2, d3, d4 = fromInt(value)
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 2 then
-			storeInteger(self, cpu, e, 32, false)
-		elseif reg == 3 then
-			storeInteger(self, cpu, e, 32, true)
-		elseif reg == 5 then
-			const d1, d2, d3, d4 = readM80(cpu, e)
-			push(self, d1, d2, d3, d4)
-		elseif reg == 7 then
-			if ensureStack(self, 1) then
-				const s, exp, hi, lo = getStPacked(self, 0)
-				writeM80(cpu, e, s, exp, hi, lo)
+-- Handlers by (opcode - D8) * 8 + reg + 1, register forms 64 further. `false`
+-- marks the control instructions, which neither wait for a pending exception
+-- nor update the saved instruction pointer, and the reserved encodings.
+const OPS: { Handler | false } = table.create(128, false :: any)
+const REGISTER = 64
+
+local function define(opcode: number, reg: number, handler: Handler)
+	OPS[(opcode - 0xD8) * 8 + reg + 1] = handler
+end
+
+for reg = 0, 7 do
+	define(0xD8, reg, function(self, cpu, e) -- m32
+		const s, x, hi, lo = fromF32(cpu:read32(cpu:linear(e.seg, e.off, 4)))
+		operateMemory(self, reg, s, x, hi, lo, F32_MIN_EXP)
+	end)
+	define(0xDC, reg, function(self, cpu, e) -- m64
+		const address = cpu:linear(e.seg, e.off, 8)
+		const low = cpu:read32(address)
+		const s, x, hi, lo = fromF64(cpu:read32(address + 4), low)
+		operateMemory(self, reg, s, x, hi, lo, F64_MIN_EXP)
+	end)
+	define(0xDA, reg, function(self, cpu, e) -- m32 integer
+		const s, x, hi, lo = fromI32(cpu:read32(cpu:linear(e.seg, e.off, 4)))
+		operateMemory(self, reg, s, x, hi, lo, 0)
+	end)
+	define(0xDE, reg, function(self, cpu, e) -- m16 integer
+		const s, x, hi, lo = fromI16(cpu:read16(cpu:linear(e.seg, e.off, 2)))
+		operateMemory(self, reg, s, x, hi, lo, 0)
+	end)
+	if reg ~= 2 and reg ~= 3 then
+		define(0xD8, REGISTER + reg, function(self, _cpu, e)
+			arithRegister(self, reg, e.rm, 0)
+		end)
+		define(0xDC, REGISTER + reg, function(self, _cpu, e)
+			arithRegister(self, reg, e.rm, e.rm)
+		end)
+		define(0xDE, REGISTER + reg, function(self, _cpu, e)
+			arithRegister(self, reg, e.rm, e.rm)
+			if not blocked then
 				pop(self)
 			end
-		else
-			invalid(self)
-		end
-	elseif group == 4 then -- DC: m64 arithmetic
-		const d1, d2, d3, d4 = fromDouble(readM64(cpu, e))
-		if reg == 0 then
-			binaryTopConstant(self, 0, d1, d2, d3, d4, false)
-		elseif reg == 1 then
-			binaryTopConstant(self, 2, d1, d2, d3, d4, false)
-		elseif reg == 2 then
-			doFcom(self, false, d1, d2, d3, d4, false)
-		elseif reg == 3 then
-			doFcom(self, false, d1, d2, d3, d4, true)
-		elseif reg == 4 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, true)
-		elseif reg == 5 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, false)
-		elseif reg == 6 then
-			binaryTopConstant(self, 3, d1, d2, d3, d4, true)
-		else
-			binaryTopConstant(self, 3, d1, d2, d3, d4, false)
-		end
-	elseif group == 5 then -- DD: m64 load/store, state, status word
-		if reg == 0 then
-			const d1, d2, d3, d4 = fromDouble(readM64(cpu, e))
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 2 then
-			doFstNarrow(self, cpu, e, false, false)
-		elseif reg == 3 then
-			doFstNarrow(self, cpu, e, false, true)
-		elseif reg == 4 then
-			frstor(self, cpu, e)
-		elseif reg == 6 then
-			fnsave(self, cpu, e)
-		elseif reg == 7 then
-			cpu:write16(memoryAddress(cpu, e, 2), band(self.status, 0xFFFF))
-		else
-			invalid(self)
-		end
-	elseif group == 6 then -- DE: m16 integer arithmetic
-		const raw = cpu:read16(memoryAddress(cpu, e, 2))
-		const value = if raw >= 0x8000 then raw - 0x10000 else raw
-		const d1, d2, d3, d4 = fromInt(value)
-		if reg == 0 then
-			binaryTopConstant(self, 0, d1, d2, d3, d4, false)
-		elseif reg == 1 then
-			binaryTopConstant(self, 2, d1, d2, d3, d4, false)
-		elseif reg == 2 then
-			doFcom(self, false, d1, d2, d3, d4, false)
-		elseif reg == 3 then
-			doFcom(self, false, d1, d2, d3, d4, true)
-		elseif reg == 4 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, true)
-		elseif reg == 5 then
-			binaryTopConstant(self, 1, d1, d2, d3, d4, false)
-		elseif reg == 6 then
-			binaryTopConstant(self, 3, d1, d2, d3, d4, true)
-		else
-			binaryTopConstant(self, 3, d1, d2, d3, d4, false)
-		end
-	else -- DF: m16/m64 integer, BCD load/store
-		if reg == 0 then
-			const raw = cpu:read16(memoryAddress(cpu, e, 2))
-			const value = if raw >= 0x8000 then raw - 0x10000 else raw
-			const d1, d2, d3, d4 = fromInt(value)
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 2 then
-			storeInteger(self, cpu, e, 16, false)
-		elseif reg == 3 then
-			storeInteger(self, cpu, e, 16, true)
-		elseif reg == 4 then
-			const bh, bl = readBcd(cpu, e)
-			local neg = bh >= 0x80000000
-			local d1, d2, d3, d4 = fromInt64(bh % 0x80000000, bl, neg)
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 5 then
-			const address = memoryAddress(cpu, e, 8)
-			const lo = cpu:read32(address)
-			const hi = cpu:read32(address + 4)
-			const d1, d2, d3, d4 = fromInt64(hi, lo, hi >= 0x80000000)
-			doFld(self, d1, d2, d3, d4)
-		elseif reg == 6 then
-			writeBcd(self, cpu, e)
-		elseif reg == 7 then
-			storeInteger(self, cpu, e, 64, true)
-		else
-			invalid(self)
-		end
+		end)
 	end
 end
 
-local function executeRegister(self: Fpu, cpu: any, opcode: number, e: any)
-	const group = opcode - 0xD8
-	const reg = e.reg
+define(0xD9, 0, function(self, cpu, e) -- FLD m32
+	const s, x, hi, lo = fromF32(cpu:read32(cpu:linear(e.seg, e.off, 4)))
+	load(self, s, x, hi, lo, F32_MIN_EXP)
+end)
+define(0xD9, 2, storeF32)
+define(0xD9, 3, function(self, cpu, e)
+	storeF32(self, cpu, e)
+	if not blocked then
+		pop(self)
+	end
+end)
+
+define(0xDB, 0, function(self, cpu, e) -- FILD m32
+	const s, x, hi, lo = fromI32(cpu:read32(cpu:linear(e.seg, e.off, 4)))
+	push(self, s, x, hi, lo)
+end)
+define(0xDB, 2, function(self, cpu, e)
+	storeInteger(self, cpu, e, 32)
+end)
+define(0xDB, 3, function(self, cpu, e)
+	storeInteger(self, cpu, e, 32)
+	if not blocked then
+		pop(self)
+	end
+end)
+define(0xDB, 5, function(self, cpu, e) -- FLD m80
+	const s, x, hi, lo = readM80(cpu, cpu:linear(e.seg, e.off, 10))
+	push(self, s, x, hi, lo)
+end)
+define(0xDB, 7, function(self, cpu, e) -- FSTP m80
+	const p = self.top
+	const address = cpu:linear(e.seg, e.off, 10)
+	if self.tags[p] == TAG_EMPTY then
+		stackUnderflow(self)
+		if blocked then
+			return
+		end
+		writeM80(cpu, address, 1, NAN_EXP, NAN_TOP_HI, 0)
+	else
+		writeM80(cpu, address, self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
+		self.status = band(self.status, NOT_C1)
+	end
+	pop(self)
+end)
+
+define(0xDD, 0, function(self, cpu, e) -- FLD m64
+	const address = cpu:linear(e.seg, e.off, 8)
+	const low = cpu:read32(address)
+	const s, x, hi, lo = fromF64(cpu:read32(address + 4), low)
+	load(self, s, x, hi, lo, F64_MIN_EXP)
+end)
+define(0xDD, 2, storeF64)
+define(0xDD, 3, function(self, cpu, e)
+	storeF64(self, cpu, e)
+	if not blocked then
+		pop(self)
+	end
+end)
+
+define(0xDF, 0, function(self, cpu, e) -- FILD m16
+	const s, x, hi, lo = fromI16(cpu:read16(cpu:linear(e.seg, e.off, 2)))
+	push(self, s, x, hi, lo)
+end)
+define(0xDF, 2, function(self, cpu, e)
+	storeInteger(self, cpu, e, 16)
+end)
+define(0xDF, 3, function(self, cpu, e)
+	storeInteger(self, cpu, e, 16)
+	if not blocked then
+		pop(self)
+	end
+end)
+define(0xDF, 4, fbld)
+define(0xDF, 5, function(self, cpu, e) -- FILD m64
+	const address = cpu:linear(e.seg, e.off, 8)
+	local lo = cpu:read32(address)
+	local hi = cpu:read32(address + 4)
+	local s = 0
+	if hi >= HALF then
+		s = 1
+		hi = if lo == 0 then TWO32 - hi else bnot(hi)
+		lo = if lo == 0 then 0 else TWO32 - lo
+	end
+	const rs, x, rhi, rlo = fromMagnitude(s, hi, lo)
+	push(self, rs, x, rhi, rlo)
+end)
+define(0xDF, 6, fbstp)
+define(0xDF, 7, function(self, cpu, e)
+	storeInteger(self, cpu, e, 64)
+	if not blocked then
+		pop(self)
+	end
+end)
+
+local function fcom(self: Fpu, _cpu: any, e: any)
+	compareRegister(self, e.rm, false)
+end
+local function fcomp(self: Fpu, _cpu: any, e: any)
+	compareRegister(self, e.rm, false)
+	if not blocked then
+		pop(self)
+	end
+end
+local function fstp(self: Fpu, _cpu: any, e: any)
+	storeRegister(self, e.rm)
+	if not blocked then
+		pop(self)
+	end
+end
+define(0xD8, REGISTER + 2, fcom)
+define(0xD8, REGISTER + 3, fcomp)
+define(0xDC, REGISTER + 2, fcom) -- undocumented aliases that every x87 decodes
+define(0xDC, REGISTER + 3, fcomp)
+define(0xDE, REGISTER + 2, fcomp)
+define(0xD9, REGISTER + 1, fxch)
+define(0xDD, REGISTER + 1, fxch)
+define(0xDF, REGISTER + 1, fxch)
+define(0xD9, REGISTER + 3, fstp)
+define(0xDD, REGISTER + 3, fstp)
+define(0xDF, REGISTER + 2, fstp)
+define(0xDF, REGISTER + 3, fstp)
+
+define(0xD9, REGISTER + 0, function(self, _cpu, e) -- FLD ST(i)
+	const q = band(self.top + e.rm, 7)
+	if self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		if not blocked then
+			const top = band(self.top + 7, 7)
+			setPhysical(self, top, 1, NAN_EXP, NAN_TOP_HI, 0)
+			setTop(self, top)
+		end
+		return
+	end
+	push(self, self.rSign[q], self.rExp[q], self.rHi[q], self.rLo[q])
+end)
+define(0xD9, REGISTER + 2, function(self, _cpu, e) -- FNOP
+	if e.rm ~= 0 then
+		invalid(self)
+	end
+end)
+define(0xD9, REGISTER + 4, function(self, _cpu, e)
 	const index = e.rm
-	if group == 0 then -- D8: ST0,ST(i)
-		if reg == 0 then
-			topArithmetic(self, index, 0, false, 0, false)
-		elseif reg == 1 then
-			topArithmetic(self, index, 2, false, 0, false)
-		elseif reg == 2 then
-			fcomRegister(self, index, false, false)
-		elseif reg == 3 then
-			fcomRegister(self, index, true, false)
-		elseif reg == 4 then
-			topArithmetic(self, index, 1, false, 0, false)
-		elseif reg == 5 then
-			topArithmetic(self, index, 1, true, 0, false)
-		elseif reg == 6 then
-			topArithmetic(self, index, 3, false, 0, false)
-		else
-			topArithmetic(self, index, 3, true, 0, false)
+	const p = self.top
+	if index <= 1 then -- FCHS, FABS
+		if needTop(self) then
+			self.rSign[p] = if index == 0 then 1 - self.rSign[p] else 0
 		end
-	elseif group == 1 then -- D9: register and transcendental opcodes
-		if reg == 0 then
-			if stackTag(self, index) == TAG_EMPTY then
-				stackFault(self)
-				return
-			end
-			const s, exp, hi, lo = getStPacked(self, index)
-			push(self, s, exp, hi, lo)
-		elseif reg == 1 then
-			fxch(self, index)
-		elseif reg == 2 then
-			if index ~= 0 then
-				invalid(self)
-			end
-		elseif reg == 4 then
-			if index == 0 then
-				if ensureStack(self, 1) then
-					const s = self.rSign[self.top]
-					setStPacked(
-						self,
-						0,
-						bxor(s, 1),
-						self.rExp[self.top],
-						self.rHi[self.top],
-						self.rLo[self.top]
-					)
-				end
-			elseif index == 1 then
-				if ensureStack(self, 1) then
-					setStPacked(
-						self,
-						0,
-						0,
-						self.rExp[self.top],
-						self.rHi[self.top],
-						self.rLo[self.top]
-					)
-				end
-			elseif index == 4 then
-				ftst(self)
-			elseif index == 5 then
-				fxam(self)
-			else
-				invalid(self)
-			end
-		elseif reg == 5 then
-			if index == 0 then
-				push(self, 0, 0x3FFF, 0x80000000, 0)
-			elseif index == 1 then
-				push(self, 0, 0x4000, 0xD49A784B, 0xCD1B8AFE)
-			elseif index == 2 then
-				push(self, 0, 0x3FFF, 0xB8AA3B29, 0x5C17F0BC)
-			elseif index == 3 then
-				push(self, 0, 0x4000, 0xC90FDAA2, 0x2168C235)
-			elseif index == 4 then
-				push(self, 0, 0x3FFD, 0x9A209A84, 0xFBCFF799)
-			elseif index == 5 then
-				push(self, 0, 0x3FFE, 0xB17217F7, 0xD1CF79AC)
-			elseif index == 6 then
-				push(self, 0, 0, 0, 0)
-			else
-				invalid(self)
-			end
-		elseif reg == 6 then
-			if index == 0 then
-				f2xm1(self)
-			elseif index == 1 then
-				fyl2x(self)
-			elseif index == 2 then
-				fptan(self)
-			elseif index == 3 then
-				fpatan(self)
-			elseif index == 4 then
-				fxtract(self)
-			elseif index == 5 then
-				fprem(self, true)
-			elseif index == 6 then
-				self.top = (self.top + 7) % 8
-				syncTop(self)
-			elseif index == 7 then
-				self.top = (self.top + 1) % 8
-				syncTop(self)
-			end
-		elseif reg == 7 then
-			if index == 0 then
-				fprem(self, false)
-			elseif index == 1 then
-				fyl2xp1(self)
-			elseif index == 2 then
-				fsqrt(self)
-			elseif index == 3 then
-				fsincos(self)
-			elseif index == 4 then
-				frndint(self)
-			elseif index == 5 then
-				fscale(self)
-			elseif index == 6 then
-				fsin(self)
-			elseif index == 7 then
-				fcos(self)
-			end
-		else
+	elseif index == 4 then -- FTST
+		compareMemory(self, false, 0, 0, 0, 0, 0)
+	elseif index == 5 then
+		fxam(self)
+	else
+		invalid(self)
+	end
+end)
+define(0xD9, REGISTER + 5, loadConstant)
+define(0xD9, REGISTER + 6, function(self, _cpu, e)
+	const index = e.rm
+	if index == 0 or index == 1 or index == 3 then
+		extended(self, index)
+	elseif index == 2 then
+		fptan(self)
+	elseif index == 4 then
+		fxtract(self)
+	elseif index == 5 then
+		fprem(self, true)
+	else -- FDECSTP, FINCSTP: tags stay where they are
+		self.status = band(self.status, NOT_C1)
+		setTop(self, band(self.top + (if index == 6 then 7 else 1), 7))
+	end
+end)
+define(0xD9, REGISTER + 7, function(self, _cpu, e)
+	const index = e.rm
+	if index == 0 then
+		fprem(self, false)
+	elseif index == 1 then
+		extended(self, 9)
+	elseif index == 2 then
+		fsqrt(self)
+	elseif index == 3 then
+		fsin(self, true)
+	elseif index == 4 then
+		frndint(self)
+	elseif index == 5 then
+		fscale(self)
+	elseif index == 6 then
+		fsin(self, false)
+	else
+		fcos(self)
+	end
+end)
+
+local function fcmov(self: Fpu, cpu: any, e: any)
+	const p = self.top
+	const q = band(p + e.rm, 7)
+	if self.tags[p] == TAG_EMPTY or self.tags[q] == TAG_EMPTY then
+		stackUnderflow(self)
+		deliver(self, p, 1, NAN_EXP, NAN_TOP_HI, 0)
+		return
+	end
+	self.status = band(self.status, NOT_C1)
+	const mask = if e.reg == 0
+		then 0x01
+		elseif e.reg == 1 then 0x40
+		elseif e.reg == 2 then 0x41
+		else 0x04
+	if band(cpu.flags, mask) ~= 0 then
+		setPhysical(self, p, self.rSign[q], self.rExp[q], self.rHi[q], self.rLo[q])
+	end
+end
+for reg = 0, 3 do
+	define(0xDA, REGISTER + reg, fcmov)
+end
+
+local function comparePopBoth(quiet: boolean): Handler
+	return function(self, _cpu, e)
+		if e.rm ~= 1 then
 			invalid(self)
+			return
 		end
-	elseif group == 2 then -- DA: FCMOV / FUCOMPP
-		if reg <= 3 then
-			const condition = if reg == 0
-				then band(cpu.flags, 0x0001) ~= 0
-				elseif reg == 1 then band(cpu.flags, 0x0040) ~= 0
-				elseif reg == 2 then band(cpu.flags, bor(0x0001, 0x0040)) ~= 0
-				else band(cpu.flags, 0x0004) ~= 0
-			fcmov(self, index, condition)
-		elseif reg == 5 and index == 1 then
-			if ensureStack(self, 2) then
-				const sa, ea, ha, la = getStPacked(self, 0)
-				const sb, eb, hb, lb = getStPacked(self, 1)
-				compareEngine(self, true, sa, ea, ha, la, sb, eb, hb, lb)
-				pop(self)
-				pop(self)
-			end
-		else
-			invalid(self)
-		end
-	elseif group == 3 then -- DB: FNCLEX/FNINIT/FCOMI/FUCOMI
-		if reg == 4 and index == 2 then
-			self.status = band(self.status, bit32.bnot(EXCEPTION_MASK))
-			self.pendingMf = false
-		elseif reg == 4 and index == 3 then
-			fninit(self)
-		elseif reg == 5 then
-			compareAndSetFlags(self, cpu, index, true, false)
-		elseif reg == 6 then
-			compareAndSetFlags(self, cpu, index, false, false)
-		else
-			invalid(self)
-		end
-	elseif group == 4 then -- DC: ST(i),ST0 arithmetic
-		if reg == 0 then
-			topArithmetic(self, index, 0, true, index, false)
-		elseif reg == 1 then
-			topArithmetic(self, index, 2, true, index, false)
-		elseif reg == 2 then
-			fcomRegister(self, index, false, false)
-		elseif reg == 3 then
-			fcomRegister(self, index, true, false)
-		elseif reg == 4 then
-			topArithmetic(self, index, 1, true, index, false)
-		elseif reg == 5 then
-			topArithmetic(self, index, 1, false, index, false)
-		elseif reg == 6 then
-			topArithmetic(self, index, 3, false, index, false)
-		else
-			topArithmetic(self, index, 3, true, index, false)
-		end
-	elseif group == 5 then -- DD: stack/register move and unordered compare
-		if reg == 0 then
-			const physical = (self.top + index) % 8
-			self.tags[physical] = TAG_EMPTY
-		elseif reg == 1 then
-			fxch(self, index)
-		elseif reg == 2 then
-			if not ensureStack(self, 1) then
-				return
-			end
-			const s, exp, hi, lo = getStPacked(self, 0)
-			setStPacked(self, index, s, exp, hi, lo)
-		elseif reg == 3 then
-			if not ensureStack(self, 1) then
-				return
-			end
-			const s, exp, hi, lo = getStPacked(self, 0)
-			setStPacked(self, index, s, exp, hi, lo)
+		compareRegister(self, 1, quiet)
+		if not blocked then
 			pop(self)
-		elseif reg == 4 then
-			fcomRegister(self, index, false, true)
-		elseif reg == 5 then
-			fcomRegister(self, index, true, true)
-		else
-			invalid(self)
+			pop(self)
 		end
-	elseif group == 6 then -- DE: arithmetic with pop
-		if reg == 0 then
-			topArithmetic(self, index, 0, true, index, true)
-		elseif reg == 1 then
-			topArithmetic(self, index, 2, true, index, true)
-		elseif reg == 2 then
-			fcomRegister(self, index, true, false)
-		elseif reg == 3 then
-			if index == 1 then
-				if ensureStack(self, 2) then
-					const sa, ea, ha, la = getStPacked(self, 0)
-					const sb, eb, hb, lb = getStPacked(self, 1)
-					compareEngine(self, false, sa, ea, ha, la, sb, eb, hb, lb)
-					pop(self)
-					pop(self)
-				end
-			else
-				invalid(self)
+	end
+end
+define(0xDA, REGISTER + 5, comparePopBoth(true)) -- FUCOMPP
+define(0xDE, REGISTER + 3, comparePopBoth(false)) -- FCOMPP
+
+define(0xDB, REGISTER + 5, function(self, cpu, e) -- FUCOMI
+	compareToFlags(self, cpu, e.rm, true)
+end)
+define(0xDB, REGISTER + 6, function(self, cpu, e) -- FCOMI
+	compareToFlags(self, cpu, e.rm, false)
+end)
+define(0xDF, REGISTER + 5, function(self, cpu, e) -- FUCOMIP
+	compareToFlags(self, cpu, e.rm, true)
+	if not blocked then
+		pop(self)
+	end
+end)
+define(0xDF, REGISTER + 6, function(self, cpu, e) -- FCOMIP
+	compareToFlags(self, cpu, e.rm, false)
+	if not blocked then
+		pop(self)
+	end
+end)
+
+define(0xDD, REGISTER + 0, function(self, _cpu, e) -- FFREE
+	self.status = band(self.status, NOT_C1)
+	self.tags[band(self.top + e.rm, 7)] = TAG_EMPTY
+end)
+define(0xDF, REGISTER + 0, function(self, _cpu, e) -- FFREEP
+	self.status = band(self.status, NOT_C1)
+	self.tags[band(self.top + e.rm, 7)] = TAG_EMPTY
+	pop(self)
+end)
+define(0xDD, REGISTER + 2, function(self, _cpu, e) -- FST ST(i)
+	storeRegister(self, e.rm)
+end)
+define(0xDD, REGISTER + 4, function(self, _cpu, e) -- FUCOM
+	compareRegister(self, e.rm, true)
+end)
+define(0xDD, REGISTER + 5, function(self, _cpu, e) -- FUCOMP
+	compareRegister(self, e.rm, true)
+	if not blocked then
+		pop(self)
+	end
+end)
+
+-- The control instructions. FLDCW, FLDENV and FRSTOR still wait for a pending
+-- exception; the FN forms never do.
+local function executeControl(self: Fpu, cpu: any, opcode: number, e: any)
+	const reg = e.reg
+	if e.mod == 3 then
+		if opcode == 0xDF and reg == 4 and e.rm == 0 then -- FNSTSW AX
+			cpu:wr(0, self.status)
+			return
+		elseif opcode == 0xDB and reg == 4 and e.rm < 5 then
+			if e.rm == 2 then -- FNCLEX
+				self.status = band(self.status, 0x7F00)
+				self.pendingMf = false
+			elseif e.rm == 3 then
+				fninit(self)
 			end
-		elseif reg == 4 then
-			topArithmetic(self, index, 1, true, index, true)
-		elseif reg == 5 then
-			topArithmetic(self, index, 1, false, index, true)
-		elseif reg == 6 then
-			topArithmetic(self, index, 3, false, index, true)
-		else
-			topArithmetic(self, index, 3, true, index, true)
+			return -- FNENI, FNDISI and FNSETPM do nothing since the 387
 		end
-	else -- DF: FNSTSW AX / FCOMI(P) / FUCOMI(P)
-		if reg == 4 and index == 0 then
-			cpu:wr(0, band(self.status, 0xFFFF))
-		elseif reg == 5 then
-			compareAndSetFlags(self, cpu, index, true, true)
-		elseif reg == 6 then
-			compareAndSetFlags(self, cpu, index, false, true)
-		else
-			invalid(self)
-		end
+	elseif opcode == 0xD9 and reg == 7 then -- FNSTCW
+		cpu:write16(cpu:linear(e.seg, e.off, 2), self.control)
+		return
+	elseif opcode == 0xDD and reg == 7 then -- FNSTSW m16
+		cpu:write16(cpu:linear(e.seg, e.off, 2), self.status)
+		return
+	elseif opcode == 0xD9 and reg == 6 then
+		fnstenv(self, cpu, e)
+		return
+	elseif opcode == 0xDD and reg == 6 then
+		fnsave(self, cpu, e)
+		return
+	end
+	if self.pendingMf then
+		cpu:fault(16)
+	elseif e.mod ~= 3 and opcode == 0xD9 and reg == 5 then -- FLDCW
+		const control = cpu:read16(cpu:linear(e.seg, e.off, 2))
+		self.control = bor(band(control, CONTROL_BITS), CONTROL_FIXED)
+		refreshPending(self)
+	elseif e.mod ~= 3 and opcode == 0xD9 and reg == 4 then
+		fldenv(self, cpu, e)
+	elseif e.mod ~= 3 and opcode == 0xDD and reg == 4 then
+		frstor(self, cpu, e)
+	else
+		invalid(self) -- reserved encoding
 	end
 end
 
@@ -2843,12 +2891,18 @@ function Fpu.reset(self: Fpu)
 	self.invalidCount = 0
 	self.stackFaultCount = 0
 	self.lastOpcode = 0
+	for index = 0, 7 do
+		self.rSign[index] = 0
+		self.rExp[index] = 0
+		self.rHi[index] = 0
+		self.rLo[index] = 0
+	end
 	fninit(self)
 end
 
 function Fpu.st(self: Fpu, index: number): number
-	const s, e, hi, lo = getStPacked(self, index)
-	return toDoubleNearest(self, s, e, hi, lo)
+	const p = band(self.top + index, 7)
+	return toDouble(self.rSign[p], self.rExp[p], self.rHi[p], self.rLo[p])
 end
 
 function Fpu.tagWord(self: Fpu): number
@@ -2859,19 +2913,6 @@ function Fpu.tagWord(self: Fpu): number
 	return word
 end
 
-local function ignoresPending(opcode: number, e: any): boolean
-	if opcode == 0xDB and e.reg == 4 then
-		return e.rm == 2 or e.rm == 3 -- FNCLEX / FNINIT
-	elseif opcode == 0xDF and e.reg == 4 and e.rm == 0 then
-		return true -- FNSTSW AX
-	elseif opcode == 0xD9 and (e.reg == 4 or e.reg == 6 or e.reg == 7) then
-		return true -- FLDENV / FNSTENV / FNSTCW
-	elseif opcode == 0xDD and (e.reg == 4 or e.reg == 6 or e.reg == 7) then
-		return true -- FRSTOR / FNSAVE / FNSTSW m16
-	end
-	return false
-end
-
 function Fpu.wait(self: Fpu, cpu: any)
 	if self.pendingMf then
 		cpu:fault(16)
@@ -2879,27 +2920,30 @@ function Fpu.wait(self: Fpu, cpu: any)
 end
 
 function Fpu.execute(self: Fpu, cpu: any, opcode: number, e: any)
+	blocked = false
 	self.lastOpcode = opcode
-	if self.pendingMf and not ignoresPending(opcode, e) then
+	if not self.canonical then
+		canonicalize(self)
+	end
+	const mod, reg = e.mod, e.reg
+	const key = (opcode - 0xD8) * 8 + reg + 1
+	const handler = if mod == 3 then OPS[key + REGISTER] else OPS[key]
+	if not handler then
+		executeControl(self, cpu, opcode, e)
+		return
+	end
+	if self.pendingMf then
 		cpu:fault(16)
 		return
 	end
-	const environmentOp = (opcode == 0xD9 and (e.reg == 4 or e.reg == 6))
-		or (opcode == 0xDD and (e.reg == 4 or e.reg == 6))
-	if not environmentOp then
-		self.instIP = cpu.opIP or cpu.ip
-		self.instCS = cpu.cs
-		self.fop = band(opcode, 0x7FF)
-		if e.mod ~= 3 then
-			self.dataIP = e.off or 0
-			self.dataDS = cpu[e.seg or "ds"] or 0
-		end
+	self.instIP = cpu.opIP
+	self.instCS = cpu.cs
+	self.fop = (opcode - 0xD8) * 256 + mod * 64 + reg * 8 + e.rm
+	if mod ~= 3 then
+		self.dataIP = e.off
+		self.dataDS = cpu[e.seg]
 	end
-	if e.mod == 3 then
-		executeRegister(self, cpu, opcode, e)
-	else
-		executeMemory(self, cpu, opcode, e)
-	end
+	handler(self, cpu, e)
 end
 
 function Fpu.new()
@@ -2909,26 +2953,8 @@ function Fpu.new()
 	self.rHi = {}
 	self.rLo = {}
 	self.tags = {}
-	self.top = 0
-	self.control = DEFAULT_CONTROL
-	self.status = 0
-	self.invalidCount = 0
-	self.stackFaultCount = 0
-	self.pendingMf = false
-	self.lastOpcode = 0
-	self.instIP = 0
-	self.instCS = 0
-	self.dataIP = 0
-	self.dataDS = 0
-	self.fop = 0
-	for index = 0, 7 do
-		self.rSign[index] = 0
-		self.rExp[index] = 0
-		self.rHi[index] = 0
-		self.rLo[index] = 0
-		self.tags[index] = TAG_EMPTY
-	end
-	syncTop(self)
+	self.canonical = false
+	Fpu.reset(self)
 	return self
 end
 

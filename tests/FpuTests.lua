@@ -596,7 +596,8 @@ T("fpu_stack_faults", function(expect)
 	m:run(100)
 	expect(fpu.stackFaultCount >= 2, "stack fault count=" .. fpu.stackFaultCount)
 	expect(band(fpu.status, 0x41) == 0x41, string.format("stack status=%04X", fpu.status))
-	expect(fpu:tagWord() == 0xFFFF, string.format("stack tag=%04X", fpu:tagWord()))
+	-- the masked response leaves the indefinite NaN in ST0
+	expect(fpu:tagWord() == 0xBFFF, string.format("stack tag=%04X", fpu:tagWord()))
 end)
 
 T("fpu_unsupported_sets_invalid", function(expect)
@@ -642,20 +643,20 @@ T("fpu_env16_layout", function(expect)
 		0x03, -- FNSTCW [0x320]
 	})
 	m:run(100)
-	expect(m.mem:read16(0x6000 + 0x310) == 0x0700, "16-bit control")
+	expect(m.mem:read16(0x6000 + 0x310) == 0x0740, "16-bit control")
 	const status = m.mem:read16(0x6000 + 0x312)
 	expect(band(status, 0x3800) == 0x3800, string.format("16-bit TOP=%04X", status))
 	expect(
 		m.mem:read16(0x6000 + 0x314) == 0x3FFF,
 		string.format("16-bit tag=%04X", m.mem:read16(0x6000 + 0x314))
 	)
-	expect(m.mem:read16(0x6000 + 0x316) == 0x0104, "16-bit FIP=" .. m.mem:read16(0x6000 + 0x316))
-	expect(m.mem:read16(0x6000 + 0x318) == 0x0600, "16-bit FCS=" .. m.mem:read16(0x6000 + 0x318))
-	expect(m.mem:read16(0x6000 + 0x31A) == 0x0304, "16-bit FDP=" .. m.mem:read16(0x6000 + 0x31A))
-	expect(m.mem:read16(0x6000 + 0x31C) == 0x0600, "16-bit FDS=" .. m.mem:read16(0x6000 + 0x31C))
-	expect(fpu.control == 0x0700, string.format("restored control=%04X", fpu.control))
+	expect(m.mem:read16(0x6000 + 0x316) == 0x6104, "16-bit FIP=" .. m.mem:read16(0x6000 + 0x316))
+	expect(m.mem:read16(0x6000 + 0x318) == 0x0106, "16-bit FOP=" .. m.mem:read16(0x6000 + 0x318))
+	expect(m.mem:read16(0x6000 + 0x31A) == 0x6304, "16-bit FDP=" .. m.mem:read16(0x6000 + 0x31A))
+	expect(m.mem:read16(0x6000 + 0x31C) == 0, "16-bit FDP 19:16=" .. m.mem:read16(0x6000 + 0x31C))
+	expect(fpu.control == 0x0740, string.format("restored control=%04X", fpu.control))
 	expect(fpu.top == 7, "restored TOP=" .. fpu.top)
-	expect(m.mem:read16(0x6000 + 0x320) == 0x0700, "FNSTCW after FLDENV")
+	expect(m.mem:read16(0x6000 + 0x320) == 0x0740, "FNSTCW after FLDENV")
 	closeTo(expect, fpu:st(0), 1.5, "FLDENV left registers intact")
 end)
 
@@ -694,21 +695,26 @@ T("fpu_env32_layout", function(expect)
 		0x03, -- FNSTCW [0x340]
 	})
 	m:run(100)
-	expect(m.mem:read16(0x6000 + 0x310) == 0x0700, "32-bit control")
+	expect(m.mem:read16(0x6000 + 0x310) == 0x0740, "32-bit control")
 	const status = m.mem:read16(0x6000 + 0x314)
 	expect(band(status, 0x3800) == 0x3800, string.format("32-bit TOP=%04X", status))
 	expect(
 		m.mem:read16(0x6000 + 0x318) == 0x3FFF,
 		string.format("32-bit tag=%04X", m.mem:read16(0x6000 + 0x318))
 	)
-	expect(m.mem:read32(0x6000 + 0x31C) == 0x0104, "32-bit FIP=" .. m.mem:read32(0x6000 + 0x31C))
-	expect(band(m.mem:read32(0x6000 + 0x320), 0xFFFF) == 0x0600, "32-bit FCS")
-	expect(band(bit32.rshift(m.mem:read32(0x6000 + 0x320), 16), 0x7FF) == 0xD9, "32-bit FOP")
-	expect(m.mem:read32(0x6000 + 0x324) == 0x0304, "32-bit FDP=" .. m.mem:read32(0x6000 + 0x324))
-	expect(band(m.mem:read32(0x6000 + 0x328), 0xFFFF) == 0x0600, "32-bit FDS")
-	expect(fpu.control == 0x0700, string.format("restored control=%04X", fpu.control))
+	expect(
+		band(m.mem:read32(0x6000 + 0x31C), 0xFFFF) == 0x6104,
+		"32-bit FIP=" .. m.mem:read32(0x6000 + 0x31C)
+	)
+	expect(m.mem:read32(0x6000 + 0x320) == 0x0106, "32-bit FOP and FIP 31:16")
+	expect(
+		band(m.mem:read32(0x6000 + 0x324), 0xFFFF) == 0x6304,
+		"32-bit FDP=" .. m.mem:read32(0x6000 + 0x324)
+	)
+	expect(m.mem:read32(0x6000 + 0x328) == 0, "32-bit FDP 31:16")
+	expect(fpu.control == 0x0740, string.format("restored control=%04X", fpu.control))
 	expect(fpu.top == 7, "restored TOP=" .. fpu.top)
-	expect(m.mem:read16(0x6000 + 0x340) == 0x0700, "FNSTCW after FLDENV")
+	expect(m.mem:read16(0x6000 + 0x340) == 0x0740, "FNSTCW after FLDENV")
 end)
 
 T("fpu_fsave_frstor_roundtrip", function(expect)
@@ -755,7 +761,7 @@ T("fpu_fsave_frstor_roundtrip", function(expect)
 		0x03, -- FNSTCW [0x330]
 	})
 	m:run(100)
-	expect(m.mem:read16(0x6000 + 0x400) == 0x0700, "saved control")
+	expect(m.mem:read16(0x6000 + 0x400) == 0x0740, "saved control")
 	expect(band(m.mem:read16(0x6000 + 0x404), 0x3800) == 0x3000, "saved TOP")
 	expect(
 		m.mem:read16(0x6000 + 0x408) == 0x0FFF,
@@ -769,7 +775,7 @@ T("fpu_fsave_frstor_roundtrip", function(expect)
 	expect(m.mem:read16(0x6000 + 0x42E) == 0x3FFF, "R1 exponent")
 	closeTo(expect, readF64(m, 0x320), 4.0, "FRSTOR ST0")
 	closeTo(expect, readF64(m, 0x328), 1.5, "FRSTOR ST1")
-	expect(m.mem:read16(0x6000 + 0x330) == 0x0700, "FRSTOR control")
+	expect(m.mem:read16(0x6000 + 0x330) == 0x0740, "FRSTOR control")
 	expect(fpu:tagWord() == 0xFFFF, string.format("post-restore tag=%04X", fpu:tagWord()))
 end)
 
@@ -787,8 +793,8 @@ T("fpu_fstenv_masks_exceptions", function(expect)
 		0x03, -- FNSTENV [0x310]
 	})
 	m:run(100)
-	expect(m.mem:read16(0x6000 + 0x310) == 0x0700, "saved control was masked")
-	expect(fpu.control == 0x073F, string.format("live control=%04X", fpu.control))
+	expect(m.mem:read16(0x6000 + 0x310) == 0x0740, "saved control was masked")
+	expect(fpu.control == 0x077F, string.format("live control=%04X", fpu.control))
 end)
 
 T("fpu_fsave16_roundtrip", function(expect)
@@ -1089,7 +1095,7 @@ T("fpu_fnstsw_fnstenv_do_not_trigger_mf", function(expect)
 	expect(band(m.cpu.r[1], 0x0081) == 0x0081, string.format("FNSTSW AX=%04X", m.cpu.r[1]))
 	m:run(1)
 	expect((m.cpu.intCounts[16] or 0) == 0, "FNSTENV triggered #MF")
-	expect(m.mem:read16(0x6000 + 0x312) == band(fpu.status, 0xFFFF), "FNSTENV status image")
+	expect(band(m.mem:read16(0x6000 + 0x312), 0x8081) == 0x8081, "FNSTENV status image")
 	expect(fpu.control == 0x037F, string.format("FNSTENV control=%04X", fpu.control))
 	expect(not fpu.pendingMf, "FNSTENV masking left #MF pending")
 	m:run(1)
@@ -1211,11 +1217,11 @@ T("fpu_transcendental_and_constants", function(expect)
 		0xD9,
 		0x1E,
 		0x34,
-		0x03, -- FSTP [0x334] (sine)
+		0x03, -- FSTP [0x334] (cosine)
 		0xD9,
 		0x1E,
 		0x38,
-		0x03, -- FSTP [0x338] (cosine)
+		0x03, -- FSTP [0x338] (sine)
 	})
 	m:run(100)
 	closeTo(expect, readF32(m, 0x320), 1.0, "FSQRT/FCHS/FABS")
@@ -1223,8 +1229,8 @@ T("fpu_transcendental_and_constants", function(expect)
 	expect(math.abs(readF32(m, 0x328)) < 1e-7, string.format("FSIN(pi)=%g", readF32(m, 0x328)))
 	closeTo(expect, readF32(m, 0x32C), -1.0, "FCOS(pi)")
 	closeTo(expect, readF32(m, 0x330), 0.0, "F2XM1(0)")
-	expect(math.abs(readF32(m, 0x334)) < 1e-7, string.format("FSINCOS sin=%g", readF32(m, 0x334)))
-	closeTo(expect, readF32(m, 0x338), -1.0, "FSINCOS cos")
+	closeTo(expect, readF32(m, 0x334), -1.0, "FSINCOS cos")
+	expect(math.abs(readF32(m, 0x338)) < 1e-7, string.format("FSINCOS sin=%g", readF32(m, 0x338)))
 	expect(fpu.top == 0 and fpu:tagWord() == 0xFFFF, "transcendental stack not empty")
 end)
 
@@ -1239,7 +1245,7 @@ end)
 -- 29 fcos, 30 fptan, 31 fsincos, 32 fpatan, 33+ constants
 const VECTOR_OPS = {
 	[0] = { 0xDE, 0xC1 },
-	[1] = { 0xDE, 0xE1 },
+	[1] = { 0xDE, 0xE9 },
 	[2] = { 0xDE, 0xC9 },
 	[3] = { 0xDE, 0xF9 },
 	[5] = { 0xD9, 0xFA },
@@ -1310,7 +1316,6 @@ const M80_RESULT = {
 	[39] = true,
 }
 const TWO_STORE = { [12] = true, [30] = true, [31] = true }
-const STORE_B_FIRST = { [30] = true }
 
 local function putM80(m, slot, se, hi, lo)
 	local buf = buffer.create(10)
@@ -1411,7 +1416,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0x80000000,
 			0x0,
-			0x8,
+			0x228,
 		},
 		{
 			"add_maxmax_pc24",
@@ -1606,7 +1611,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0xc0000000,
 			0x1,
-			0x0,
+			0x1,
 		},
 		{
 			"add_one_snan",
@@ -1621,7 +1626,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0xc0000000,
 			0x1,
-			0x0,
+			0x1,
 		},
 		{
 			"add_nanp_qnan",
@@ -1849,7 +1854,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0x80000000,
 			0x0,
-			0x8,
+			0x228,
 		},
 		{
 			"mul_max_two_rcz",
@@ -1864,7 +1869,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7ffe,
 			0xffffffff,
 			0xffffffff,
-			0x8,
+			0x28,
 		},
 		{
 			"mul_min_half",
@@ -1879,7 +1884,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x40000000,
 			0x0,
-			0x2,
+			0x0,
 		},
 		{
 			"mul_maxsub_two",
@@ -1910,7 +1915,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x60000000,
 			0x0,
-			0x32,
+			0x30,
 		},
 		{
 			"mul_zero_inf",
@@ -1982,9 +1987,9 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x1,
-			0x4027,
+			0x3fff,
+			0x80000000,
 			0x0,
-			0x800000,
 			0x20,
 		},
 		{
@@ -1997,8 +2002,8 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x1,
-			0x400a,
-			0x100000,
+			0x3fff,
+			0x80000000,
 			0x0,
 			0x20,
 		},
@@ -2012,9 +2017,9 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x2000000,
-			0x4027,
+			0x3fff,
+			0x80000000,
 			0x0,
-			0x800000,
 			0x20,
 		},
 		{
@@ -2075,7 +2080,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x20000000,
 			0x0,
-			0x32,
+			0x30,
 		},
 		{
 			"div_min_three",
@@ -2090,7 +2095,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x2aaaaaaa,
 			0xaaaaaaab,
-			0x232,
+			0x230,
 		},
 		{
 			"div_minsub_three",
@@ -2120,7 +2125,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0x80000000,
 			0x0,
-			0x8,
+			0x228,
 		},
 		{
 			"div_max_min_rcz",
@@ -2135,7 +2140,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7ffe,
 			0xffffffff,
 			0xffffffff,
-			0x8,
+			0x28,
 		},
 		{ "div_zero_zero", 3, 0x37f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xffff, 0xc0000000, 0x0, 0x1 },
 		{
@@ -2269,9 +2274,9 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
-			0x4025,
+			0x3ffd,
+			0xaaaaab00,
 			0x0,
-			0xaaaaab,
 			0x220,
 		},
 		{
@@ -2422,9 +2427,9 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x0,
 			0x0,
-			0x4027,
+			0x3fff,
+			0xb504f300,
 			0x0,
-			0xb504f3,
 			0x20,
 		},
 		{
@@ -2638,7 +2643,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0x80000000,
 			0x0,
-			0x8,
+			0x228,
 		},
 		{
 			"scl_min_p65",
@@ -2684,7 +2689,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7fff,
 			0x80000000,
 			0x0,
-			0x8,
+			0x228,
 		},
 		{
 			"scl_pi_one5",
@@ -2711,10 +2716,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
+			0x3fff,
+			0x80000000,
 			0x0,
 			0x0,
-			0x0,
-			0x4200,
 		},
 		{
 			"prem_7_3",
@@ -2727,9 +2732,9 @@ T("fpu_80bit_vectors", function(expect)
 			0xc0000000,
 			0x0,
 			0x4000,
-			0xc0000000,
+			0x80000000,
 			0x0,
-			0x0,
+			0x100,
 		},
 		{
 			"prem1_7_3",
@@ -2741,25 +2746,25 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
-			0x4000,
-			0xc0000000,
+			0xbfff,
+			0x80000000,
 			0x0,
-			0x0,
+			0x300,
 		},
 		{
 			"prem_9_3",
 			10,
 			0x37f,
 			0x4002,
-			0x20000000,
+			0x90000000,
 			0x0,
 			0x4000,
 			0xc0000000,
 			0x0,
-			0x3fff,
-			0x80000000,
 			0x0,
-			0x200,
+			0x0,
+			0x0,
+			0x4200,
 		},
 		{
 			"prem_n7_3",
@@ -2771,10 +2776,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
-			0x4000,
-			0xc0000000,
+			0xc000,
+			0x80000000,
 			0x0,
-			0x0,
+			0x100,
 		},
 		{
 			"prem_p2e70_3",
@@ -2786,10 +2791,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
-			0x4000,
-			0xc0000000,
+			0x401f,
+			0x80000000,
 			0x0,
-			0x0,
+			0x400,
 		},
 		{
 			"prem_p2e70_pi",
@@ -2801,10 +2806,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc90fdaa2,
 			0x2168c235,
-			0x4000,
-			0xc90fdaa2,
-			0x2168c235,
-			0x0,
+			0x4020,
+			0x9d7afea0,
+			0x151ef363,
+			0x400,
 		},
 		{
 			"prem1_3_2",
@@ -2819,22 +2824,22 @@ T("fpu_80bit_vectors", function(expect)
 			0xbfff,
 			0x80000000,
 			0x0,
-			0x200,
+			0x4000,
 		},
 		{
 			"prem1_5_2",
 			11,
 			0x37f,
 			0x4001,
-			0x40000000,
+			0xa0000000,
 			0x0,
 			0x4000,
 			0x80000000,
 			0x0,
+			0x3fff,
+			0x80000000,
 			0x0,
-			0x0,
-			0x0,
-			0x200,
+			0x4000,
 		},
 		{
 			"prem1_7_2",
@@ -2846,10 +2851,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0x80000000,
 			0x0,
-			0x4000,
-			0x80000000,
 			0x0,
 			0x0,
+			0x0,
+			0x4300,
 		},
 		{
 			"prem_1_2",
@@ -2861,10 +2866,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0x80000000,
 			0x0,
+			0x3fff,
+			0x80000000,
 			0x0,
 			0x0,
-			0x0,
-			0x4000,
 		},
 		{
 			"prem1_half_one",
@@ -2876,12 +2881,12 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x0,
+			0x3ffe,
+			0x80000000,
 			0x0,
 			0x0,
-			0x0,
-			0x4000,
 		},
-		{ "prem_den", 10, 0x37f, 0x0, 0x0, 0x1, 0x4000, 0xc0000000, 0x0, 0x0, 0x0, 0x0, 0x2 },
+		{ "prem_den", 10, 0x37f, 0x0, 0x0, 0x1, 0x4000, 0xc0000000, 0x0, 0x0, 0x0, 0x1, 0x2 },
 		{
 			"prem_inf_3",
 			10,
@@ -2892,12 +2897,26 @@ T("fpu_80bit_vectors", function(expect)
 			0x4000,
 			0xc0000000,
 			0x0,
+			0xffff,
+			0xc0000000,
+			0x0,
+			0x1,
+		},
+		{
+			"prem_3_0",
+			10,
+			0x37f,
 			0x4000,
 			0xc0000000,
 			0x0,
 			0x0,
+			0x0,
+			0x0,
+			0xffff,
+			0xc0000000,
+			0x0,
+			0x1,
 		},
-		{ "prem_3_0", 10, 0x37f, 0x4000, 0xc0000000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 },
 		{
 			"prem_qnan",
 			10,
@@ -2920,11 +2939,11 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x0,
+			0x0,
+			0x0,
+			0x0,
 			0x3fff,
 			0x80000000,
-			0x0,
-			0x0,
-			0x0,
 			0x0,
 			0x0,
 		},
@@ -2936,11 +2955,11 @@ T("fpu_80bit_vectors", function(expect)
 			0xc90fdaa2,
 			0x2168c235,
 			0x3fff,
-			0xc90fdaa2,
-			0x2168c235,
-			0x3fff,
 			0x80000000,
 			0x0,
+			0x3fff,
+			0xc90fdaa2,
+			0x2168c235,
 			0x0,
 		},
 		{
@@ -2950,11 +2969,11 @@ T("fpu_80bit_vectors", function(expect)
 			0x1,
 			0x80000000,
 			0x0,
-			0x3fff,
-			0x80000000,
-			0x0,
 			0xc00c,
 			0xfff80000,
+			0x0,
+			0x3fff,
+			0x80000000,
 			0x0,
 			0x0,
 		},
@@ -2965,13 +2984,13 @@ T("fpu_80bit_vectors", function(expect)
 			0x8000,
 			0x0,
 			0x0,
-			0x8000,
-			0x0,
-			0x0,
 			0xffff,
 			0x80000000,
 			0x0,
+			0x8000,
 			0x0,
+			0x0,
+			0x4,
 		},
 		{
 			"xtr_minsub",
@@ -2980,11 +2999,11 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x0,
 			0x1,
-			0x3fff,
-			0x80000000,
-			0x0,
 			0xc00d,
 			0x807a0000,
+			0x0,
+			0x3fff,
+			0x80000000,
 			0x0,
 			0x2,
 		},
@@ -3092,7 +3111,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x7f800000,
 			0x0,
 			0x0,
-			0x220,
+			0x228,
 		},
 		{
 			"fst32_max_rcz",
@@ -3104,10 +3123,10 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x0,
 			0x0,
-			0x6b000000,
+			0x7f7fffff,
 			0x0,
 			0x0,
-			0x20,
+			0x28,
 		},
 		{ "fst32_den", 14, 0x37f, 0x3f80, 0x80000000, 0x0, 0x0, 0x0, 0x0, 0x400000, 0x0, 0x0, 0x0 },
 		{ "fist64_25", 15, 0x37f, 0x4000, 0xa0000000, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x0, 0x20 },
@@ -3185,8 +3204,8 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x0,
 			0x0,
-			0xffffffff,
-			0xffffffff,
+			0x0,
+			0xc0000000,
 			0xffff,
 			0x1,
 		},
@@ -3448,7 +3467,7 @@ T("fpu_80bit_vectors", function(expect)
 			0x0,
 			0x0,
 			0x0,
-			0x4500,
+			0x4501,
 		},
 		{
 			"comi_gt",
@@ -3532,14 +3551,14 @@ T("fpu_80bit_vectors", function(expect)
 			0x3fff,
 			0x80000000,
 			0x0,
-			0x0,
+			0x20,
 		},
 		{
 			"fyl2x_1_5",
 			26,
 			0x37f,
 			0x4001,
-			0x40000000,
+			0xa0000000,
 			0x0,
 			0x3fff,
 			0x80000000,
@@ -3553,8 +3572,8 @@ T("fpu_80bit_vectors", function(expect)
 		{ "fsin_p0", 28, 0x37f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 },
 		{ "fsin_n0", 28, 0x37f, 0x8000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x8000, 0x0, 0x0, 0x0 },
 		{ "fcos_p0", 29, 0x37f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3fff, 0x80000000, 0x0, 0x0 },
-		{ "fptan_p0", 30, 0x37f, 0x0, 0x0, 0x0, 0x3fff, 0x80000000, 0x0, 0x0, 0x0, 0x0, 0x0 },
-		{ "fsincos_p0", 31, 0x37f, 0x0, 0x0, 0x0, 0x3fff, 0x80000000, 0x0, 0x0, 0x0, 0x0, 0x0 },
+		{ "fptan_p0", 30, 0x37f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3fff, 0x80000000, 0x0, 0x0 },
+		{ "fsincos_p0", 31, 0x37f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3fff, 0x80000000, 0x0, 0x0 },
 		{
 			"fsin_big_c2",
 			28,
@@ -3601,11 +3620,12 @@ T("fpu_80bit_vectors", function(expect)
 		for k = 0, 3 do
 			code[#code + 1] = band(rshift(slotCW, k * 8), 0xFF)
 		end
+		const swapped = op == 9 or op == 10 or op == 11 -- A is ST0 for fscale and fprem
 		if op ~= 18 and op ~= 19 and op ~= 20 then
 			code[#code + 1] = 0xDB
 			code[#code + 1] = 0x2E
 			for k = 0, 3 do
-				code[#code + 1] = band(rshift(slotA, k * 8), 0xFF)
+				code[#code + 1] = band(rshift(if swapped then slotB else slotA, k * 8), 0xFF)
 			end
 		end
 		const binaryOp = op == 0
@@ -3625,7 +3645,7 @@ T("fpu_80bit_vectors", function(expect)
 			code[#code + 1] = 0xDB
 			code[#code + 1] = 0x2E
 			for k = 0, 3 do
-				code[#code + 1] = band(rshift(slotB, k * 8), 0xFF)
+				code[#code + 1] = band(rshift(if swapped then slotA else slotB, k * 8), 0xFF)
 			end
 		end
 		const opBytes = VECTOR_OPS[op]
@@ -3639,6 +3659,17 @@ T("fpu_80bit_vectors", function(expect)
 			for k = 0, 3 do
 				code[#code + 1] = band(rshift(slotA, k * 8), 0xFF)
 			end
+		end
+		-- read the status before FSTP m80, which clears C1
+		local function storeStatus()
+			code[#code + 1] = 0xDD
+			code[#code + 1] = 0x3E
+			for k = 0, 3 do
+				code[#code + 1] = band(rshift(slotSW, k * 8), 0xFF)
+			end
+		end
+		if op ~= 24 and not BYTE_RESULT[op] then
+			storeStatus()
 		end
 		if op == 18 or op == 19 or op == 20 or M80_RESULT[op] then
 			code[#code + 1] = 0xDB
@@ -3655,12 +3686,7 @@ T("fpu_80bit_vectors", function(expect)
 			end
 		end
 		if TWO_STORE[op] then
-			local first, second
-			if STORE_B_FIRST[op] then
-				first, second = slotB, slotR
-			else
-				first, second = slotR, slotB
-			end
+			const first, second = slotR, slotB -- ST0, then ST1
 			code[#code + 1] = 0xDB
 			code[#code + 1] = 0x3E
 			for k = 0, 3 do
@@ -3672,12 +3698,8 @@ T("fpu_80bit_vectors", function(expect)
 				code[#code + 1] = band(rshift(second, k * 8), 0xFF)
 			end
 		end
-		if op ~= 24 then
-			code[#code + 1] = 0xDD
-			code[#code + 1] = 0x3E
-			for k = 0, 3 do
-				code[#code + 1] = band(rshift(slotSW, k * 8), 0xFF)
-			end
+		if BYTE_RESULT[op] then
+			storeStatus()
 		end
 		putCode(m, code)
 		m.cpu.ip = 0x100
@@ -3707,7 +3729,7 @@ T("fpu_80bit_vectors", function(expect)
 					v[13]
 				)
 			end
-		elseif M80_RESULT[op] or op == 18 or op == 19 or op == 20 then
+		elseif M80_RESULT[op] or TWO_STORE[op] or op == 18 or op == 19 or op == 20 then
 			local gotLo = m.mem:read32(0x6000 + slotR)
 			local gotHi = m.mem:read32(0x6000 + slotR + 4)
 			local gotSe = m.mem:read16(0x6000 + slotR + 8)
@@ -3756,6 +3778,1205 @@ T("fpu_80bit_vectors", function(expect)
 		end
 	end
 	expect(failed == 0, string.format("%d/%d 80-bit vectors failed", failed, #VECTORS))
+end)
+
+---------------------------------------------------------------------
+-- single instructions, every expectation recorded from a hardware x87
+---------------------------------------------------------------------
+
+-- flat memory with just enough of the Cpu interface for Fpu.execute
+local function stubCpu(mode)
+	const mem = buffer.create(512)
+	const cpu = { flags = 0, opIP = 0, cs = 0, ds = 0, operand32 = true, ax = 0, faults = 0 }
+	cpu.linear = function(_, _, off)
+		return off
+	end
+	cpu.isProtected = function()
+		return mode ~= "real"
+	end
+	cpu.isV86 = function()
+		return mode == "v86"
+	end
+	cpu.read8 = function(_, a)
+		return buffer.readu8(mem, a)
+	end
+	cpu.read16 = function(_, a)
+		return buffer.readu16(mem, a)
+	end
+	cpu.read32 = function(_, a)
+		return buffer.readu32(mem, a)
+	end
+	cpu.write8 = function(_, a, v)
+		buffer.writeu8(mem, a, v)
+	end
+	cpu.write16 = function(_, a, v)
+		buffer.writeu16(mem, a, v)
+	end
+	cpu.write32 = function(_, a, v)
+		buffer.writeu32(mem, a, v)
+	end
+	cpu.wr = function(_, _, v)
+		cpu.ax = v
+	end
+	cpu.fault = function()
+		cpu.faults += 1
+	end
+	return cpu, mem
+end
+
+local function execute(fpu, cpu, opcode, modrm, off)
+	const e = { mod = rshift(modrm, 6), reg = band(rshift(modrm, 3), 7), rm = band(modrm, 7) }
+	if e.mod ~= 3 then
+		e.off, e.seg = off, "ds"
+	end
+	fpu:execute(cpu, opcode, e)
+end
+
+local function hexBytes(mem, off, count)
+	const out = {}
+	for index = 0, count - 1 do
+		out[index + 1] = string.format("%02X", buffer.readu8(mem, off + index))
+	end
+	return table.concat(out)
+end
+
+-- puts a register stack, top first, into `fpu` the way FRSTOR would
+local function loadStack(fpu, stack, control)
+	const regs = string.split(stack, " ")
+	const count = if stack == "" then 0 else #regs
+	fpu:reset()
+	fpu.control = bor(control, 0x40)
+	fpu.top = (8 - count) % 8
+	for index = 0, count - 1 do
+		const p = (fpu.top + index) % 8
+		const text = regs[index + 1]
+		const se = tonumber(string.sub(text, 1, 4), 16)
+		const hi, lo = tonumber(string.sub(text, 6, 13), 16), tonumber(string.sub(text, 14), 16)
+		const e = band(se, 0x7FFF)
+		fpu.rSign[p], fpu.rExp[p], fpu.rHi[p], fpu.rLo[p] = rshift(se, 15), e, hi, lo
+		fpu.tags[p] = if e == 0
+				and hi == 0
+				and lo == 0
+			then 1
+			elseif e == 0 or e == 0x7FFF or hi < 0x80000000 then 2
+			else 0
+	end
+	fpu.status = bor(bit32.lshift(fpu.top, 11), 0x0200)
+end
+
+local function dumpStack(fpu)
+	const out = {}
+	for index = 0, 7 do
+		const p = (fpu.top + index) % 8
+		if fpu.tags[p] ~= 3 then
+			out[#out + 1] = string.format(
+				"%d=%04X:%08X%08X",
+				index,
+				fpu.rSign[p] * 0x8000 + fpu.rExp[p],
+				fpu.rHi[p],
+				fpu.rLo[p]
+			)
+		end
+	end
+	return table.concat(out, " ")
+end
+
+-- name, opcode and modrm, control, stack before (ST0 first), memory operand,
+-- status after, tag word after, registers after, memory written. C1 is set
+-- beforehand, so an instruction that must clear it is seen doing so.
+const HARDWARE = {
+	{
+		"fxtract order",
+		"D9F4",
+		0x037F,
+		"4000:C90FDAA22168C235",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=3FFF:C90FDAA22168C235 1=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fxtract negative",
+		"D9F4",
+		0x037F,
+		"BFFB:C000000000000000",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=BFFF:C000000000000000 1=C001:8000000000000000",
+		"",
+	},
+	{
+		"fxtract zero",
+		"D9F4",
+		0x037F,
+		"8000:0000000000000000",
+		"",
+		0x3004,
+		0x9FFF,
+		"0=8000:0000000000000000 1=FFFF:8000000000000000",
+		"",
+	},
+	{
+		"fxtract infinity",
+		"D9F4",
+		0x037F,
+		"FFFF:8000000000000000",
+		"",
+		0x3000,
+		0xAFFF,
+		"0=FFFF:8000000000000000 1=7FFF:8000000000000000",
+		"",
+	},
+	{
+		"fxtract qnan",
+		"D9F4",
+		0x037F,
+		"7FFF:C000000000001234",
+		"",
+		0x3000,
+		0xAFFF,
+		"0=7FFF:C000000000001234 1=7FFF:C000000000001234",
+		"",
+	},
+	{
+		"fxtract denormal",
+		"D9F4",
+		0x037F,
+		"0000:0000000000000001",
+		"",
+		0x3002,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=C00D:807A000000000000",
+		"",
+	},
+	{
+		"fxtract overflow",
+		"D9F4",
+		0x037F,
+		"3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000",
+		"",
+		0x3A41,
+		0x8002,
+		"0=FFFF:C000000000000000 1=FFFF:C000000000000000 2=3FFF:8000000000000000 3=3FFF:8000000000000000 4=3FFF:8000000000000000 5=3FFF:8000000000000000 6=3FFF:8000000000000000 7=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fxtract underflow",
+		"D9F4",
+		0x037F,
+		"",
+		"",
+		0x3841,
+		0xBFFE,
+		"0=FFFF:C000000000000000 1=FFFF:C000000000000000",
+		"",
+	},
+	{
+		"fbstp qnan",
+		"DF32",
+		0x037F,
+		"7FFF:C000000000001234",
+		"",
+		0x0001,
+		0xFFFF,
+		"",
+		"00000000000000C0FFFF",
+	},
+	{
+		"fbstp 10^18",
+		"DF32",
+		0x037F,
+		"403A:DE0B6B3A76400000",
+		"",
+		0x0001,
+		0xFFFF,
+		"",
+		"00000000000000C0FFFF",
+	},
+	{
+		"fbstp 10^18-1",
+		"DF32",
+		0x037F,
+		"C03A:DE0B6B3A763FFFF0",
+		"",
+		0x0000,
+		0xFFFF,
+		"",
+		"99999999999999999980",
+	},
+	{
+		"fbstp -0",
+		"DF32",
+		0x037F,
+		"8000:0000000000000000",
+		"",
+		0x0000,
+		0xFFFF,
+		"",
+		"00000000000000000080",
+	},
+	{ "fbstp empty", "DF32", 0x037F, "", "", 0x0841, 0xFFFF, "", "00000000000000C0FFFF" },
+	{
+		"fbstp rounds",
+		"DF32",
+		0x037F,
+		"4000:A000000000000000",
+		"",
+		0x0020,
+		0xFFFF,
+		"",
+		"02000000000000000000",
+	},
+	{
+		"fbld -0",
+		"DF22",
+		0x037F,
+		"",
+		"00000000000000000080",
+		0x3800,
+		0x7FFF,
+		"0=8000:0000000000000000",
+		"",
+	},
+	{
+		"fbld max",
+		"DF22",
+		0x037F,
+		"",
+		"99999999999999999900",
+		0x3800,
+		0x3FFF,
+		"0=403A:DE0B6B3A763FFFF0",
+		"",
+	},
+	{
+		"fbld ignores sign byte low bits",
+		"DF22",
+		0x037F,
+		"",
+		"120000000000000000FF",
+		0x3800,
+		0x3FFF,
+		"0=C002:C000000000000000",
+		"",
+	},
+	{
+		"fbld overflow",
+		"DF22",
+		0x037F,
+		"3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000",
+		"12000000000000000000",
+		0x3A41,
+		0x8000,
+		"0=FFFF:C000000000000000 1=3FFF:8000000000000000 2=3FFF:8000000000000000 3=3FFF:8000000000000000 4=3FFF:8000000000000000 5=3FFF:8000000000000000 6=3FFF:8000000000000000 7=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fsubp st1,st0",
+		"DEE9",
+		0x037F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3800,
+		0x3FFF,
+		"0=4000:8000000000000000",
+		"",
+	},
+	{
+		"fsubrp st1,st0",
+		"DEE1",
+		0x037F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3800,
+		0x3FFF,
+		"0=C000:8000000000000000",
+		"",
+	},
+	{
+		"fsub st1,st0",
+		"DCE9",
+		0x037F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fsubr st1,st0",
+		"DCE1",
+		0x037F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=C000:8000000000000000",
+		"",
+	},
+	{
+		"fdivp st1,st0",
+		"DEF9",
+		0x037F,
+		"4000:8000000000000000 4001:E000000000000000",
+		"",
+		0x3800,
+		0x3FFF,
+		"0=4000:E000000000000000",
+		"",
+	},
+	{
+		"fdivrp st1,st0",
+		"DEF1",
+		0x037F,
+		"4000:8000000000000000 4001:E000000000000000",
+		"",
+		0x3820,
+		0x3FFF,
+		"0=3FFD:9249249249249249",
+		"",
+	},
+	{
+		"fadd empty",
+		"D8C1",
+		0x037F,
+		"3FFF:8000000000000000",
+		"",
+		0x3841,
+		0xBFFF,
+		"0=FFFF:C000000000000000",
+		"",
+	},
+	{
+		"fld1 overflow C1",
+		"D9E8",
+		0x037F,
+		"3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000 3FFF:8000000000000000",
+		"",
+		0x3A41,
+		0x8000,
+		"0=FFFF:C000000000000000 1=3FFF:8000000000000000 2=3FFF:8000000000000000 3=3FFF:8000000000000000 4=3FFF:8000000000000000 5=3FFF:8000000000000000 6=3FFF:8000000000000000 7=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fld st(i) empty",
+		"D9C3",
+		0x037F,
+		"3FFF:8000000000000000",
+		"",
+		0x3041,
+		0x2FFF,
+		"0=FFFF:C000000000000000 1=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fxch empty",
+		"D9C9",
+		0x037F,
+		"3FFF:8000000000000000",
+		"",
+		0x3841,
+		0xBFFC,
+		"0=FFFF:C000000000000000 1=3FFF:8000000000000000",
+		"",
+	},
+	{ "fst m32 empty", "D912", 0x037F, "", "", 0x0041, 0xFFFF, "", "0000C0FF000000000000" },
+	{ "fstp m64 empty", "DD1A", 0x037F, "", "", 0x0841, 0xFFFF, "", "000000000000F8FF0000" },
+	{ "fistp m16 empty", "DF1A", 0x037F, "", "", 0x0841, 0xFFFF, "", "00800000000000000000" },
+	{ "fstp m80 empty", "DB3A", 0x037F, "", "", 0x0841, 0xFFFF, "", "00000000000000C0FFFF" },
+	{
+		"fcom empty",
+		"D8D1",
+		0x037F,
+		"3FFF:8000000000000000",
+		"",
+		0x7D41,
+		0x3FFF,
+		"0=3FFF:8000000000000000",
+		"",
+	},
+	{ "fxam empty", "D9E5", 0x037F, "", "", 0x4100, 0xFFFF, "", "" },
+	{
+		"fxam -0",
+		"D9E5",
+		0x037F,
+		"8000:0000000000000000",
+		"",
+		0x7A00,
+		0x7FFF,
+		"0=8000:0000000000000000",
+		"",
+	},
+	{
+		"fxam -inf",
+		"D9E5",
+		0x037F,
+		"FFFF:8000000000000000",
+		"",
+		0x3F00,
+		0xBFFF,
+		"0=FFFF:8000000000000000",
+		"",
+	},
+	{
+		"fxam nan",
+		"D9E5",
+		0x037F,
+		"7FFF:A000000000005678",
+		"",
+		0x3900,
+		0xBFFF,
+		"0=7FFF:A000000000005678",
+		"",
+	},
+	{
+		"fxam denormal",
+		"D9E5",
+		0x037F,
+		"0000:0000000000000001",
+		"",
+		0x7C00,
+		0xBFFF,
+		"0=0000:0000000000000001",
+		"",
+	},
+	{
+		"fxam normal",
+		"D9E5",
+		0x037F,
+		"BFFF:8000000000000000",
+		"",
+		0x3E00,
+		0x3FFF,
+		"0=BFFF:8000000000000000",
+		"",
+	},
+	{
+		"fxam unnormal",
+		"D9E5",
+		0x037F,
+		"3FFF:0000000000000001",
+		"",
+		0x3800,
+		0xBFFF,
+		"0=3FFF:0000000000000001",
+		"",
+	},
+	{
+		"fcom qnan",
+		"D8D1",
+		0x037F,
+		"3FFF:8000000000000000 7FFF:C000000000001234",
+		"",
+		0x7501,
+		0x8FFF,
+		"0=3FFF:8000000000000000 1=7FFF:C000000000001234",
+		"",
+	},
+	{
+		"fucom qnan",
+		"DDE1",
+		0x037F,
+		"3FFF:8000000000000000 7FFF:C000000000001234",
+		"",
+		0x7500,
+		0x8FFF,
+		"0=3FFF:8000000000000000 1=7FFF:C000000000001234",
+		"",
+	},
+	{
+		"fucom snan",
+		"DDE1",
+		0x037F,
+		"3FFF:8000000000000000 7FFF:A000000000005678",
+		"",
+		0x7501,
+		0x8FFF,
+		"0=3FFF:8000000000000000 1=7FFF:A000000000005678",
+		"",
+	},
+	{
+		"fcom less",
+		"D8D1",
+		0x037F,
+		"3FFF:8000000000000000 4000:8000000000000000",
+		"",
+		0x3100,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fcom -0 +0",
+		"D8D1",
+		0x037F,
+		"8000:0000000000000000 0000:0000000000000000",
+		"",
+		0x7000,
+		0x5FFF,
+		"0=8000:0000000000000000 1=0000:0000000000000000",
+		"",
+	},
+	{
+		"fcom denormal",
+		"D8D1",
+		0x037F,
+		"0000:0000000000000001 3FFF:8000000000000000",
+		"",
+		0x3102,
+		0x2FFF,
+		"0=0000:0000000000000001 1=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"ftst negative",
+		"D9E4",
+		0x037F,
+		"BFFF:8000000000000000",
+		"",
+		0x3900,
+		0x3FFF,
+		"0=BFFF:8000000000000000",
+		"",
+	},
+	{
+		"ftst qnan",
+		"D9E4",
+		0x037F,
+		"7FFF:C000000000001234",
+		"",
+		0x7D01,
+		0xBFFF,
+		"0=7FFF:C000000000001234",
+		"",
+	},
+	{
+		"fprem 7 % 2",
+		"D9F8",
+		0x037F,
+		"4001:E000000000000000 4000:8000000000000000",
+		"",
+		0x7200,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fprem -7 % 2",
+		"D9F8",
+		0x037F,
+		"C001:E000000000000000 4000:8000000000000000",
+		"",
+		0x7200,
+		0x0FFF,
+		"0=BFFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fprem partial C2",
+		"D9F8",
+		0x037F,
+		"4063:8000000000000000 4000:C000000000000000",
+		"",
+		0x3400,
+		0x0FFF,
+		"0=403F:8000000000000000 1=4000:C000000000000000",
+		"",
+	},
+	{
+		"fprem1 7 % 2",
+		"D9F5",
+		0x037F,
+		"4001:E000000000000000 4000:8000000000000000",
+		"",
+		0x3100,
+		0x0FFF,
+		"0=BFFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fprem1 tie to even",
+		"D9F5",
+		0x037F,
+		"4001:A000000000000000 4000:8000000000000000",
+		"",
+		0x7000,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"fprem1 quotient 0",
+		"D9F5",
+		0x037F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=3FFF:8000000000000000 1=4000:C000000000000000",
+		"",
+	},
+	{
+		"fprem x % 0",
+		"D9F8",
+		0x037F,
+		"3FFF:8000000000000000 0000:0000000000000000",
+		"",
+		0x3001,
+		0x6FFF,
+		"0=FFFF:C000000000000000 1=0000:0000000000000000",
+		"",
+	},
+	{
+		"fprem x % inf",
+		"D9F8",
+		0x037F,
+		"3FFF:8000000000000000 7FFF:8000000000000000",
+		"",
+		0x3000,
+		0x8FFF,
+		"0=3FFF:8000000000000000 1=7FFF:8000000000000000",
+		"",
+	},
+	{
+		"fist 2.5 nearest",
+		"DB12",
+		0x037F,
+		"4000:A000000000000000",
+		"",
+		0x3820,
+		0x3FFF,
+		"0=4000:A000000000000000",
+		"02000000000000000000",
+	},
+	{
+		"fist 3.5 nearest",
+		"DB12",
+		0x037F,
+		"4000:E000000000000000",
+		"",
+		0x3A20,
+		0x3FFF,
+		"0=4000:E000000000000000",
+		"04000000000000000000",
+	},
+	{
+		"fist -2.5 down",
+		"DB12",
+		0x077F,
+		"C000:A000000000000000",
+		"",
+		0x3A20,
+		0x3FFF,
+		"0=C000:A000000000000000",
+		"FDFFFFFF000000000000",
+	},
+	{
+		"fist 2.5 up",
+		"DB12",
+		0x0B7F,
+		"4000:A000000000000000",
+		"",
+		0x3A20,
+		0x3FFF,
+		"0=4000:A000000000000000",
+		"03000000000000000000",
+	},
+	{
+		"fist -2.5 chop",
+		"DB12",
+		0x0F7F,
+		"C000:A000000000000000",
+		"",
+		0x3820,
+		0x3FFF,
+		"0=C000:A000000000000000",
+		"FEFFFFFF000000000000",
+	},
+	{
+		"fist m16 32768",
+		"DF12",
+		0x037F,
+		"400E:8000000000000000",
+		"",
+		0x3801,
+		0x3FFF,
+		"0=400E:8000000000000000",
+		"00800000000000000000",
+	},
+	{
+		"fist m16 -32768",
+		"DF12",
+		0x037F,
+		"C00E:8000000000000000",
+		"",
+		0x3800,
+		0x3FFF,
+		"0=C00E:8000000000000000",
+		"00800000000000000000",
+	},
+	{
+		"fist m32 nan",
+		"DB12",
+		0x037F,
+		"7FFF:C000000000001234",
+		"",
+		0x3801,
+		0xBFFF,
+		"0=7FFF:C000000000001234",
+		"00000080000000000000",
+	},
+	{
+		"fistp m64 2^63",
+		"DF3A",
+		0x037F,
+		"403E:8000000000000000",
+		"",
+		0x0001,
+		0xFFFF,
+		"",
+		"00000000000000800000",
+	},
+	{
+		"fistp m64 -2^63",
+		"DF3A",
+		0x037F,
+		"C03E:8000000000000000",
+		"",
+		0x0000,
+		0xFFFF,
+		"",
+		"00000000000000800000",
+	},
+	{
+		"snan + qnan",
+		"D8C1",
+		0x037F,
+		"7FFF:A000000000005678 7FFF:C000000000001234",
+		"",
+		0x3001,
+		0xAFFF,
+		"0=7FFF:C000000000001234 1=7FFF:C000000000001234",
+		"",
+	},
+	{
+		"larger nan",
+		"D8C1",
+		0x037F,
+		"7FFF:C000000000001234 7FFF:C000000000009999",
+		"",
+		0x3000,
+		0xAFFF,
+		"0=7FFF:C000000000009999 1=7FFF:C000000000009999",
+		"",
+	},
+	{
+		"inf - inf",
+		"D8E1",
+		0x037F,
+		"7FFF:8000000000000000 7FFF:8000000000000000",
+		"",
+		0x3001,
+		0xAFFF,
+		"0=FFFF:C000000000000000 1=7FFF:8000000000000000",
+		"",
+	},
+	{
+		"unnormal operand",
+		"D8C1",
+		0x037F,
+		"3FFF:0000000000000001 3FFF:8000000000000000",
+		"",
+		0x3001,
+		0x2FFF,
+		"0=FFFF:C000000000000000 1=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fld m32 snan",
+		"D902",
+		0x037F,
+		"",
+		"0000A07F",
+		0x3801,
+		0xBFFF,
+		"0=7FFF:E000000000000000",
+		"",
+	},
+	{
+		"fld m32 denormal",
+		"D902",
+		0x037F,
+		"",
+		"01000000",
+		0x3802,
+		0x3FFF,
+		"0=3F6A:8000000000000000",
+		"",
+	},
+	{
+		"fadd m64 denormal",
+		"DC02",
+		0x037F,
+		"3FFF:8000000000000000",
+		"0100000000000000",
+		0x3822,
+		0x3FFF,
+		"0=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"fst m32 tiny",
+		"D912",
+		0x037F,
+		"3F76:ABCDEF0123456789",
+		"",
+		0x3A30,
+		0x3FFF,
+		"0=3F76:ABCDEF0123456789",
+		"7A150000000000000000",
+	},
+	{
+		"fst m32 overflow",
+		"D912",
+		0x037F,
+		"7FFE:FFFFFFFFFFFFFFFF",
+		"",
+		0x3A28,
+		0x3FFF,
+		"0=7FFE:FFFFFFFFFFFFFFFF",
+		"0000807F000000000000",
+	},
+	{
+		"fst m64 snan",
+		"DD12",
+		0x037F,
+		"7FFF:A000000000005678",
+		"",
+		0x3801,
+		0xBFFF,
+		"0=7FFF:A000000000005678",
+		"0A0000000000FC7F0000",
+	},
+	{
+		"fst m64 nan payload",
+		"DD12",
+		0x037F,
+		"7FFF:C123456789ABCDEF",
+		"",
+		0x3800,
+		0xBFFF,
+		"0=7FFF:C123456789ABCDEF",
+		"7935F1AC6824F87F0000",
+	},
+	{
+		"53-bit quotient is normalized",
+		"D8F1",
+		0x027F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3020,
+		0x0FFF,
+		"0=3FFD:AAAAAAAAAAAAA800 1=4000:C000000000000000",
+		"",
+	},
+	{
+		"24-bit quotient is normalized",
+		"D8F1",
+		0x007F,
+		"3FFF:8000000000000000 4000:C000000000000000",
+		"",
+		0x3220,
+		0x0FFF,
+		"0=3FFD:AAAAAB0000000000 1=4000:C000000000000000",
+		"",
+	},
+	{
+		"overflow",
+		"D8C9",
+		0x037F,
+		"7FFE:FFFFFFFFFFFFFFFF 4000:8000000000000000",
+		"",
+		0x3228,
+		0x2FFF,
+		"0=7FFF:8000000000000000 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"underflow",
+		"D8C9",
+		0x037F,
+		"0001:C000000000000001 3FFE:8000000000000000",
+		"",
+		0x3030,
+		0x2FFF,
+		"0=0000:6000000000000000 1=3FFE:8000000000000000",
+		"",
+	},
+	{
+		"unmasked overflow wraps",
+		"D8C9",
+		0x0377,
+		"7FFE:FFFFFFFFFFFFFFFF 4000:8000000000000000",
+		"",
+		0xB088,
+		0x0FFF,
+		"0=1FFF:FFFFFFFFFFFFFFFF 1=4000:8000000000000000",
+		"",
+	},
+	{
+		"unmasked underflow wraps",
+		"D8C9",
+		0x036F,
+		"0001:8000000000000000 3FFE:8000000000000000",
+		"",
+		0xB090,
+		0x0FFF,
+		"0=6000:8000000000000000 1=3FFE:8000000000000000",
+		"",
+	},
+	{
+		"fscale",
+		"D9FD",
+		0x037F,
+		"4000:C000000000000000 4000:E000000000000000",
+		"",
+		0x3000,
+		0x0FFF,
+		"0=4003:C000000000000000 1=4000:E000000000000000",
+		"",
+	},
+	{
+		"fscale -inf",
+		"D9FD",
+		0x037F,
+		"4000:C000000000000000 FFFF:8000000000000000",
+		"",
+		0x3000,
+		0x9FFF,
+		"0=0000:0000000000000000 1=FFFF:8000000000000000",
+		"",
+	},
+	{
+		"fscale 0 * 2^inf",
+		"D9FD",
+		0x037F,
+		"0000:0000000000000000 7FFF:8000000000000000",
+		"",
+		0x3001,
+		0xAFFF,
+		"0=FFFF:C000000000000000 1=7FFF:8000000000000000",
+		"",
+	},
+	{
+		"fsincos order",
+		"D9FB",
+		0x037F,
+		"0000:0000000000000000",
+		"",
+		0x3000,
+		0x4FFF,
+		"0=3FFF:8000000000000000 1=0000:0000000000000000",
+		"",
+	},
+	{ "fldpi rounded down", "D9EB", 0x077F, "", "", 0x3800, 0x3FFF, "0=4000:C90FDAA22168C234", "" },
+	{ "fldl2t rounded up", "D9E9", 0x0B7F, "", "", 0x3800, 0x3FFF, "0=4000:D49A784BCD1B8AFF", "" },
+	{
+		"fdecstp",
+		"D9F6",
+		0x037F,
+		"3FFF:8000000000000000 4000:8000000000000000",
+		"",
+		0x2800,
+		0x0FFF,
+		"1=3FFF:8000000000000000 2=4000:8000000000000000",
+		"",
+	},
+	{
+		"fincstp keeps the tag",
+		"D9F7",
+		0x037F,
+		"3FFF:8000000000000000 4000:8000000000000000",
+		"",
+		0x3800,
+		0x0FFF,
+		"0=4000:8000000000000000 7=3FFF:8000000000000000",
+		"",
+	},
+	{
+		"ffree st(1)",
+		"DDC1",
+		0x037F,
+		"3FFF:8000000000000000 4000:8000000000000000",
+		"",
+		0x3000,
+		0xCFFF,
+		"0=3FFF:8000000000000000",
+		"",
+	},
+	{ "fchs empty", "D9E0", 0x037F, "", "", 0x0041, 0xFFFE, "0=FFFF:C000000000000000", "" },
+	{
+		"frndint -0.5",
+		"D9FC",
+		0x037F,
+		"BFFE:8000000000000000",
+		"",
+		0x3820,
+		0x7FFF,
+		"0=8000:0000000000000000",
+		"",
+	},
+	{
+		"fsqrt -1",
+		"D9FA",
+		0x037F,
+		"BFFF:8000000000000000",
+		"",
+		0x3801,
+		0xBFFF,
+		"0=FFFF:C000000000000000",
+		"",
+	},
+	{
+		"fsqrt -0",
+		"D9FA",
+		0x037F,
+		"8000:0000000000000000",
+		"",
+		0x3800,
+		0x7FFF,
+		"0=8000:0000000000000000",
+		"",
+	},
+}
+
+T("fpu_hardware_cases", function(expect)
+	for _, row in HARDWARE do
+		const name, code, control, before, operand = row[1], row[2], row[3], row[4], row[5]
+		const cpu, mem = stubCpu("protected")
+		const fpu = Fpu.new()
+		loadStack(fpu, before, control)
+		for index = 1, #operand, 2 do
+			buffer.writeu8(
+				mem,
+				64 + (index - 1) / 2,
+				tonumber(string.sub(operand, index, index + 1), 16)
+			)
+		end
+		execute(
+			fpu,
+			cpu,
+			tonumber(string.sub(code, 1, 2), 16),
+			tonumber(string.sub(code, 3), 16),
+			64
+		)
+		const registers = dumpStack(fpu)
+		expect(
+			fpu.status == row[6],
+			string.format("%s: status=%04X want %04X", name, fpu.status, row[6])
+		)
+		expect(
+			fpu:tagWord() == row[7],
+			string.format("%s: tags=%04X want %04X", name, fpu:tagWord(), row[7])
+		)
+		expect(registers == row[8], string.format("%s: %s want %s", name, registers, row[8]))
+		if row[9] ~= "" then
+			const written = hexBytes(mem, 64, 10)
+			expect(written == row[9], string.format("%s: wrote %s want %s", name, written, row[9]))
+		end
+	end
+end)
+
+-- FLD1 at CS:IP with a prior m32 operand, then FNSTENV in every layout
+T("fpu_environment_layouts", function(expect)
+	const IMAGES = {
+		real16 = "7F030030FF0F7479D815902A0010",
+		real32 = "7F03FFFF0030FFFFFF0FFFFF7479FFFFD8150000902AFFFF00100000",
+		v8616 = "7F030030FF0F7479D815902A0010",
+		v8632 = "7F03FFFF0030FFFFFF0FFFFF7479FFFFD8150000902AFFFF00100000",
+		protected16 = "7F030030FF0F4456331250073412",
+		protected32 = "7F03FFFF0030FFFFFF0FFFFF445600003312D805500700003412FFFF",
+	}
+	for _, mode in { "real", "v86", "protected" } do
+		for _, width in { 16, 32 } do
+			const name = mode .. width
+			const cpu, mem = stubCpu(mode)
+			const fpu = Fpu.new()
+			fpu.control = 0x037F
+			execute(fpu, cpu, 0xD9, 0xE8) -- FLD1
+			execute(fpu, cpu, 0xD9, 0xE8)
+			fpu.instCS, fpu.instIP, fpu.fop = 0x1233, 0x5644, 0x05D8
+			fpu.dataDS, fpu.dataIP = 0x1234, 0x0750
+			cpu.operand32 = width == 32
+			const size = if width == 32 then 28 else 14
+			execute(fpu, cpu, 0xD9, 0x32, 0) -- FNSTENV
+			const got = hexBytes(mem, 0, size)
+			expect(got == IMAGES[name], name .. " FNSTENV " .. got)
+			-- a reloaded environment stores back as the same image
+			-- (tags follow the register contents, so those have to match)
+			const other = Fpu.new()
+			loadStack(other, "3FFF:8000000000000000 3FFF:8000000000000000", 0x037F)
+			execute(other, cpu, 0xD9, 0x22, 0) -- FLDENV
+			execute(other, cpu, 0xD9, 0x32, 128)
+			expect(hexBytes(mem, 128, size) == got, name .. " FLDENV " .. hexBytes(mem, 128, size))
+			-- FNSAVE is the same image followed by ST0..ST7
+			execute(other, cpu, 0xDD, 0x32, 256)
+			expect(hexBytes(mem, 256, size) == got, name .. " FNSAVE")
+			expect(other:tagWord() == 0xFFFF and other.control == 0x037F, name .. " FNSAVE resets")
+			execute(fpu, cpu, 0xDD, 0x32, 256)
+			const registers = hexBytes(mem, 256 + size, 20)
+			expect(registers == string.rep("0000000000000080FF3F", 2), name .. " " .. registers)
+			execute(other, cpu, 0xDD, 0x22, 256) -- FRSTOR
+			expect(other.top == 6 and other:st(1) == 1, name .. " FRSTOR")
+		end
+	end
+end)
+
+-- an unmasked #IS, #IA, #Z or #D leaves operands, stack and memory alone
+T("fpu_unmasked_preserves_operands", function(expect)
+	const ONE, ZERO, SNAN =
+		"3FFF:8000000000000000", "0000:0000000000000000", "7FFF:A000000000000000"
+	const CASES = {
+		{ "fdivp by zero", 0xDE, 0xF9, 0x037B, ZERO .. " " .. ONE },
+		{ "fadd snan", 0xD8, 0xC1, 0x037E, SNAN .. " " .. ONE },
+		{ "faddp empty", 0xDE, 0xC1, 0x037E, ONE },
+		{ "fcompp nan", 0xDE, 0xD9, 0x037E, SNAN .. " " .. ONE },
+		{ "fistp nan", 0xDB, 0x1A, 0x037E, SNAN },
+		{ "fstp m32 snan", 0xD9, 0x1A, 0x037E, SNAN },
+		{ "fstp m32 overflow", 0xD9, 0x1A, 0x0377, "7FFE:8000000000000000" },
+		{ "fbstp nan", 0xDF, 0x32, 0x037E, SNAN },
+		{ "fxtract zero", 0xD9, 0xF4, 0x037B, ZERO },
+		{ "fld1 overflow", 0xD9, 0xE8, 0x037E, string.rep(ONE .. " ", 7) .. ONE },
+	}
+	for _, case in CASES do
+		const cpu, mem = stubCpu("protected")
+		const fpu = Fpu.new()
+		loadStack(fpu, case[5], case[4])
+		const before, top = dumpStack(fpu), fpu.top
+		execute(fpu, cpu, case[2], case[3], 64)
+		expect(dumpStack(fpu) == before and fpu.top == top, case[1] .. " changed the stack")
+		expect(hexBytes(mem, 64, 10) == string.rep("00", 10), case[1] .. " wrote memory")
+		expect(fpu.pendingMf and band(fpu.status, 0x8080) == 0x8080, case[1] .. " not pending")
+		execute(fpu, cpu, 0xD9, 0x2A, 0) -- FLDCW waits for the pending exception
+		expect(cpu.faults == 1, case[1] .. " FLDCW did not raise #MF")
+		execute(fpu, cpu, 0xDF, 0xE0) -- FNSTSW AX does not
+		expect(cpu.faults == 1 and cpu.ax == fpu.status, case[1] .. " FNSTSW")
+	end
+end)
+
+-- 53-bit results used to be kept right-aligned; state restored from such a
+-- snapshot must still compute
+T("fpu_legacy_snapshot_registers", function(expect)
+	const cpu = stubCpu("protected")
+	const fpu = Fpu.new()
+	fpu.top = 6
+	fpu.rExp[6], fpu.rHi[6], fpu.rLo[6], fpu.tags[6] = 0x400A, 0x00180000, 0, 0 -- 1.5
+	fpu.rExp[7], fpu.rHi[7], fpu.rLo[7], fpu.tags[7] = 0x3FFF, 0x80000000, 0, 0
+	execute(fpu, cpu, 0xDE, 0xC1) -- FADDP
+	expect(fpu:st(0) == 2.5, "legacy operand gave " .. fpu:st(0))
 end)
 
 return TESTS
