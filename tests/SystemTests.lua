@@ -946,6 +946,17 @@ T("pit_one_shot_modes_interrupt_once_per_load", function(expect)
 	end
 end)
 
+T("pit_mode_0_from_an_old_checkpoint_keeps_reloading", function(expect)
+	const pit = Pit.new()
+	const channel = pit.channels[1] -- as restored: no `done` field
+	channel.mode, channel.reload, channel.counter, channel.output = 0, 5965, 100, true
+	expect(pit:advance(100), "first IRQ")
+	expect(not pit:advance(5964) and pit:advance(1), "period lost")
+	pit:out8(0x40, 100)
+	pit:out8(0x40, 0)
+	expect(pit:advance(100) and not pit:advance(60000), "one-shot after a new count")
+end)
+
 T("pit_count_takes_effect_after_both_bytes", function(expect)
 	const pit = Pit.new()
 	pit:out8(0x43, 0x34)

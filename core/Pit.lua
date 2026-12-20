@@ -23,8 +23,10 @@ type Channel = {
 	latched: number?,
 	statusLatched: number?, -- read-back status byte, returned before the count
 	output: boolean,
-	-- A one-shot mode (0, 1, 4, 5) reached terminal count; it stays quiet
-	-- until the next count is written.
+	-- One-shot modes (0, 1, 4, 5): false from a count write to its terminal
+	-- count, then true until the next one. nil in checkpoints from before the
+	-- field: those may hold mode 0 for a periodic channel (a counter latch used
+	-- to reset the mode), so they keep reloading until a count is written.
 	done: boolean?,
 }
 
@@ -97,12 +99,14 @@ function Pit.advance(self: Pit, cycles: number): boolean
 		local remaining = channel.counter - ticks
 		if remaining <= 0 then
 			const mode = channel.mode
-			if mode == 2 or mode == 3 or mode > 5 then
+			if mode == 2 or mode == 3 or mode > 5 or channel.done == nil then
 				-- Periodic: reload as often as the batch covers.
 				const period = if channel.reload == 0 then 0x10000 else channel.reload
 				const wraps = -remaining // period + 1
 				remaining += wraps * period
-				if wraps % 2 == 1 then
+				if mode == 0 then
+					channel.output = true
+				elseif wraps % 2 == 1 then
 					channel.output = not channel.output
 				end
 				irq = irq or index == 0
@@ -112,8 +116,7 @@ function Pit.advance(self: Pit, cycles: number): boolean
 				-- leaves it high: SeaBIOS uses this on channel 2 for TSC
 				-- calibration and polls PPI bit 5.
 				remaining = (remaining - 1) % 0x10000 + 1
-				const already = channel.done or (mode == 0 and channel.output)
-				if not already then
+				if not channel.done then
 					irq = irq or index == 0
 				end
 				channel.done = true
