@@ -309,8 +309,7 @@ local function dmaReadByte(self: Ne2000): number
 	local value = 0xFF
 	const address = self.rsar
 	if
-		address < Ne2000.PROM_SIZE
-		or (address >= Ne2000.PMEM_START and address < Ne2000.MEM_SIZE)
+		address < Ne2000.PROM_SIZE or (address >= Ne2000.PMEM_START and address < Ne2000.MEM_SIZE)
 	then
 		value = buffer.readu8(self.mem, address)
 	end
