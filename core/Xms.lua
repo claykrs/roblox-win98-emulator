@@ -18,14 +18,39 @@ const HMA_START = 0x100000
 const HMA_SIZE = 0x10000
 const EXT_START = HMA_START + HMA_SIZE
 
+const MAX_HANDLES = 128
+const CPU_386 = 2
+
+-- XMS 3.0 error codes, returned in BL with AX = 0.
+const ERR_NOT_IMPLEMENTED = 0x80
+const ERR_NO_HMA = 0x90
+const ERR_HMA_IN_USE = 0x91
+const ERR_HMA_NOT_ALLOCATED = 0x93
+const ERR_A20_STILL_ENABLED = 0x94
+const ERR_NO_MEMORY = 0xA0
+const ERR_NO_HANDLES = 0xA1
+const ERR_HANDLE = 0xA2
+const ERR_SOURCE_HANDLE = 0xA3
+const ERR_SOURCE_OFFSET = 0xA4
+const ERR_DEST_HANDLE = 0xA5
+const ERR_DEST_OFFSET = 0xA6
+const ERR_LENGTH = 0xA7
+const ERR_NOT_LOCKED = 0xAA
+const ERR_LOCKED = 0xAB
+const ERR_LOCK_COUNT = 0xAC
+const ERR_NO_UMB = 0xB1
+const ERR_UMB_SEGMENT = 0xB2
+
 export type Block = {
 	start: number,
 	size: number,
+	locks: number?,
 }
 
 export type Xms = {
 	machine: any,
 	a20: boolean,
+	a20Count: number, -- local enables (function 05h) outstanding
 	hmaInUse: boolean,
 	blocks: { [number]: Block },
 	nextHandle: number,
@@ -45,6 +70,7 @@ function Xms.new(machine: any): Xms
 	-- extended-memory users (WSWAP) rely on that. 8086 keeps the 20-bit wrap.
 	self.a20 = machine.cpu.level >= 1
 	machine.mem.a20 = self.a20
+	self.a20Count = 0
 	self.hmaInUse = false
 	self.blocks = {}
 	self.nextHandle = 1
@@ -96,6 +122,16 @@ local function setMemA20(self: Xms, on: boolean)
 	self.machine.mem.a20 = on
 end
 
+local function succeed(cpu: any)
+	cpu:wr(0, 1)
+	cpu:wb(3, 0)
+end
+
+local function fail(cpu: any, code: number)
+	cpu:wr(0, 0)
+	cpu:wb(3, code)
+end
+
 local function freeList(self: Xms): { Block }
 	local list: { Block } = {}
 	for _, block in pairs(self.blocks) do
@@ -119,7 +155,7 @@ local function memoryTotals(self: Xms): (number, number)
 		total += gap
 		cursor = block.start + block.size
 	end
-	const tail = memSize - cursor
+	const tail = math.max(0, memSize - cursor)
 	if tail > largest then
 		largest = tail
 	end
@@ -127,35 +163,91 @@ local function memoryTotals(self: Xms): (number, number)
 	return math.floor(largest / 1024), math.floor(total / 1024)
 end
 
-local function allocate(self: Xms, bytes: number): (number?, number?)
-	local cursor = EXT_START
-	const memSize = self.machine.mem.size
-	for _, block in ipairs(freeList(self)) do
-		if block.start - cursor >= bytes then
-			const handle = self.nextHandle
-			self.nextHandle += 1
-			self.blocks[handle] = { start = cursor, size = bytes }
-			return handle, cursor
-		end
-		cursor = block.start + block.size
-	end
-	if memSize - cursor >= bytes then
-		const handle = self.nextHandle
-		self.nextHandle += 1
-		self.blocks[handle] = { start = cursor, size = bytes }
-		return handle, cursor
-	end
-	return nil, nil
-end
-
 local function readDword(mem: any, addr: number): number
 	return bor(mem:read16(addr), lshift(mem:read16(addr + 2), 16))
 end
 
+-- XMS owns A20 during a copy: the guest's current gate state must not fold
+-- addresses in extended memory (DOSX disables A20 while it prepares its GDT,
+-- then copies the table into an EMB with 0Bh). Going through a buffer makes
+-- overlapping moves safe in both directions.
 local function copyLinear(mem: any, dst: number, src: number, length: number)
-	for index = 0, length - 1 do
-		mem:write8(dst + index, mem:read8(src + index))
+	if length == 0 then
+		return
 	end
+	const savedA20 = mem.a20
+	mem.a20 = true
+	mem:copyFrom(dst, mem:copyTo(src, length))
+	mem.a20 = savedA20
+end
+
+-- Lowest gap of at least `bytes` in extended memory above the HMA.
+local function findGap(self: Xms, bytes: number): number?
+	local cursor = EXT_START
+	for _, block in ipairs(freeList(self)) do
+		if block.start - cursor >= bytes then
+			return cursor
+		end
+		cursor = block.start + block.size
+	end
+	return if self.machine.mem.size - cursor >= bytes then cursor else nil
+end
+
+local function handlesFree(self: Xms): number
+	local used = 0
+	for _ in self.blocks do
+		used += 1
+	end
+	return math.max(0, MAX_HANDLES - used)
+end
+
+local function allocate(self: Xms, cpu: any, bytes: number)
+	if handlesFree(self) == 0 then
+		fail(cpu, ERR_NO_HANDLES)
+		return
+	end
+	const start = findGap(self, bytes)
+	if not start then
+		fail(cpu, ERR_NO_MEMORY)
+		return
+	end
+	-- Handles are 16 bits and never 0.
+	local handle = self.nextHandle
+	while handle > 0xFFFF or self.blocks[handle] do
+		handle = if handle >= 0xFFFF then 1 else handle + 1
+	end
+	self.nextHandle = handle + 1
+	self.blocks[handle] = { start = start, size = bytes }
+	succeed(cpu)
+	cpu:wr(2, handle)
+end
+
+local function resize(self: Xms, cpu: any, bytes: number)
+	const handle = cpu:rr(2)
+	const block = self.blocks[handle]
+	if not block then
+		fail(cpu, ERR_HANDLE)
+		return
+	end
+	if (block.locks or 0) > 0 then
+		fail(cpu, ERR_LOCKED)
+		return
+	end
+	if bytes > block.size then
+		self.blocks[handle] = nil
+		const start = findGap(self, bytes)
+		self.blocks[handle] = block
+		if not start then
+			fail(cpu, ERR_NO_MEMORY)
+			return
+		end
+		if start ~= block.start then
+			copyLinear(self.machine.mem, start, block.start, block.size)
+			block.start = start
+		end
+	end
+	block.size = bytes
+	succeed(cpu)
 end
 
 Xms.FN = {}
@@ -163,156 +255,217 @@ Xms.FN = {}
 Xms.FN[0x00] = function(_self: Xms, cpu: any) -- get version
 	cpu:wr(0, 0x0300)
 	cpu:wr(3, 0x0100)
+	cpu:wr(2, 1) -- the HMA exists
 end
 
-Xms.FN[0x01] = function(self: Xms, cpu: any) -- request HMA (DX = KB)
-	if self.hmaInUse then
-		cpu:wr(0, 0)
-		return
+Xms.FN[0x01] = function(self: Xms, cpu: any) -- request HMA (DX = bytes)
+	if self.machine.mem.size < EXT_START then
+		fail(cpu, ERR_NO_HMA)
+	elseif self.hmaInUse then
+		fail(cpu, ERR_HMA_IN_USE)
+	else
+		self.hmaInUse = true
+		succeed(cpu)
 	end
-	self.hmaInUse = true
-	cpu:wr(0, 1)
 end
 
 Xms.FN[0x02] = function(self: Xms, cpu: any) -- release HMA
+	if not self.hmaInUse then
+		fail(cpu, ERR_HMA_NOT_ALLOCATED)
+		return
+	end
 	self.hmaInUse = false
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
-Xms.FN[0x03] = function(self: Xms, cpu: any) -- enable A20
+Xms.FN[0x03] = function(self: Xms, cpu: any) -- global enable A20
 	setMemA20(self, true)
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
-Xms.FN[0x04] = function(self: Xms, cpu: any) -- disable A20
+Xms.FN[0x04] = function(self: Xms, cpu: any) -- global disable A20
 	setMemA20(self, false)
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
 Xms.FN[0x05] = function(self: Xms, cpu: any) -- local enable A20
+	self.a20Count += 1
 	setMemA20(self, true)
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
 Xms.FN[0x06] = function(self: Xms, cpu: any) -- local disable A20
+	self.a20Count = math.max(0, self.a20Count - 1)
+	if self.a20Count > 0 then
+		fail(cpu, ERR_A20_STILL_ENABLED) -- another local enable needs it
+		return
+	end
 	setMemA20(self, false)
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
 Xms.FN[0x07] = function(self: Xms, cpu: any) -- query A20
 	cpu:wr(0, self.a20 and 1 or 0)
+	cpu:wb(3, 0)
 end
 
 Xms.FN[0x08] = function(self: Xms, cpu: any) -- query free memory
 	const largest, total = memoryTotals(self)
-	cpu:wr(0, largest)
-	cpu:wr(2, total)
+	cpu:wr(0, math.min(largest, 0xFFFF))
+	cpu:wr(2, math.min(total, 0xFFFF))
+	cpu:wb(3, if total == 0 then ERR_NO_MEMORY else 0)
 end
 
 Xms.FN[0x09] = function(self: Xms, cpu: any) -- allocate EMB (DX = KB)
-	const handle = allocate(self, cpu.r[3] * 1024)
-	if not handle then
-		cpu:wr(0, 0)
-		return
-	end
-	cpu:wr(0, 1)
-	cpu:wr(2, handle) -- XMS 09: DX = handle, AX = 1
+	allocate(self, cpu, cpu:rr(2) * 1024)
 end
 
 Xms.FN[0x0A] = function(self: Xms, cpu: any) -- free EMB
-	if self.blocks[cpu.r[3]] then
-		self.blocks[cpu.r[3]] = nil
-		cpu:wr(0, 1)
+	const block = self.blocks[cpu:rr(2)]
+	if not block then
+		fail(cpu, ERR_HANDLE)
+	elseif (block.locks or 0) > 0 then
+		fail(cpu, ERR_LOCKED)
 	else
-		cpu:wr(0, 0)
+		self.blocks[cpu:rr(2)] = nil
+		succeed(cpu)
 	end
+end
+
+-- One end of a move. Handle 0 means a real-mode segment:offset packed as a
+-- DWORD (segment in the high word), not a linear address. WSWAP depends on it.
+local function moveAddress(
+	self: Xms,
+	handle: number,
+	offset: number,
+	length: number
+): (number?, boolean)
+	if handle == 0 then
+		const address = lshift(rshift(offset, 16), 4) + band(offset, 0xFFFF)
+		return if address + length <= EXT_START then address else nil, true
+	end
+	const block = self.blocks[handle]
+	if not block then
+		return nil, false
+	end
+	return if offset + length <= block.size then block.start + offset else nil, true
 end
 
 Xms.FN[0x0B] = function(self: Xms, cpu: any) -- move extended memory block
 	const mem = self.machine.mem
 	const base = lshift(cpu.ds, 4) + cpu.r[7] -- DS:SI -> move structure
 	const length = readDword(mem, base)
-	const srcHandle = mem:read16(base + 4)
-	const srcOffset = readDword(mem, base + 6)
-	const dstHandle = mem:read16(base + 10)
-	const dstOffset = readDword(mem, base + 12)
-	-- XMS 0Bh: handle 0 means a real-mode segment:offset packed as a DWORD
-	-- (segment in the high word), not a linear address. WSWAP depends on it.
-	local function realAddress(offset: number): number
-		return lshift(rshift(offset, 16), 4) + band(offset, 0xFFFF)
+	if band(length, 1) ~= 0 then
+		fail(cpu, ERR_LENGTH) -- lengths are even
+		return
 	end
-	local src
-	local dst
-	if srcHandle == 0 then
-		src = realAddress(srcOffset)
-	else
-		const block = self.blocks[srcHandle]
-		if not block or srcOffset + length > block.size then
-			cpu:wr(0, 0)
-			return
-		end
-		src = block.start + srcOffset
+	const src, srcKnown = moveAddress(self, mem:read16(base + 4), readDword(mem, base + 6), length)
+	if not src then
+		fail(cpu, if srcKnown then ERR_SOURCE_OFFSET else ERR_SOURCE_HANDLE)
+		return
 	end
-	if dstHandle == 0 then
-		dst = realAddress(dstOffset)
-	else
-		const block = self.blocks[dstHandle]
-		if not block or dstOffset + length > block.size then
-			cpu:wr(0, 0)
-			return
-		end
-		dst = block.start + dstOffset
+	const dst, dstKnown =
+		moveAddress(self, mem:read16(base + 10), readDword(mem, base + 12), length)
+	if not dst then
+		fail(cpu, if dstKnown then ERR_DEST_OFFSET else ERR_DEST_HANDLE)
+		return
 	end
-	-- XMS owns A20 during a move: the guest's current gate state must not fold
-	-- destinations that live in extended memory (DOSX disables A20 while it
-	-- prepares its GDT, then copies the table into an EMB with 0Bh).
-	const savedA20 = mem.a20
-	mem.a20 = true
 	copyLinear(mem, dst, src, length)
-	mem.a20 = savedA20
-	cpu:wr(0, 1)
+	succeed(cpu)
 end
 
 Xms.FN[0x0C] = function(self: Xms, cpu: any) -- lock EMB
-	const block = self.blocks[cpu.r[3]]
+	const block = self.blocks[cpu:rr(2)]
 	if not block then
-		cpu:wr(0, 0)
+		fail(cpu, ERR_HANDLE)
 		return
 	end
+	const locks = block.locks or 0
+	if locks >= 0xFF then
+		fail(cpu, ERR_LOCK_COUNT)
+		return
+	end
+	block.locks = locks + 1
 	cpu:wr(0, 1)
-	cpu:wr(3, band(block.start, 0xFFFF))
+	cpu:wr(3, band(block.start, 0xFFFF)) -- DX:BX = linear address
 	cpu:wr(2, band(rshift(block.start, 16), 0xFFFF))
 end
 
 Xms.FN[0x0D] = function(self: Xms, cpu: any) -- unlock EMB
-	cpu:wr(0, self.blocks[cpu.r[3]] and 1 or 0)
+	const block = self.blocks[cpu:rr(2)]
+	if not block then
+		fail(cpu, ERR_HANDLE)
+	elseif (block.locks or 0) == 0 then
+		fail(cpu, ERR_NOT_LOCKED)
+	else
+		block.locks = (block.locks or 0) - 1
+		succeed(cpu)
+	end
 end
 
 Xms.FN[0x0E] = function(self: Xms, cpu: any) -- get EMB info
-	const block = self.blocks[cpu.r[3]]
+	const block = self.blocks[cpu:rr(2)]
 	if not block then
-		cpu:wr(0, 0)
+		fail(cpu, ERR_HANDLE)
 		return
 	end
 	cpu:wr(0, 1)
-	cpu:wr(3, 0) -- BL=0 locked blocks, BH=0 total blocks
-	cpu:wr(2, band(block.size / 1024, 0xFFFF)) -- DX = size KB
+	cpu:wb(7, block.locks or 0) -- BH = lock count
+	cpu:wb(3, handlesFree(self)) -- BL = free handles
+	cpu:wr(2, math.min(block.size // 1024, 0xFFFF)) -- DX = size in KB
 end
 
-Xms.FN[0x88] = function(self: Xms, cpu: any) -- query any extended memory
-	const kb = math.floor((self.machine.mem.size - HMA_START) / 1024)
-	cpu:wr(0, band(kb, 0xFFFF))
+Xms.FN[0x0F] = function(self: Xms, cpu: any) -- reallocate EMB (BX = KB)
+	resize(self, cpu, cpu:rr(3) * 1024)
 end
 
-Xms.FN[0x89] = function(self: Xms, cpu: any) -- allocate any extended memory
-	const handle = allocate(self, cpu.r[3] * 1024)
-	if not handle then
-		cpu:wr(0, 0)
+Xms.FN[0x10] = function(_self: Xms, cpu: any) -- request UMB
+	fail(cpu, ERR_NO_UMB)
+	cpu:wr(2, 0) -- DX = largest UMB
+end
+
+Xms.FN[0x11] = function(_self: Xms, cpu: any) -- release UMB
+	fail(cpu, ERR_UMB_SEGMENT)
+end
+
+-- 88h-8Fh are the 32-bit forms of the calls above, for a 386 or better.
+local function super(handler: (self: Xms, cpu: any) -> ()): (self: Xms, cpu: any) -> ()
+	return function(self: Xms, cpu: any)
+		if cpu.level < CPU_386 then
+			fail(cpu, ERR_NOT_IMPLEMENTED)
+		else
+			handler(self, cpu)
+		end
+	end
+end
+
+Xms.FN[0x88] = super(function(self: Xms, cpu: any) -- query any free memory
+	const largest, total = memoryTotals(self)
+	cpu:wr32(0, largest)
+	cpu:wr32(2, total)
+	cpu:wr32(1, self.machine.mem.size - 1) -- ECX = highest address
+	cpu:wb(3, if total == 0 then ERR_NO_MEMORY else 0)
+end)
+
+Xms.FN[0x89] = super(function(self: Xms, cpu: any) -- allocate any (EDX = KB)
+	allocate(self, cpu, cpu:rr32(2) * 1024)
+end)
+
+Xms.FN[0x8E] = super(function(self: Xms, cpu: any) -- get extended EMB info
+	const block = self.blocks[cpu:rr(2)]
+	if not block then
+		fail(cpu, ERR_HANDLE)
 		return
 	end
 	cpu:wr(0, 1)
-	cpu:wr(2, handle)
-end
+	cpu:wb(7, block.locks or 0)
+	cpu:wr(1, handlesFree(self))
+	cpu:wr32(2, block.size // 1024)
+end)
+
+Xms.FN[0x8F] = super(function(self: Xms, cpu: any) -- reallocate any (EBX = KB)
+	resize(self, cpu, cpu:rr32(3) * 1024)
+end)
 
 -- A new image cannot inherit another process's extended-memory handles. Real
 -- DOS leaves them allocated, but Windows 3.1's WSWAP keeps its swap block and
@@ -328,7 +481,7 @@ function Xms.dispatch(self: Xms)
 	const fn = band(rshift(cpu.r[1], 8), 0xFF)
 	const handler = self.FN[fn]
 	if not handler then
-		cpu:wr(0, 0)
+		fail(cpu, ERR_NOT_IMPLEMENTED)
 		return
 	end
 	handler(self, cpu)
