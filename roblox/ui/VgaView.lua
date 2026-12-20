@@ -1,17 +1,14 @@
 --!nonstrict
 -- VgaView.lua -- Roblox EditableImage presenter for a Vga device.
 --
--- The core VgaSink computes dirty regions and an RGBA snapshot. This adapter
--- creates/recreates an EditableImage when the guest changes video mode and
--- uploads each presented region. Today Vga.snapshotRegionRGBA returns the whole
--- retained frame and the rect says which pixels changed; the buffer length is
--- checked so a future compact-region snapshot also works. Full-frame snapshots
--- are packed down to the dirty rect before WritePixelsBuffer so a one-pixel
--- change does not re-upload the entire screen.
+-- The core VgaSink finds the changed rectangles and converts them to RGBA. This
+-- adapter creates/recreates an EditableImage when the guest changes video mode
+-- and uploads each rectangle, packed out of the retained full frame so that a
+-- one-pixel change does not re-upload the entire screen.
 --
 -- API: VgaView.new(vga, parent, options), view:Poll(force?), view:Destroy().
--- force repaints even without a dirty rect (the shell uses this for text mode,
--- whose B8000 writes are outside the VGA aperture). If EditableImage/Content is
+-- Call Poll once per displayed frame; it does nothing when nothing changed, and
+-- force repaints the whole screen. If EditableImage/Content is
 -- unavailable the view keeps a diagnostic TextLabel and retries creation
 -- occasionally instead of erroring every frame.
 
@@ -23,6 +20,7 @@ const VgaView = {}
 VgaView.__index = VgaView
 
 const RETRY_SECONDS = 5
+const BLINK_TICKS_PER_SECOND = 30 -- the unit of Vga.tickBlink
 
 -- A VGA monitor shows every standard mode on the same 4:3 tube: 640x400
 -- text, the 320x400 Windows boot logo and 320x200 mode 13h all stretch to
@@ -132,6 +130,7 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 	self.EditableImage = nil
 	self.Sink = nil
 	self.RetryAt = 0
+	self._blinkAt = os.clock()
 	self._width = initialWidth
 	self._height = initialHeight
 	self._destroyed = false
@@ -154,28 +153,27 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		-- 640x480 stays integer while 640x400 text and the 320x400 boot logo
 		-- are stretched to 4:3 instead of drawn squashed or too tall.
 		const aspectRatio = displayAspect(self._width, self._height)
-		const scale = math.max(
-			1,
-			math.floor(math.min(abs.X / self._width, abs.Y * aspectRatio / self._width))
+		-- A parent smaller than the guest screen shrinks it instead of cropping.
+		const fit = math.min(abs.X / self._width, abs.Y * aspectRatio / self._width)
+		const scale = if fit >= 1 then math.floor(fit) else fit
+		const displayWidth = math.floor(self._width * scale)
+		const displayHeight = math.floor(displayWidth / aspectRatio + 0.5)
+		const centerY = math.max(
+			displayHeight / 2,
+			math.min(abs.Y * (cfg.integerScaleY or 0.5), abs.Y - displayHeight / 2)
 		)
-		const displayWidth = self._width * scale
 		local holder = frame:FindFirstChild("UIAspectRatioConstraint")
 		if holder then
 			holder:Destroy()
 		end
 		frame.AnchorPoint = Vector2.new(0.5, 0.5)
-		frame.Position = UDim2.fromScale(0.5, cfg.integerScaleY or 0.5)
-		frame.Size = UDim2.fromOffset(displayWidth, math.floor(displayWidth / aspectRatio + 0.5))
+		frame.Position = UDim2.new(0.5, 0, 0, centerY)
+		frame.Size = UDim2.fromOffset(displayWidth, displayHeight)
 	end
-	self._applyIntegerScale = applyIntegerScale
-	if cfg.integerScale then
-		pcall(function()
-			(parent :: any).PropertyChanged:Connect(function(prop: string)
-				if prop == "AbsoluteSize" or prop == "Size" then
-					applyIntegerScale()
-				end
-			end)
-		end)
+	local resizeConnection: RBXScriptConnection? = nil
+	if cfg.integerScale and parent:IsA("GuiObject") then
+		resizeConnection =
+			parent:GetPropertyChangedSignal("AbsoluteSize"):Connect(applyIntegerScale)
 	end
 
 	local function attach(width: number, height: number)
@@ -306,28 +304,13 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			end
 			return
 		end
-		-- Advance the text cursor/attribute blink once per presented frame.
-		-- Snapshots themselves stay phase-stable; the presenter owns the clock.
-		if self.Sink.vga.tickBlink then
-			pcall(self.Sink.vga.tickBlink, self.Sink.vga)
-		end
-		if vga:isTextMode() then
-			-- Text writes are invisible to dirty tracking, so a plain force
-			-- would repaint the whole 1 MiB frame at a fixed rate whether or
-			-- not anything changed. Poll the visible-plane checksum every
-			-- frame instead: the presenter updates the moment the guest
-			-- writes text and stays idle while it does not.
-			local okSum, sum = pcall(function()
-				return vga:textChecksum()
-			end)
-			if okSum then
-				if sum == self._lastTextSum then
-					return
-				end
-				self._lastTextSum = sum
-				self.Sink:poll(true)
-				return
-			end
+		-- Advance the text cursor/attribute blink by elapsed time. Snapshots
+		-- themselves stay phase-stable; the presenter owns the clock.
+		const now = os.clock()
+		const ticks = math.floor((now - self._blinkAt) * BLINK_TICKS_PER_SECOND)
+		if ticks > 0 then
+			self._blinkAt += ticks / BLINK_TICKS_PER_SECOND
+			vga:tickBlink(ticks)
 		end
 		self.Sink:poll(force)
 	end
@@ -337,6 +320,9 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			return
 		end
 		self._destroyed = true
+		if resizeConnection then
+			resizeConnection:Disconnect()
+		end
 		self.Sink = nil
 		if self.EditableImage and self.EditableImage.Destroy then
 			self.EditableImage:Destroy()

@@ -10,8 +10,9 @@ const Rvpc = require(ReplicatedStorage:WaitForChild("Rvpc"))
 const RvpcUi = require(ReplicatedStorage:WaitForChild("RvpcUi"))
 const Shell = require(script.Parent:WaitForChild("Shell"))
 
--- A place can tune the shell (timeBudget, maxStepsPerFrame, stepChunk) with a
--- ModuleScript ReplicatedStorage.RvpcShellConfig that returns those options.
+-- A place can tune the shell with a ModuleScript ReplicatedStorage.RvpcShellConfig
+-- that returns a table of Shell.Options (targetFps, minBudget, maxBudget,
+-- timeBudget, presentRate, maxStepsPerFrame, stepChunk).
 local options = nil
 const configModule = ReplicatedStorage:FindFirstChild("RvpcShellConfig")
 if configModule and configModule:IsA("ModuleScript") then

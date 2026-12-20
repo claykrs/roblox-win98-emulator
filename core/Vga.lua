@@ -1,3 +1,5 @@
+--!native
+--!optimize 2
 --!strict
 -- Vga.lua -- environment-pure VGA device model for RVPC.
 --
@@ -31,7 +33,8 @@
 --
 -- Text mode 3 also models CRTC cursor start/end/location, the cursor
 -- enable/disable bit, the text attribute blink phase, and the hardware cursor
--- in snapshots. Not implemented: sync timing, interlace/double-scan timing,
+-- in snapshots. DISPI 4bpp modes are planar and limited to 64 KiB per plane
+-- (800x600). Not implemented: sync timing, interlace/double-scan timing,
 -- CGA/EGA 2bpp shift-register output, chain-2 memory, horizontal pel/byte
 -- panning, split-screen line compare, the GC6 memory-map windows at
 -- B0000/B8000, and the 256 KiB VGA memory map beyond the first 64 KiB.
@@ -45,9 +48,44 @@ const PLANE_SIZE = 0x10000
 const TEXT_BASE = 0xB8000
 const TEXT_COLS = 80
 const TEXT_ROWS = 25
+const TEXT_WINDOW = 0x8000
 const TEXT_CELL_WIDTH = 8
 const TEXT_CELL_HEIGHT = 16
 const RGBA_BLACK = 0xFF000000
+-- Dirty scanlines at most this far apart are presented as one rectangle.
+const DIRTY_ROW_GAP = 8
+
+-- Bits that exist in each register; the rest read back as 0 (as on QEMU).
+-- Drivers probe for SVGA chips by writing registers a plain VGA does not have.
+const SEQ_BITS: { [number]: number } =
+	{ [0] = 0x03, [1] = 0x3F, [2] = 0x0F, [3] = 0x3F, [4] = 0x0E }
+const GFX_BITS: { [number]: number } = {
+	[0] = 0x0F,
+	[1] = 0x0F,
+	[2] = 0x0F,
+	[3] = 0x1F,
+	[4] = 0x03,
+	[5] = 0x7B,
+	[6] = 0x0F,
+	[7] = 0x0F,
+	[8] = 0xFF,
+}
+
+local function attrBits(index: number): number
+	return if index < 0x10
+		then 0x3F
+		elseif index == 0x10 then 0xEF
+		elseif index == 0x11 then 0xFF
+		elseif index == 0x12 then 0x3F
+		elseif index <= 0x14 then 0x0F
+		else 0x00
+end
+
+-- Input Status 1 on successive reads: active, horizontal blank, active, then
+-- vertical retrace. There is no pixel clock here, so every read moves on. The
+-- length is odd on purpose: a guest loop that reads the port two or four times
+-- per pass (flip-flop reset, then a test) still sees every phase.
+const STATUS_PHASES = { 0x00, 0x01, 0x00, 0x09, 0x09 }
 
 -- Bochs/QEMU DISPI VBE interface. The LFB sits at the Bochs default physical
 -- address (also what SeaVGABIOS uses when the PCI BAR is zero) and is 4 MiB so
@@ -517,29 +555,71 @@ local function rgbaWord(r: number, g: number, b: number): number
 	return bor(bor(bor(r, lshift(g, 8)), lshift(b, 16)), 0xFF000000)
 end
 
-local function apertureOffset(addr: number): number
-	if addr >= APERTURE_BASE then
-		return band(addr - APERTURE_BASE, 0xFFFF)
-	end
-	return band(addr, 0xFFFF)
+-- PLANE_BYTES[n + 1]: bit p of n as a whole byte p, for the write pipeline.
+const PLANE_BYTES: { number } = table.create(16, 0)
+for value = 0, 15 do
+	PLANE_BYTES[value + 1] = band(value, 1) * 0xFF
+		+ band(rshift(value, 1), 1) * 0xFF00
+		+ band(rshift(value, 2), 1) * 0xFF0000
+		+ band(rshift(value, 3), 1) * 0xFF000000
 end
 
-local function rotateRight(value: number, count: number): number
-	if count == 0 then
-		return band(value, 0xFF)
+-- One plane byte as eight 4-bit pixels of value 0 or 1, the leftmost pixel (bit
+-- 7) in the low nibble. Plane p contributes the entry times 2^p.
+const PLANE_PIXELS = buffer.create(256 * 4)
+for value = 0, 255 do
+	local pixels = 0
+	for column = 0, 7 do
+		pixels += band(rshift(value, 7 - column), 1) * 16 ^ column
 	end
-	return band(bor(rshift(value, count), lshift(value, 8 - count)), 0xFF)
+	buffer.writeu32(PLANE_PIXELS, value * 4, pixels)
 end
 
-local function applyDataFunction(data: number, latch: number, fn: number): number
-	if fn == 1 then
-		return band(data, latch)
-	elseif fn == 2 then
-		return bor(data, latch)
-	elseif fn == 3 then
-		return bxor(data, latch)
+-- Stands in for a plane the attribute controller has switched off.
+const NO_PLANE = buffer.create(PLANE_SIZE)
+
+-- The built-in glyphs in the plane 2 font layout: 8 rows drawn twice.
+const FONT_MAP_SIZE = 256 * 32
+const FALLBACK_FONT = buffer.create(FONT_MAP_SIZE)
+for code = 0, 255 do
+	const glyph = FONT[code] or FONT[63]
+	for scan = 0, 15 do
+		buffer.writeu8(FALLBACK_FONT, code * 32 + scan, glyph[scan // 2])
 	end
-	return data
+end
+
+-- Host-side render state. It stays out of the device table because snapshots
+-- save that: everything here can be rebuilt from the registers and VRAM.
+type RenderCache = {
+	paletteReady: boolean,
+	palette: buffer, -- RGBA by 8-bit pixel, DAC mask applied
+	pairs: buffer, -- RGBA of two 4-bit pixels, left one in the low nibble
+	blanked: buffer?, -- the target, while it is known to be all black
+	textTarget: buffer?, -- the target the cells below were drawn into
+	textColors: { number },
+	cells: buffer,
+	font: buffer,
+}
+
+const renderCaches: { [any]: RenderCache } = setmetatable({}, { __mode = "k" }) :: any
+
+local function renderCache(vga: any): RenderCache
+	const existing = renderCaches[vga]
+	if existing then
+		return existing
+	end
+	const cache: RenderCache = {
+		paletteReady = false,
+		palette = buffer.create(256 * 4),
+		pairs = buffer.create(256 * 8),
+		blanked = nil,
+		textTarget = nil,
+		textColors = table.create(16, 0),
+		cells = buffer.create(TEXT_COLS * TEXT_ROWS * 4),
+		font = buffer.create(FONT_MAP_SIZE * 2),
+	}
+	renderCaches[vga] = cache
+	return cache
 end
 
 const Vga = {}
@@ -650,7 +730,7 @@ export type Vga = typeof(setmetatable(
 		dirtyY0: number,
 		dirtyX1: number,
 		dirtyY1: number,
-		statusPhase: boolean,
+		statusReads: number,
 		paletteDirty: boolean,
 		paletteRGBA: { number },
 		color16RGBA: { number },
@@ -663,6 +743,14 @@ export type Vga = typeof(setmetatable(
 		vbeBankOffset: number,
 		vbeInfo: ModeInfo?,
 		dac8: boolean,
+		dirtyRows: buffer,
+		rowsDirty: boolean,
+		-- derived by refreshDecode
+		decode: number,
+		dispStart: number,
+		dispPitch: number,
+		dispUnit: number,
+		dispBytes: number,
 	},
 	Vga
 ))
@@ -711,7 +799,7 @@ function Vga.new(mem: Memory): Vga
 	self.dirtyY0 = 0
 	self.dirtyX1 = 0
 	self.dirtyY1 = 0
-	self.statusPhase = false
+	self.statusReads = 0
 	self.paletteDirty = true
 	self.paletteRGBA = table.create(256, 0) :: { number }
 	self.color16RGBA = table.create(16, 0) :: { number }
@@ -725,6 +813,13 @@ function Vga.new(mem: Memory): Vga
 	self.vbeBankOffset = 0
 	self.vbeInfo = nil
 	self.dac8 = false
+	self.dirtyRows = buffer.create(VBE_MAX_YRES * 4)
+	self.rowsDirty = false
+	self.decode = 0
+	self.dispStart = 0
+	self.dispPitch = 0
+	self.dispUnit = 0
+	self.dispBytes = 0
 	self:resetPalette()
 	self:setMode(0x03)
 	return self
@@ -829,6 +924,12 @@ function Vga.readDac(self: Vga, index: number): (number, number, number)
 	return buffer.readu8(self.dac, base),
 		buffer.readu8(self.dac, base + 1),
 		buffer.readu8(self.dac, base + 2)
+end
+
+-- A register that moves or reshapes the picture changed.
+local function displayChanged(self: Vga)
+	self.decode = 0
+	self:markAllDirty()
 end
 
 -- ----------------------------------------------------------- Bochs VBE DISPI
@@ -968,7 +1069,7 @@ local function restoreLegacyGeometry(self: Vga)
 	self.widthPx = self.info.width
 	self.heightPx = self.info.height
 	self.rgba = buffer.create(self.widthPx * self.heightPx * 4)
-	self:markAllDirty()
+	displayChanged(self)
 end
 
 function Vga.writeVbeEnable(self: Vga, value: number)
@@ -978,7 +1079,7 @@ function Vga.writeVbeEnable(self: Vga, value: number)
 	self.dac8 = band(value, VBE_DISPI_8BIT_DAC) ~= 0
 	if self.dac8 ~= oldDac8 then
 		self.paletteDirty = true
-		self:markAllDirty()
+		displayChanged(self)
 	end
 
 	if band(value, VBE_DISPI_ENABLED) ~= 0 then
@@ -994,9 +1095,14 @@ function Vga.writeVbeEnable(self: Vga, value: number)
 			const clearBytes = math.min(self.heightPx * self.vbeLineOffset, VBE_VRAM_SIZE)
 			if clearBytes > 0 then
 				buffer.fill(self.vbeFramebuffer, 0, 0, clearBytes)
+				if self.vbeRegs[VBE_DISPI_INDEX_BPP] == 4 then
+					for _, plane in self.planes do
+						buffer.fill(plane, 0, 0, math.min(clearBytes // 4, PLANE_SIZE))
+					end
+				end
 			end
 		end
-		self:markAllDirty()
+		displayChanged(self)
 	elseif wasEnabled then
 		restoreLegacyGeometry(self)
 	end
@@ -1026,7 +1132,7 @@ function Vga.vbeWriteRegister(self: Vga, index: number, value: number)
 		if self:isVbeEnabled() then
 			self:fixupVbe()
 			self:syncVbe()
-			self:markAllDirty()
+			displayChanged(self)
 		end
 	end
 end
@@ -1100,7 +1206,7 @@ function Vga.setMode(self: Vga, mode: number): boolean
 	self.dacReadComponent = 0
 	self.dacMask = 0xFF
 	self.dacState = 0x00
-	self.statusPhase = false
+	self.statusReads = 0
 	self.crtcProtected = band(self.crtc[0x11], 0x80) ~= 0
 
 	for plane = 0, 3 do
@@ -1115,7 +1221,7 @@ function Vga.setMode(self: Vga, mode: number): boolean
 	self.blinkPhase = true
 	self.blinkTicks = 0
 	self:resetPalette()
-	self:markAllDirty()
+	displayChanged(self)
 	return true
 end
 
@@ -1180,9 +1286,10 @@ function Vga.resetPalette(self: Vga)
 	end
 end
 
-function Vga.ensurePalette(self: Vga)
-	if not self.paletteDirty then
-		return
+function Vga.ensurePalette(self: Vga): RenderCache
+	const cache = renderCache(self)
+	if not self.paletteDirty and cache.paletteReady then
+		return cache
 	end
 	for index = 0, 255 do
 		const base = index * 3
@@ -1195,6 +1302,9 @@ function Vga.ensurePalette(self: Vga)
 			blue = dac6To8(blue)
 		end
 		self.paletteRGBA[index + 1] = rgbaWord(red, green, blue)
+	end
+	for index = 0, 255 do
+		buffer.writeu32(cache.palette, index * 4, self.paletteRGBA[band(index, self.dacMask) + 1])
 	end
 	-- 16-colour palette selection: AR10 bit 7 picks the 16-bank/4-bit mode,
 	-- otherwise the attribute entry supplies six bits and AR14 bits 2-3 add
@@ -1213,7 +1323,13 @@ function Vga.ensurePalette(self: Vga)
 		dacIndex = band(dacIndex, self.dacMask)
 		self.color16RGBA[index + 1] = self.paletteRGBA[dacIndex + 1]
 	end
+	for pair = 0, 255 do
+		buffer.writeu32(cache.pairs, pair * 8, self.color16RGBA[band(pair, 0x0F) + 1])
+		buffer.writeu32(cache.pairs, pair * 8 + 4, self.color16RGBA[rshift(pair, 4) + 1])
+	end
+	cache.paletteReady = true
 	self.paletteDirty = false
+	return cache
 end
 
 -- 8-bit RGB for a DAC index (the snapshot path uses the same expansion).
@@ -1225,7 +1341,11 @@ function Vga.paletteColor(self: Vga, index: number): (number, number, number)
 	return dac6To8(red), dac6To8(green), dac6To8(blue)
 end
 
--- --------------------------------------------------------------- dirty rects
+-- ------------------------------------------------------------- dirty tracking
+--
+-- Two parts: "the whole frame" (mode, palette and scroll changes) and, for
+-- guest writes, a span per scanline. dirtyRows holds two u16 per scanline,
+-- 0xFFFF - x0 and x1, so that all-zero means clean and both only grow.
 
 function Vga.markAllDirty(self: Vga)
 	self.dirty = true
@@ -1233,54 +1353,99 @@ function Vga.markAllDirty(self: Vga)
 	self.dirtyY0 = 0
 	self.dirtyX1 = self.widthPx
 	self.dirtyY1 = self.heightPx
+	if self.rowsDirty then
+		self.rowsDirty = false
+		buffer.fill(self.dirtyRows, 0, 0)
+	end
+end
+
+local function markRow(self: Vga, y: number, x0: number, x1: number)
+	const rows = self.dirtyRows
+	const at = y * 4
+	if 0xFFFF - x0 > buffer.readu16(rows, at) then
+		buffer.writeu16(rows, at, 0xFFFF - x0)
+	end
+	if x1 > buffer.readu16(rows, at + 2) then
+		buffer.writeu16(rows, at + 2, x1)
+	end
+	self.rowsDirty = true
 end
 
 function Vga.markDirtyRect(self: Vga, x: number, y: number, width: number, height: number)
-	if width <= 0 or height <= 0 then
-		return
-	end
 	const x0 = math.max(0, math.floor(x))
-	const y0 = math.max(0, math.floor(y))
 	const x1 = math.min(self.widthPx, math.floor(x + width))
-	const y1 = math.min(self.heightPx, math.floor(y + height))
-	if x1 <= x0 or y1 <= y0 then
+	if x1 <= x0 then
 		return
 	end
-	if not self.dirty then
-		self.dirty = true
-		self.dirtyX0 = x0
-		self.dirtyY0 = y0
-		self.dirtyX1 = x1
-		self.dirtyY1 = y1
-		return
+	for row = math.max(0, math.floor(y)), math.min(self.heightPx, math.floor(y + height)) - 1 do
+		markRow(self, row, x0, x1)
 	end
-	self.dirtyX0 = math.min(self.dirtyX0, x0)
-	self.dirtyY0 = math.min(self.dirtyY0, y0)
-	self.dirtyX1 = math.max(self.dirtyX1, x1)
-	self.dirtyY1 = math.max(self.dirtyY1, y1)
 end
 
-function Vga.dirtyRect(self: Vga): DirtyRect?
+-- Take the dirty state as a few rectangles: neighbouring scanlines share one,
+-- so a change at the top and one at the bottom do not repaint what is between.
+function Vga.consumeDirtyRects(self: Vga): { DirtyRect }
 	self:syncLegacyMode()
-	if not self.dirty then
+	const out: { DirtyRect } = {}
+	if self.dirty then
+		self.dirty = false
+		-- A partial rectangle only comes from a snapshot older than dirtyRows.
+		self:markDirtyRect(
+			self.dirtyX0,
+			self.dirtyY0,
+			self.dirtyX1 - self.dirtyX0,
+			self.dirtyY1 - self.dirtyY0
+		)
+	end
+	if not self.rowsDirty then
+		return out
+	end
+
+	const rows = self.dirtyRows
+	local top, bottom = -1, -1
+	local left, right = 0, 0
+	for y = 0, self.heightPx - 1 do
+		const x1 = buffer.readu16(rows, y * 4 + 2)
+		if x1 == 0 then
+			continue
+		end
+		const x0 = 0xFFFF - buffer.readu16(rows, y * 4)
+		if top >= 0 and y - bottom <= DIRTY_ROW_GAP then
+			left = math.min(left, x0)
+			right = math.max(right, x1)
+		else
+			if top >= 0 then
+				out[#out + 1] =
+					{ x = left, y = top, width = right - left, height = bottom - top + 1 }
+			end
+			top = y
+			left = x0
+			right = x1
+		end
+		bottom = y
+	end
+	if top >= 0 then
+		out[#out + 1] = { x = left, y = top, width = right - left, height = bottom - top + 1 }
+	end
+	self.rowsDirty = false
+	buffer.fill(rows, 0, 0)
+	return out
+end
+
+-- The same as one bounding rectangle.
+function Vga.consumeDirty(self: Vga): DirtyRect?
+	const rects = self:consumeDirtyRects()
+	if #rects == 0 then
 		return nil
 	end
-	return {
-		x = self.dirtyX0,
-		y = self.dirtyY0,
-		width = self.dirtyX1 - self.dirtyX0,
-		height = self.dirtyY1 - self.dirtyY0,
-	}
-end
-
-function Vga.consumeDirty(self: Vga): DirtyRect?
-	const rect = self:dirtyRect()
-	self.dirty = false
-	return rect
-end
-
-function Vga.clearDirty(self: Vga)
-	self.dirty = false
+	local x0, y0, x1, y1 = math.huge, math.huge, 0, 0
+	for _, rect in rects do
+		x0 = math.min(x0, rect.x)
+		y0 = math.min(y0, rect.y)
+		x1 = math.max(x1, rect.x + rect.width)
+		y1 = math.max(y1, rect.y + rect.height)
+	end
+	return { x = x0, y = y0, width = x1 - x0, height = y1 - y0 }
 end
 
 -- Bytes between consecutive scanlines in the legacy framebuffer. CRTC 0x13
@@ -1333,7 +1498,7 @@ function Vga.syncLegacyMode(self: Vga)
 		self.widthPx = textInfo.width
 		self.heightPx = textInfo.height
 		self.rgba = buffer.create(textInfo.width * textInfo.height * 4)
-		self:markAllDirty()
+		displayChanged(self)
 		return
 	end
 
@@ -1421,55 +1586,114 @@ function Vga.syncLegacyMode(self: Vga)
 	self.widthPx = width
 	self.heightPx = height
 	self.rgba = buffer.create(width * height * 4)
-	self:markAllDirty()
+	displayChanged(self)
 end
 
 -- ------------------------------------------------------------ memory aperture
 
-local function vbeOffsetForAddress(self: Vga, addr: number): number?
-	if addr >= VBE_FRAMEBUFFER_BASE and addr < VBE_FRAMEBUFFER_END then
-		return addr - VBE_FRAMEBUFFER_BASE
-	end
-	if self:isVbeEnabled() and addr >= APERTURE_BASE and addr < APERTURE_BASE + APERTURE_SIZE then
-		return self.vbeBankOffset + (addr - APERTURE_BASE)
-	end
-	return nil
+-- How the A0000 window is decoded and where the display reads from. Derived
+-- from the mode registers on first use after one of them changes (decode = 0),
+-- so a machine restored from a snapshot works it out again.
+const DECODE_CLOSED = 1 -- Miscellaneous Output bit 1 clear: host access off
+const DECODE_PACKED = 2 -- DISPI banked window into the linear framebuffer
+const DECODE_LINEAR = 3
+const DECODE_PLANAR = 4
+const DECODE_ODD_EVEN = 5
+
+-- DISPI 4bpp is the ordinary four-plane layout behind A0000, as on Bochs/QEMU.
+local function isVbePacked(self: Vga): boolean
+	return self:isVbeEnabled() and self.vbeRegs[VBE_DISPI_INDEX_BPP] ~= 4
 end
 
-function Vga.markVbeWrite(self: Vga, offset: number, length: number)
-	if not self:isVbeEnabled() or length <= 0 then
-		return
+local function refreshDecode(self: Vga): number
+	local decode: number
+	if isVbePacked(self) then
+		decode = DECODE_PACKED
+		self.dispStart = self.vbeStartAddr
+		self.dispPitch = self.vbeLineOffset
+		self.dispUnit = rshift(self.vbeRegs[VBE_DISPI_INDEX_BPP] + 7, 3) -- bytes per pixel
+	else
+		const vbe = self:isVbeEnabled()
+		const linear = not vbe and (self.info.kind == "linear" or self:isChain4())
+		if band(self.misc, 0x02) == 0 then
+			decode = DECODE_CLOSED
+		elseif linear then
+			decode = DECODE_LINEAR
+		elseif not vbe and self:isOddEven() then
+			decode = DECODE_ODD_EVEN
+		else
+			decode = DECODE_PLANAR
+		end
+		self.dispStart = self:displayStartBytes()
+		self.dispPitch = self:displayPitch()
+		-- pixels per host byte; 0 in text mode, where A0000 writes load fonts
+		self.dispUnit = if vbe
+			then 8
+			elseif linear then 1
+			elseif self.info.kind == "text" then 0
+			elseif self.info.bitsPerPixel == 8 then 4
+			else 8
 	end
-	const lineBytes = self.vbeLineOffset
-	if lineBytes <= 0 or self.vbeInfo == nil then
+	self.dispBytes = self.dispPitch * self.heightPx
+	self.decode = decode
+	return decode
+end
+
+-- Dirty marking for one byte of a 64 KiB plane. The display address wraps at
+-- 64 KiB, so a tall virtual screen can show the same byte on two scanlines.
+local function markPlaneByte(self: Vga, offset: number)
+	const unit = self.dispUnit
+	if unit == 0 then
 		self:markAllDirty()
 		return
 	end
-	const visibleBytes = self.heightPx * lineBytes
-	local first = offset - self.vbeStartAddr
-	local last = first + length - 1
-	if last < 0 or first >= visibleBytes then
+	const limit = self.dispBytes
+	const pitch = self.dispPitch
+	local relative = offset - self.dispStart
+	if relative < 0 then
+		relative += 0x10000
+	end
+	while relative < limit do
+		const y = relative // pitch
+		const x = (relative - y * pitch) * unit
+		if x < self.widthPx then
+			markRow(self, y, x, x + unit)
+		end
+		relative += 0x10000
+	end
+end
+
+-- Dirty marking for `length` bytes of the linear framebuffer.
+local function markPackedWrite(self: Vga, offset: number, length: number)
+	const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+	if decode ~= DECODE_PACKED then
 		return
 	end
-	first = math.max(0, first)
-	last = math.min(last, visibleBytes - 1)
-
-	const bpp = self.vbeInfo.bitsPerPixel
-	const bytesPerPixel = if bpp == 4
-		then 1
-		elseif bpp == 15 or bpp == 16 then 2
-		elseif bpp == 24 then 3
-		elseif bpp == 32 then 4
-		else 1
-	const y0 = math.floor(first / lineBytes)
-	const y1 = math.floor(last / lineBytes)
-	if y0 == y1 then
-		const x0 = math.floor((first % lineBytes) / bytesPerPixel)
-		const x1 = math.floor((last % lineBytes) / bytesPerPixel)
-		self:markDirtyRect(x0, y0, math.max(1, x1 - x0 + 1), 1)
-	else
-		self:markDirtyRect(0, y0, self.widthPx, y1 - y0 + 1)
+	local first = offset - self.dispStart
+	local last = first + length - 1
+	if last < 0 or first >= self.dispBytes then
+		return
 	end
+	first = math.max(first, 0)
+	last = math.min(last, self.dispBytes - 1)
+	const pitch = self.dispPitch
+	const unit = self.dispUnit
+	const width = self.widthPx
+	const y0 = first // pitch
+	const y1 = last // pitch
+	const x0 = (first - y0 * pitch) // unit
+	const x1 = math.min((last - y1 * pitch) // unit + 1, width)
+	if y0 == y1 then
+		if x0 < width then
+			markRow(self, y0, x0, x1)
+		end
+		return
+	end
+	-- An access that straddles two scanlines.
+	if x0 < width then
+		markRow(self, y0, x0, width)
+	end
+	markRow(self, y1, 0, x1)
 end
 
 -- The CRTC start address is a memory-address counter. Its unit depends on the
@@ -1478,6 +1702,9 @@ end
 -- is doubleword mode, and text mode is word mode. Getting this wrong makes
 -- page flipping and hardware panning show the wrong scanlines.
 function Vga.displayStartBytes(self: Vga): number
+	if self:isVbeEnabled() then
+		return self.vbeStartAddr // 4 -- DISPI 4bpp: one byte per plane
+	end
 	const words = bor(lshift(band(self.crtc[0x0C], 0xFF), 8), band(self.crtc[0x0D], 0xFF))
 	local shift = 1
 	if band(self.crtc[0x14], 0x40) ~= 0 then
@@ -1488,186 +1715,221 @@ function Vga.displayStartBytes(self: Vga): number
 	return band(lshift(words, shift), 0xFFFF)
 end
 
-function Vga.planarRowBytes(self: Vga): number
-	return legacyLineStride(self, self.widthPx)
+-- Bytes of one plane (of the chain-4 buffer in linear modes) per scanline,
+-- never less than the visible width.
+function Vga.displayPitch(self: Vga): number
+	if self:isVbeEnabled() then
+		return self.vbeLineOffset // 4
+	end
+	const visible = if self.info.kind == "linear" or self:isChain4()
+		then self.widthPx
+		elseif self.info.bitsPerPixel == 8 then math.ceil(self.widthPx / 4)
+		else math.ceil(self.widthPx / 8)
+	return math.max(visible, legacyLineStride(self, self.widthPx))
 end
 
-function Vga.loadLatches(self: Vga, offset: number)
-	for plane = 0, 3 do
-		self.latches[plane] = buffer.readu8(self.planes[plane + 1], band(offset, 0xFFFF))
-	end
-end
-
--- Chain-4 reads select one plane per host byte. The retained chain4 buffer is
--- the same byte sequence the guest sees, so the four latches for a host byte
--- come from the aligned group of four entries.
-function Vga.loadChain4Latches(self: Vga, offset: number)
-	const base = band(offset, 0xFFFC)
-	for plane = 0, 3 do
-		self.latches[plane] = buffer.readu8(self.chain4, band(base + plane, 0xFFFF))
-	end
-end
-
--- Resolve a planar host address to (plane byte offset, plane group mask). In
--- odd/even mode host A0 selects the even (0/2) or odd (1/3) plane group and is
--- not part of the byte address. The standard planar modes disable odd/even
--- (sequencer memory-mode bit 2 set), so the common path is a direct map.
-local function planarAddress(self: Vga, offset: number): (number, number)
-	const masked = band(offset, 0xFFFF)
-	if self:isOddEven() then
-		const group = if band(masked, 0x01) ~= 0 then 0x0A else 0x05
-		return band(masked, 0xFFFE), group
-	end
-	return masked, 0x0F
-end
-
-local function planarReadPlane(self: Vga, offset: number): number
-	if self:isOddEven() then
-		return bor(band(self.gfx[4], 0x02), band(offset, 0x01))
-	end
-	return band(self.gfx[4], 0x03)
-end
-
-function Vga.read8(self: Vga, addr: number): number
-	const vbeOffset = vbeOffsetForAddress(self, addr)
-	if vbeOffset then
-		if vbeOffset >= VBE_VRAM_SIZE then
-			return 0xFF
-		end
-		return buffer.readu8(self.vbeFramebuffer, vbeOffset)
-	end
-	if addr >= VBE_FRAMEBUFFER_BASE and addr < 0x100000000 then
-		return 0xFF
-	end
-	if band(self.misc, 0x02) == 0 then
-		return 0xFF
-	end
-	const offset = apertureOffset(addr)
-	if self.info.kind == "linear" or self:isChain4() then
-		self:loadChain4Latches(offset)
-		return buffer.readu8(self.chain4, band(offset, 0xFFFF))
-	end
-
-	const planeOffset = planarAddress(self, offset)
-	self:loadLatches(planeOffset)
+local function planarRead(self: Vga, offset: number, oddEven: boolean): number
+	const gfx = self.gfx
+	const planes = self.planes
+	const latches = self.latches
+	-- In odd/even mode host A0 selects the even (0/2) or odd (1/3) plane group
+	-- and is not part of the byte address.
+	const address = if oddEven then band(offset, 0xFFFE) else offset
+	const p0 = buffer.readu8(planes[1], address)
+	const p1 = buffer.readu8(planes[2], address)
+	const p2 = buffer.readu8(planes[3], address)
+	const p3 = buffer.readu8(planes[4], address)
+	latches[0] = p0
+	latches[1] = p1
+	latches[2] = p2
+	latches[3] = p3
 
 	-- Graphics Controller mode bit 3 selects colour-compare reads. Despite its
 	-- name, GC7 is a compare-enable mask: a set bit means that plane takes part
 	-- in the comparison, a clear bit is ignored (Bochs and FreeVGA agree).
-	if band(rshift(self.gfx[5], 3), 0x01) == 1 then
-		const compare = band(self.gfx[2], 0x0F)
-		const compareMask = band(self.gfx[7], 0x0F)
-		local value = 0
-		for bit = 7, 0, -1 do
-			const index = bor(
-				band(rshift(self.latches[0], bit), 0x01),
-				bor(
-					lshift(band(rshift(self.latches[1], bit), 0x01), 1),
-					bor(
-						lshift(band(rshift(self.latches[2], bit), 0x01), 2),
-						lshift(band(rshift(self.latches[3], bit), 0x01), 3)
-					)
-				)
-			)
-			if band(bxor(index, compare), compareMask) == 0 then
-				value = bor(value, lshift(1, bit))
-			end
-		end
-		return value
+	if band(gfx[5], 0x08) ~= 0 then
+		const latch = p0 + p1 * 0x100 + p2 * 0x10000 + p3 * 0x1000000
+		const compare = PLANE_BYTES[band(gfx[2], 0x0F) + 1]
+		const differs = band(bxor(latch, compare), PLANE_BYTES[band(gfx[7], 0x0F) + 1])
+		const folded = bor(differs, rshift(differs, 16))
+		return bxor(band(bor(folded, rshift(folded, 8)), 0xFF), 0xFF)
 	end
 
-	return self.latches[planarReadPlane(self, offset)]
+	local plane = band(gfx[4], 0x03)
+	if oddEven then
+		plane = bor(band(plane, 0x02), band(offset, 0x01))
+	end
+	return if plane == 0 then p0 elseif plane == 1 then p1 elseif plane == 2 then p2 else p3
+end
+
+-- One host byte through the write pipeline, all four planes at once: plane p is
+-- byte p of a 32-bit word.
+local function planarWrite(self: Vga, offset: number, value: number, oddEven: boolean)
+	const gfx = self.gfx
+	const latches = self.latches
+	local mapMask = band(self.seq[2], 0x0F)
+	local address = offset
+	if oddEven then
+		mapMask = band(mapMask, if band(offset, 0x01) ~= 0 then 0x0A else 0x05)
+		address = band(offset, 0xFFFE)
+	end
+	if mapMask == 0 then
+		return
+	end
+
+	const latch = latches[0] + latches[1] * 0x100 + latches[2] * 0x10000 + latches[3] * 0x1000000
+	const writeMode = band(gfx[5], 0x03)
+	local written: number
+	if writeMode == 1 then
+		-- Write mode 1: copy the latches; CPU data is ignored.
+		written = latch
+	else
+		const control = gfx[3]
+		local bitMask = band(gfx[8], 0xFF)
+		if writeMode == 2 then
+			-- Write mode 2: one data bit expands to a full plane byte.
+			written = PLANE_BYTES[band(value, 0x0F) + 1]
+		else
+			local data = band(value, 0xFF)
+			const rotate = band(control, 0x07)
+			if rotate ~= 0 then
+				data = band(bor(rshift(data, rotate), lshift(data, 8 - rotate)), 0xFF)
+			end
+			if writeMode == 3 then
+				-- Write mode 3: set/reset is always the source (Enable
+				-- Set/Reset is ignored), the rotated CPU byte AND bit mask
+				-- selects source bits, and the latches supply the rest. Bochs
+				-- and QEMU both run the logical-operation stage here even
+				-- though FreeVGA only documents it for modes 0 and 2.
+				bitMask = band(bitMask, data)
+				written = PLANE_BYTES[band(gfx[0], 0x0F) + 1]
+			else
+				-- Write mode 0: set/reset or the rotated CPU byte, per plane.
+				written = data * 0x01010101
+				const enable = band(gfx[1], 0x0F)
+				if enable ~= 0 then
+					const setReset = PLANE_BYTES[band(gfx[0], 0x0F) + 1]
+					written = bxor(written, band(bxor(written, setReset), PLANE_BYTES[enable + 1]))
+				end
+			end
+		end
+		const operation = band(control, 0x18)
+		if operation == 0x08 then
+			written = band(written, latch)
+		elseif operation == 0x10 then
+			written = bor(written, latch)
+		elseif operation == 0x18 then
+			written = bxor(written, latch)
+		end
+		if bitMask ~= 0xFF then
+			written = bxor(latch, band(bxor(written, latch), bitMask * 0x01010101))
+		end
+	end
+
+	const planes = self.planes
+	if band(mapMask, 1) ~= 0 then
+		buffer.writeu8(planes[1], address, band(written, 0xFF))
+	end
+	if band(mapMask, 2) ~= 0 then
+		buffer.writeu8(planes[2], address, band(rshift(written, 8), 0xFF))
+	end
+	if band(mapMask, 4) ~= 0 then
+		buffer.writeu8(planes[3], address, band(rshift(written, 16), 0xFF))
+	end
+	if band(mapMask, 8) ~= 0 then
+		buffer.writeu8(planes[4], address, rshift(written, 24))
+	end
+	markPlaneByte(self, address)
+end
+
+function Vga.read8(self: Vga, addr: number): number
+	if addr >= VBE_FRAMEBUFFER_BASE then
+		if addr >= VBE_FRAMEBUFFER_END then
+			return 0xFF
+		end
+		return buffer.readu8(self.vbeFramebuffer, addr - VBE_FRAMEBUFFER_BASE)
+	end
+	const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+	const offset = band(addr, 0xFFFF)
+	if decode == DECODE_PLANAR then
+		return planarRead(self, offset, false)
+	elseif decode == DECODE_PACKED then
+		return buffer.readu8(self.vbeFramebuffer, self.vbeBankOffset + offset)
+	elseif decode == DECODE_LINEAR then
+		-- Chain-4 reads select one plane per host byte. The chain4 buffer is
+		-- the byte sequence the guest sees, so the four latches are the
+		-- aligned group of four entries.
+		const base = band(offset, 0xFFFC)
+		for plane = 0, 3 do
+			self.latches[plane] = buffer.readu8(self.chain4, base + plane)
+		end
+		return buffer.readu8(self.chain4, offset)
+	elseif decode == DECODE_ODD_EVEN then
+		return planarRead(self, offset, true)
+	end
+	return 0xFF
 end
 
 function Vga.write8(self: Vga, addr: number, value: number)
-	const vbeOffset = vbeOffsetForAddress(self, addr)
-	if vbeOffset then
-		if vbeOffset < VBE_VRAM_SIZE then
-			buffer.writeu8(self.vbeFramebuffer, vbeOffset, band(value, 0xFF))
-			self:markVbeWrite(vbeOffset, 1)
+	if addr >= VBE_FRAMEBUFFER_BASE then
+		if addr < VBE_FRAMEBUFFER_END then
+			const linear = addr - VBE_FRAMEBUFFER_BASE
+			buffer.writeu8(self.vbeFramebuffer, linear, band(value, 0xFF))
+			markPackedWrite(self, linear, 1)
 		end
 		return
 	end
-	if addr >= VBE_FRAMEBUFFER_BASE and addr < 0x100000000 then
-		return
-	end
-	if band(self.misc, 0x02) == 0 then
-		return
-	end
-	const offset = apertureOffset(addr)
-	if self.info.kind == "linear" or self:isChain4() then
+	const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+	const offset = band(addr, 0xFFFF)
+	if decode == DECODE_PLANAR then
+		planarWrite(self, offset, value, false)
+	elseif decode == DECODE_PACKED then
+		const linear = self.vbeBankOffset + offset
+		buffer.writeu8(self.vbeFramebuffer, linear, band(value, 0xFF))
+		markPackedWrite(self, linear, 1)
+	elseif decode == DECODE_LINEAR then
 		-- In chain-4 the low address bits select the plane, so the map mask
 		-- applies per host byte (QEMU behaves this way; mode 13h enables all
 		-- four planes).
 		if self:isChain4() and band(self.seq[2], lshift(1, band(offset, 0x03))) == 0 then
 			return
 		end
-		buffer.writeu8(self.chain4, band(offset, 0xFFFF), band(value, 0xFF))
-		self:markApertureDirty(offset)
-		return
+		buffer.writeu8(self.chain4, offset, band(value, 0xFF))
+		markPlaneByte(self, offset)
+	elseif decode == DECODE_ODD_EVEN then
+		planarWrite(self, offset, value, true)
 	end
+end
 
-	const data = band(value, 0xFF)
-	const writeMode = band(self.gfx[5], 0x03)
-	const fn = band(rshift(self.gfx[3], 3), 0x03)
-	const rotated = rotateRight(data, band(self.gfx[3], 0x07))
-	const bitMask = band(self.gfx[8], 0xFF)
-	const setReset = band(self.gfx[0], 0x0F)
-	const setResetEnable = band(self.gfx[1], 0x0F)
-	const planeOffset, groupMask = planarAddress(self, offset)
-	const mapMask = band(band(self.seq[2], 0x0F), groupMask)
-
-	for plane = 0, 3 do
-		if band(mapMask, lshift(1, plane)) ~= 0 then
-			const latch = self.latches[plane]
-			local written: number
-			if writeMode == 1 then
-				-- Write mode 1: copy the latches; CPU data is ignored.
-				written = latch
-			elseif writeMode == 2 then
-				-- Write mode 2: one data bit expands to a full plane byte, then
-				-- the logical-operation stage runs against the latches.
-				const source = if band(data, lshift(1, plane)) ~= 0 then 0xFF else 0x00
-				const result = applyDataFunction(source, latch, fn)
-				written = bor(band(result, bitMask), band(latch, band(bnot(bitMask), 0xFF)))
-			elseif writeMode == 3 then
-				-- Write mode 3: set/reset is always the source (Enable
-				-- Set/Reset is ignored), the rotated CPU byte AND bit mask
-				-- selects source bits, and the latches supply the rest. Bochs
-				-- and QEMU both run the logical-operation stage here even
-				-- though FreeVGA only documents it for modes 0 and 2.
-				const mask = band(rotated, bitMask)
-				const source = if band(setReset, lshift(1, plane)) ~= 0 then 0xFF else 0x00
-				const result = applyDataFunction(source, latch, fn)
-				written = bor(band(result, mask), band(latch, band(bnot(mask), 0xFF)))
-			else
-				-- Write mode 0: rotate, choose set/reset or CPU data per plane,
-				-- pass through the logical-operation stage, then the bit mask
-				-- selects between the result and the latches.
-				const source = if band(setResetEnable, lshift(1, plane)) ~= 0
-					then (if band(setReset, lshift(1, plane)) ~= 0 then 0xFF else 0x00)
-					else rotated
-				const result = applyDataFunction(source, latch, fn)
-				written = bor(band(result, bitMask), band(latch, band(bnot(bitMask), 0xFF)))
-			end
-			buffer.writeu8(self.planes[plane + 1], planeOffset, band(written, 0xFF))
-		end
+-- Linear framebuffer offset of a `length`-byte access, or -1 when it has to be
+-- split into bytes (planar and chain-4 windows, or the end of a window).
+local function packedOffset(self: Vga, addr: number, length: number): number
+	if addr >= VBE_FRAMEBUFFER_BASE then
+		const linear = addr - VBE_FRAMEBUFFER_BASE
+		return if linear + length <= VBE_VRAM_SIZE then linear else -1
 	end
-	self:markApertureDirty(offset)
+	const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+	const offset = band(addr, 0xFFFF)
+	if decode == DECODE_PACKED and offset + length <= APERTURE_SIZE then
+		return self.vbeBankOffset + offset
+	end
+	return -1
 end
 
 function Vga.read16(self: Vga, addr: number): number
-	if addr >= VBE_FRAMEBUFFER_BASE and addr + 1 < VBE_FRAMEBUFFER_END then
-		return buffer.readu16(self.vbeFramebuffer, addr - VBE_FRAMEBUFFER_BASE)
+	const offset = packedOffset(self, addr, 2)
+	if offset >= 0 then
+		return buffer.readu16(self.vbeFramebuffer, offset)
 	end
-	return bor(self:read8(addr), lshift(self:read8(addr + 1), 8))
+	const low = self:read8(addr)
+	return bor(low, lshift(self:read8(addr + 1), 8))
 end
 
 function Vga.write16(self: Vga, addr: number, value: number)
-	if addr >= VBE_FRAMEBUFFER_BASE and addr + 1 < VBE_FRAMEBUFFER_END then
-		const offset = addr - VBE_FRAMEBUFFER_BASE
+	const offset = packedOffset(self, addr, 2)
+	if offset >= 0 then
 		buffer.writeu16(self.vbeFramebuffer, offset, band(value, 0xFFFF))
-		self:markVbeWrite(offset, 2)
+		markPackedWrite(self, offset, 2)
 		return
 	end
 	self:write8(addr, band(value, 0xFF))
@@ -1675,107 +1937,44 @@ function Vga.write16(self: Vga, addr: number, value: number)
 end
 
 function Vga.read32(self: Vga, addr: number): number
-	if addr >= VBE_FRAMEBUFFER_BASE and addr + 3 < VBE_FRAMEBUFFER_END then
-		return buffer.readu32(self.vbeFramebuffer, addr - VBE_FRAMEBUFFER_BASE)
+	const offset = packedOffset(self, addr, 4)
+	if offset >= 0 then
+		return buffer.readu32(self.vbeFramebuffer, offset)
 	end
-	return bor(self:read16(addr), lshift(self:read16(addr + 2), 16))
+	const low = self:read16(addr)
+	return bor(low, lshift(self:read16(addr + 2), 16))
 end
 
 function Vga.write32(self: Vga, addr: number, value: number)
-	if addr >= VBE_FRAMEBUFFER_BASE and addr + 3 < VBE_FRAMEBUFFER_END then
-		const offset = addr - VBE_FRAMEBUFFER_BASE
+	const offset = packedOffset(self, addr, 4)
+	if offset >= 0 then
 		buffer.writeu32(self.vbeFramebuffer, offset, band(value, 0xFFFFFFFF))
-		self:markVbeWrite(offset, 4)
+		markPackedWrite(self, offset, 4)
 		return
 	end
 	self:write16(addr, band(value, 0xFFFF))
 	self:write16(addr + 2, band(rshift(value, 16), 0xFFFF))
 end
 
-function Vga.markApertureDirty(self: Vga, offset: number)
-	const start = self:displayStartBytes()
-	if offset < start then
-		self:markAllDirty()
-		return
-	end
-	const relative = offset - start
-	if self.info.kind == "linear" or self:isChain4() then
-		const rowBytes = math.max(self.widthPx, self:planarRowBytes())
-		const x = relative % rowBytes
-		const y = math.floor(relative / rowBytes)
-		self:markDirtyRect(x, y, 1, 1)
-		return
-	end
-	if self:isOddEven() then
-		-- Odd/even host addresses fold two host bytes into one plane byte and
-		-- the display uses a CGA/EGA shift format; a conservative full-frame
-		-- invalidation keeps the sink correct without modelling that format.
-		self:markAllDirty()
-		return
-	end
-	const rowBytes = self:planarRowBytes()
-	const byteX = relative % rowBytes
-	const y = math.floor(relative / rowBytes)
-	self:markDirtyRect(byteX * 8, y, 8, 1)
-end
-
--- Notify the device that a direct write to the aperture already happened (for
--- example a test writing planes, or a future Memory fast path). Normal guest
--- writes must go through vga:write8 so the write-mode logic runs.
-function Vga.noteWrite(self: Vga, addr: number, length: number)
-	if length <= 0 then
-		return
-	end
-	const vbeOffset = vbeOffsetForAddress(self, addr)
-	if vbeOffset then
-		self:markVbeWrite(vbeOffset, length)
-		return
-	end
-	const start = self:displayStartBytes()
-	const first = apertureOffset(addr)
-	if first < start then
-		self:markAllDirty()
-		return
-	end
-	const relativeFirst = first - start
-	const relativeLast = relativeFirst + length - 1
-	if relativeLast > 0xFFFF then
-		self:markAllDirty()
-		return
-	end
-
-	if self.info.kind == "linear" or self:isChain4() then
-		const rowBytes = math.max(self.widthPx, self:planarRowBytes())
-		const y0 = math.floor(relativeFirst / rowBytes)
-		const y1 = math.floor(relativeLast / rowBytes)
-		if y0 == y1 then
-			self:markDirtyRect(relativeFirst % rowBytes, y0, length, 1)
-		else
-			self:markDirtyRect(0, y0, self.widthPx, y1 - y0 + 1)
-		end
-		return
-	end
-	if self:isOddEven() then
-		self:markAllDirty()
-		return
-	end
-
-	const rowBytes = self:planarRowBytes()
-	const y0 = math.floor(relativeFirst / rowBytes)
-	const y1 = math.floor(relativeLast / rowBytes)
-	if y0 == y1 then
-		const byteX0 = relativeFirst % rowBytes
-		const byteX1 = relativeLast % rowBytes
-		self:markDirtyRect(byteX0 * 8, y0, (byteX1 - byteX0 + 1) * 8, 1)
-	else
-		self:markDirtyRect(0, y0, self.widthPx, y1 - y0 + 1)
-	end
-end
-
 -- ---------------------------------------------------------------- port access
+
+-- Miscellaneous Output bit 0 places the CRTC and Input Status 1 at 3Dx (set) or
+-- 3Bx (clear). The other set of addresses is empty, which is how software tells
+-- that there is no second, monochrome adapter.
+local function isAbsentPort(self: Vga, address: number): boolean
+	if address == 0x3B4 or address == 0x3B5 or address == 0x3BA then
+		return band(self.misc, 0x01) ~= 0
+	elseif address == 0x3D4 or address == 0x3D5 or address == 0x3DA then
+		return band(self.misc, 0x01) == 0
+	end
+	return false
+end
 
 function Vga.in8(self: Vga, port: number): number
 	const address = band(port, 0xFFFF)
+	if isAbsentPort(self, address) then
+		return 0xFF
+	end
 
 	if address == 0x1CE then
 		return band(self.vbeIndex, 0xFF)
@@ -1784,15 +1983,16 @@ function Vga.in8(self: Vga, port: number): number
 	elseif address == 0x1D0 then
 		return band(rshift(self:vbeReadData(), 8), 0xFF)
 	elseif address == 0x3C0 then
-		-- Address/read flip-flop: in address mode 0x3C0 returns the index plus
-		-- the video-enable bit; in data mode it returns the selected register.
-		if self.attrFlipFlop then
-			return bor(if self.attrPas then 0x20 else 0x00, band(self.attrIndex, 0x1F))
-		end
-		return band(self.attr[self.attrIndex] or 0, 0xFF)
+		-- Reads always return the address register; data is read at 3C1. Neither
+		-- read moves the flip-flop.
+		return bor(if self.attrPas then 0x20 else 0x00, band(self.attrIndex, 0x1F))
 	elseif address == 0x3C1 then
 		return band(self.attr[self.attrIndex] or 0, 0xFF)
-	elseif address == 0x3C2 or address == 0x3CC then
+	elseif address == 0x3C2 then
+		-- Input Status 0: no sense line and no retrace interrupt pending, as
+		-- on Bochs. (Writes to this port go to Miscellaneous Output.)
+		return 0x00
+	elseif address == 0x3CC then
 		return band(self.misc, 0xFF)
 	elseif address == 0x3C4 then
 		return self.seqIndex
@@ -1832,14 +2032,10 @@ function Vga.in8(self: Vga, port: number): number
 		end
 		return band(self.crtc[self.crtcIndex] or 0, 0xFF)
 	elseif address == 0x3DA or address == 0x3BA then
-		-- A toggling retrace bit lets both wait-for-set and wait-for-clear loops
-		-- terminate. Attribute reads and writes share this flip-flop.
+		-- Reading the status resets the attribute flip-flop to "address".
 		self.attrFlipFlop = true
-		self.statusPhase = not self.statusPhase
-		if self.statusPhase then
-			return 0x09
-		end
-		return 0x00
+		self.statusReads = self.statusReads % #STATUS_PHASES + 1
+		return STATUS_PHASES[self.statusReads]
 	elseif address == 0x3CD then
 		-- ET3000/ET4000 segment select: absent on a plain VGA. A latched value
 		-- here made Windows 98 detect a Tseng Labs ET4000.
@@ -1851,47 +2047,55 @@ end
 
 function Vga.writeCrtc(self: Vga, value: number)
 	const index = self.crtcIndex
-	if index == 0x22 then
-		-- CRTC 0x22 is the read-only latch alias.
+	if index > 0x18 then
+		-- No such register (0x22 is the read-only latch alias).
 		return
 	end
+	local stored = band(value, 0xFF)
+	const before = self.crtc[index]
 	if index == 0x11 then
-		self.crtcProtected = band(value, 0x80) ~= 0
+		self.crtcProtected = band(stored, 0x80) ~= 0
 	elseif index <= 0x07 and self.crtcProtected then
+		if index ~= 0x07 then
+			return
+		end
+		-- Overflow bit 4 (line compare bit 8) is not a timing bit and stays
+		-- writable.
+		stored = bor(band(before, 0xEF), band(stored, 0x10))
+	end
+	if stored == before then
 		return
 	end
-	self.crtc[index] = band(value, 0xFF)
-	if
-		index == 0x0A
-		or index == 0x0B
-		or index == 0x0C
-		or index == 0x0D
-		or index == 0x0E
-		or index == 0x0F
-		or index == 0x13
-		or index == 0x14
-		or index == 0x17
-	then
-		self:markAllDirty()
+	self.crtc[index] = stored
+	-- The text cursor registers (0A, 0B, 0E, 0F) are picked up by renderText.
+	if index == 0x0C or index == 0x0D or index == 0x13 or index == 0x14 or index == 0x17 then
+		displayChanged(self)
 	end
+	self:syncLegacyMode()
 end
 
 function Vga.writeDac(self: Vga, value: number)
 	const base = self.dacWriteIndex * 3 + self.dacWriteComponent
 	const component = if self.dac8 then band(value, 0xFF) else band(value, 0x3F)
+	const changed = buffer.readu8(self.dac, base) ~= component
 	buffer.writeu8(self.dac, base, component)
 	self.dacWriteComponent += 1
 	if self.dacWriteComponent >= 3 then
 		self.dacWriteComponent = 0
 		self.dacWriteIndex = band(self.dacWriteIndex + 1, 0xFF)
 	end
-	self.paletteDirty = true
-	self:markAllDirty()
+	if changed then
+		self.paletteDirty = true
+		self:markAllDirty()
+	end
 end
 
 function Vga.out8(self: Vga, port: number, value: number)
 	const address = band(port, 0xFFFF)
 	const byte = band(value, 0xFF)
+	if isAbsentPort(self, address) then
+		return
+	end
 
 	if address == 0x1CE then
 		self.vbeIndex = bor(band(self.vbeIndex, 0xFF00), byte)
@@ -1916,25 +2120,39 @@ function Vga.out8(self: Vga, port: number, value: number)
 				self:markAllDirty()
 			end
 		else
-			self.attr[self.attrIndex] = byte
+			const index = self.attrIndex
+			const stored = band(byte, attrBits(index))
 			self.attrFlipFlop = true
-			self.paletteDirty = true
-			self:markAllDirty()
+			if index <= 0x14 and self.attr[index] ~= stored then
+				self.attr[index] = stored
+				self.paletteDirty = true
+				self:markAllDirty()
+				self:syncLegacyMode()
+			end
 		end
 	elseif address == 0x3C2 then
-		self.misc = byte
-		self:markAllDirty()
+		if self.misc ~= byte then
+			self.misc = byte
+			displayChanged(self)
+		end
 	elseif address == 0x3C4 then
 		self.seqIndex = band(byte, 0x07)
 	elseif address == 0x3C5 then
-		self.seq[self.seqIndex] = byte
-		if self.seqIndex == 1 or self.seqIndex == 4 then
-			self:markAllDirty()
+		const index = self.seqIndex
+		const bits = SEQ_BITS[index]
+		if bits and self.seq[index] ~= band(byte, bits) then
+			self.seq[index] = band(byte, bits)
+			if index == 1 or index == 4 then
+				displayChanged(self)
+				self:syncLegacyMode()
+			end
 		end
 	elseif address == 0x3C6 then
-		self.dacMask = byte
-		self.paletteDirty = true
-		self:markAllDirty()
+		if self.dacMask ~= byte then
+			self.dacMask = byte
+			self.paletteDirty = true
+			self:markAllDirty()
+		end
 	elseif address == 0x3C7 then
 		self.dacReadIndex = byte
 		self.dacReadComponent = 0
@@ -1948,7 +2166,14 @@ function Vga.out8(self: Vga, port: number, value: number)
 	elseif address == 0x3CE then
 		self.gfxIndex = band(byte, 0x0F)
 	elseif address == 0x3CF then
-		self.gfx[self.gfxIndex] = byte
+		const index = self.gfxIndex
+		const bits = GFX_BITS[index]
+		if bits then
+			self.gfx[index] = band(byte, bits)
+			if index == 5 or index == 6 then
+				self:syncLegacyMode()
+			end
+		end
 	elseif address == 0x3D4 or address == 0x3B4 then
 		-- 0x22 is the latch readback alias, so allow the full 6-bit index.
 		self.crtcIndex = band(byte, 0x3F)
@@ -1956,11 +2181,9 @@ function Vga.out8(self: Vga, port: number, value: number)
 		self:writeCrtc(byte)
 	elseif address == 0x3DA or address == 0x3BA then
 		self.feature = byte
-		self.attrFlipFlop = true
 	elseif address ~= 0x3CD then
 		self.latched[address] = byte
 	end
-	self:syncLegacyMode()
 end
 
 -- Word access for the DISPI pair. Machine should call these for 16-bit I/O at
@@ -1992,222 +2215,209 @@ end
 -- --------------------------------------------------------------- conversion
 
 function Vga.blankTarget(self: Vga)
-	const total = self.widthPx * self.heightPx
-	for index = 0, total - 1 do
-		buffer.writeu32(self.rgba, index * 4, RGBA_BLACK)
+	const cache = renderCache(self)
+	const target = self.rgba
+	if cache.blanked == target then
+		return
+	end
+	cache.blanked = target
+	cache.textTarget = nil
+	const size = buffer.len(target)
+	buffer.writeu32(target, 0, RGBA_BLACK)
+	local filled = 4
+	while filled < size do
+		const count = math.min(filled, size - filled)
+		buffer.copy(target, filled, target, 0, count)
+		filled += count
 	end
 end
 
--- Convert only [x0, x1) x [y0, y1) into the retained RGBA buffer. The host
--- normally repaints a small dirty rectangle (cursor, menu, typing), so a full
--- 640x480 conversion every frame wastes most of the frame budget.
+-- The blitters convert only [x0, x1) x [y0, y1) into the retained RGBA buffer.
+-- The host normally repaints small dirty rectangles (cursor, menu, typing), so a
+-- full 640x480 conversion every frame would waste most of the frame budget.
+
 -- Unchained 256-colour (mode X): pixel x lives in plane x & 3 at byte x >> 2.
 local function blitUnchained(self: Vga, x0: number, y0: number, x1: number, y1: number)
+	const palette = self:ensurePalette().palette
 	const target = self.rgba
 	const width = self.widthPx
-	const rowBytes = math.max(math.ceil(width / 4), self:planarRowBytes())
+	const pitch = self:displayPitch()
 	const start = self:displayStartBytes()
-	const colors = self.paletteRGBA
-	const mask = self.dacMask
 	const planes = self.planes
 	for y = y0, y1 - 1 do
-		const rowBase = start + y * rowBytes
+		const rowBase = start + y * pitch
 		local dest = (y * width + x0) * 4
 		for x = x0, x1 - 1 do
-			const index = band(
-				buffer.readu8(planes[band(x, 3) + 1], band(rowBase + rshift(x, 2), 0xFFFF)),
-				mask
-			)
-			buffer.writeu32(target, dest, colors[index + 1])
+			const index =
+				buffer.readu8(planes[band(x, 3) + 1], band(rowBase + rshift(x, 2), 0xFFFF))
+			buffer.writeu32(target, dest, buffer.readu32(palette, index * 4))
 			dest += 4
 		end
 	end
 end
 
+-- Four planes, 4bpp. Works in whole plane bytes: PLANE_PIXELS turns the four
+-- bytes into eight packed 4-bit pixels, and cache.pairs turns each two of those
+-- into 8 RGBA bytes. f64 reads and writes only move those bytes.
 local function blitPlanar(self: Vga, x0: number, y0: number, x1: number, y1: number)
-	self:ensurePalette()
-	if self.info.bitsPerPixel == 8 then
-		blitUnchained(self, x0, y0, x1, y1)
-		return
-	end
+	const pairColors = self:ensurePalette().pairs
 	const target = self.rgba
 	const width = self.widthPx
-	const bytesPerRow = math.ceil(width / 8)
-	const rowBytes = math.max(bytesPerRow, self:planarRowBytes())
+	const pitch = self:displayPitch()
 	const start = self:displayStartBytes()
-	const planeEnable = band(self.attr[18], 0x0F)
-	const colors = self.color16RGBA
-	const firstByte = math.floor(x0 / 8)
-	const lastByte = math.floor((x1 - 1) / 8)
+	const planeEnable = self.attr[0x12]
+	const plane0 = if band(planeEnable, 1) ~= 0 then self.planes[1] else NO_PLANE
+	const plane1 = if band(planeEnable, 2) ~= 0 then self.planes[2] else NO_PLANE
+	const plane2 = if band(planeEnable, 4) ~= 0 then self.planes[3] else NO_PLANE
+	const plane3 = if band(planeEnable, 8) ~= 0 then self.planes[4] else NO_PLANE
+	const firstByte = x0 // 8
+	const lastByte = (x1 - 1) // 8
 
+	local shown = -1
+	local a, b, c, d = 0, 0, 0, 0
 	for y = y0, y1 - 1 do
-		const rowBase = band(start + y * rowBytes, 0xFFFF)
+		const rowBase = start + y * pitch
+		local dest = (y * width + firstByte * 8) * 4
 		for byteX = firstByte, lastByte do
 			const offset = band(rowBase + byteX, 0xFFFF)
-			const p0 = band(planeEnable, 0x01) ~= 0 and buffer.readu8(self.planes[1], offset) or 0
-			const p1 = band(planeEnable, 0x02) ~= 0 and buffer.readu8(self.planes[2], offset) or 0
-			const p2 = band(planeEnable, 0x04) ~= 0 and buffer.readu8(self.planes[3], offset) or 0
-			const p3 = band(planeEnable, 0x08) ~= 0 and buffer.readu8(self.planes[4], offset) or 0
-			for bit = 7, 0, -1 do
-				const x = byteX * 8 + (7 - bit)
-				if x >= x0 and x < x1 then
-					const index = bor(
-						band(rshift(p0, bit), 0x01),
-						bor(
-							lshift(band(rshift(p1, bit), 0x01), 1),
-							bor(
-								lshift(band(rshift(p2, bit), 0x01), 2),
-								lshift(band(rshift(p3, bit), 0x01), 3)
-							)
-						)
-					)
-					buffer.writeu32(target, (y * width + x) * 4, colors[index + 1])
-				end
+			const pixels = buffer.readu32(PLANE_PIXELS, buffer.readu8(plane0, offset) * 4)
+				+ buffer.readu32(PLANE_PIXELS, buffer.readu8(plane1, offset) * 4) * 2
+				+ buffer.readu32(PLANE_PIXELS, buffer.readu8(plane2, offset) * 4) * 4
+				+ buffer.readu32(PLANE_PIXELS, buffer.readu8(plane3, offset) * 4) * 8
+			if pixels ~= shown then
+				shown = pixels
+				a = buffer.readf64(pairColors, band(pixels, 0xFF) * 8)
+				b = buffer.readf64(pairColors, band(rshift(pixels, 8), 0xFF) * 8)
+				c = buffer.readf64(pairColors, band(rshift(pixels, 16), 0xFF) * 8)
+				d = buffer.readf64(pairColors, rshift(pixels, 24) * 8)
 			end
+			buffer.writef64(target, dest, a)
+			buffer.writef64(target, dest + 8, b)
+			buffer.writef64(target, dest + 16, c)
+			buffer.writef64(target, dest + 24, d)
+			dest += 32
 		end
 	end
 end
 
 local function blitLinear(self: Vga, x0: number, y0: number, x1: number, y1: number)
-	self:ensurePalette()
+	const palette = self:ensurePalette().palette
 	const target = self.rgba
+	const source = self.chain4
 	const width = self.widthPx
 	const start = self:displayStartBytes()
-	const rowBytes = math.max(width, self:planarRowBytes())
-	const colors = self.paletteRGBA
-	const mask = self.dacMask
-
+	const pitch = self:displayPitch()
 	for y = y0, y1 - 1 do
-		const rowBase = start + y * rowBytes
+		const rowBase = start + y * pitch
 		local dest = (y * width + x0) * 4
 		for x = x0, x1 - 1 do
-			const index = band(buffer.readu8(self.chain4, band(rowBase + x, 0xFFFF)), mask)
-			buffer.writeu32(target, dest, colors[index + 1])
+			const index = buffer.readu8(source, band(rowBase + x, 0xFFFF))
+			buffer.writeu32(target, dest, buffer.readu32(palette, index * 4))
 			dest += 4
 		end
 	end
 end
 
--- VBE direct/linear framebuffer conversion. Direct modes use the VBE 3.0
--- colour layout SeaVGABIOS reports: 16bpp RGB565, 32bpp BGRX with red at bit
--- 16, and 24bpp stored as B,G,R bytes. 8bpp indexes the current DAC palette.
-local function renderVbe(self: Vga, x0: number, y0: number, x1: number, y1: number)
-	const bpp = self.vbeInfo and self.vbeInfo.bitsPerPixel or 8
+-- RGBA for every 15/16bpp pixel value, built the first time a mode needs it.
+const directColors: { [number]: buffer } = {}
+
+local function directColorTable(bpp: number): buffer
+	const existing = directColors[bpp]
+	if existing then
+		return existing
+	end
+	const colors = buffer.create(0x10000 * 4)
+	const redShift = if bpp == 15 then 10 else 11
+	const greenBits = if bpp == 15 then 5 else 6
+	for value = 0, 0xFFFF do
+		const red = band(rshift(value, redShift), 0x1F)
+		const green = band(rshift(value, 5), if greenBits == 5 then 0x1F else 0x3F)
+		const blue = band(value, 0x1F)
+		const color = rgbaWord(
+			bor(lshift(red, 3), rshift(red, 2)),
+			bor(lshift(green, 8 - greenBits), rshift(green, 2 * greenBits - 8)),
+			bor(lshift(blue, 3), rshift(blue, 2))
+		)
+		buffer.writeu32(colors, value * 4, color)
+	end
+	directColors[bpp] = colors
+	return colors
+end
+
+-- Linear framebuffer conversion. Direct modes use the VBE 3.0 colour layout
+-- SeaVGABIOS reports: 16bpp RGB565, 32bpp BGRX with red at bit 16, and 24bpp
+-- stored as B,G,R bytes. 8bpp indexes the current DAC palette.
+local function blitPacked(self: Vga, x0: number, y0: number, x1: number, y1: number)
+	const bpp = self.vbeRegs[VBE_DISPI_INDEX_BPP]
+	const pitch = self.vbeLineOffset
 	const start = self.vbeStartAddr
-	const lineBytes = self.vbeLineOffset
 	const framebuffer = self.vbeFramebuffer
 	const target = self.rgba
+	const width = self.widthPx
+	const colors = if bpp == 8
+		then self:ensurePalette().palette
+		elseif bpp == 15 or bpp == 16 then directColorTable(bpp)
+		else NO_PLANE
 
-	if bpp == 8 or bpp == 4 then
-		self:ensurePalette()
-		const colors = self.paletteRGBA
-		for y = y0, y1 - 1 do
-			const rowBase = start + y * lineBytes
-			local dest = (y * self.widthPx + x0) * 4
-			for x = x0, x1 - 1 do
-				local index = 0
-				if bpp == 4 then
-					const byte = buffer.readu8(framebuffer, rowBase + math.floor(x / 2))
-					index = if x % 2 == 0 then rshift(byte, 4) else band(byte, 0x0F)
-				else
-					index = band(buffer.readu8(framebuffer, rowBase + x), 0xFF)
-				end
-				buffer.writeu32(target, dest, colors[index + 1] or RGBA_BLACK)
-				dest += 4
-			end
-		end
-		return
-	end
-
-	if bpp == 15 or bpp == 16 then
-		for y = y0, y1 - 1 do
-			const rowBase = start + y * lineBytes
-			local dest = (y * self.widthPx + x0) * 4
-			for x = x0, x1 - 1 do
-				const value = buffer.readu16(framebuffer, rowBase + x * 2)
-				local red, green, blue
-				if bpp == 15 then
-					const r5 = band(rshift(value, 10), 0x1F)
-					const g5 = band(rshift(value, 5), 0x1F)
-					const b5 = band(value, 0x1F)
-					red = bor(lshift(r5, 3), rshift(r5, 2))
-					green = bor(lshift(g5, 3), rshift(g5, 2))
-					blue = bor(lshift(b5, 3), rshift(b5, 2))
-				else
-					const r5 = band(rshift(value, 11), 0x1F)
-					const g6 = band(rshift(value, 5), 0x3F)
-					const b5 = band(value, 0x1F)
-					red = bor(lshift(r5, 3), rshift(r5, 2))
-					green = bor(lshift(g6, 2), rshift(g6, 4))
-					blue = bor(lshift(b5, 3), rshift(b5, 2))
-				end
-				buffer.writeu32(target, dest, rgbaWord(red, green, blue))
-				dest += 4
-			end
-		end
-		return
-	end
-
-	if bpp == 24 or bpp == 32 then
-		const bytesPerPixel = if bpp == 24 then 3 else 4
-		for y = y0, y1 - 1 do
-			const rowBase = start + y * lineBytes
-			local dest = (y * self.widthPx + x0) * 4
-			for x = x0, x1 - 1 do
-				const source = rowBase + x * bytesPerPixel
-				const blue = buffer.readu8(framebuffer, source)
-				const green = buffer.readu8(framebuffer, source + 1)
-				const red = buffer.readu8(framebuffer, source + 2)
-				buffer.writeu32(target, dest, rgbaWord(red, green, blue))
-				dest += 4
-			end
-		end
-		return
-	end
-
-	-- Unsupported format: leave the retained buffer black for this region.
 	for y = y0, y1 - 1 do
-		local dest = (y * self.widthPx + x0) * 4
-		for _ = x0, x1 - 1 do
-			buffer.writeu32(target, dest, RGBA_BLACK)
-			dest += 4
+		const rowBase = start + y * pitch
+		local dest = (y * width + x0) * 4
+		if bpp == 8 then
+			for source = rowBase + x0, rowBase + x1 - 1 do
+				const index = buffer.readu8(framebuffer, source)
+				buffer.writeu32(target, dest, buffer.readu32(colors, index * 4))
+				dest += 4
+			end
+		elseif bpp == 15 or bpp == 16 then
+			for source = rowBase + x0 * 2, rowBase + x1 * 2 - 2, 2 do
+				const value = buffer.readu16(framebuffer, source)
+				buffer.writeu32(target, dest, buffer.readu32(colors, value * 4))
+				dest += 4
+			end
+		elseif bpp == 24 then
+			for source = rowBase + x0 * 3, rowBase + x1 * 3 - 3, 3 do
+				const blueGreen = buffer.readu16(framebuffer, source)
+				const red = buffer.readu8(framebuffer, source + 2)
+				const color = band(blueGreen, 0xFF) * 0x10000 + band(blueGreen, 0xFF00) + red
+				buffer.writeu32(target, dest, RGBA_BLACK + color)
+				dest += 4
+			end
+		else
+			for source = rowBase + x0 * 4, rowBase + x1 * 4 - 4, 4 do
+				const value = buffer.readu32(framebuffer, source)
+				buffer.writeu32(target, dest, bor(rshift(bit32.byteswap(value), 8), RGBA_BLACK))
+				dest += 4
+			end
 		end
 	end
 end
 
-function Vga.renderPlanar(self: Vga)
-	self:syncLegacyMode()
-	blitPlanar(self, 0, 0, self.widthPx, self.heightPx)
-end
-
-function Vga.renderLinear(self: Vga)
-	self:syncLegacyMode()
-	blitLinear(self, 0, 0, self.widthPx, self.heightPx)
-end
-
--- Advance the text/cursor blink generator by `ticks` host frames (default 1).
--- The half-period is 16 frames, so at 30 fps the cursor is visible for about
--- 0.53 s and hidden for about 0.53 s. The host must call this once per presented
--- frame; snapshotRGBA deliberately does not advance the phase itself.
+-- Advance the text/cursor blink generator by `ticks` (default 1), in units of
+-- 1/30 s: the half-period is 16 ticks, so the cursor is visible for about 0.53 s
+-- and hidden for about 0.53 s. The host calls this as time passes; snapshotRGBA
+-- deliberately does not advance the phase itself. The next render redraws the
+-- cells the phase changes.
 function Vga.tickBlink(self: Vga, ticks: number?)
 	self.blinkTicks += if ticks and ticks > 0 then ticks else 1
 	while self.blinkTicks >= 16 do
 		self.blinkTicks -= 16
 		self.blinkPhase = not self.blinkPhase
-		self:markAllDirty()
 	end
 end
 
+-- Redraw the text cells whose drawn state changed since the last call and mark
+-- them dirty. Guest text writes go to plain B8000 RAM, so comparing cells here
+-- is the only way to see them. cache.cells holds one u32 per cell: character,
+-- colours, blink state and cursor shape.
 function Vga.renderText(self: Vga)
 	self:syncLegacyMode()
-	self:ensurePalette()
+	const cache = self:ensurePalette()
 	const target = self.rgba
-	const width = self.widthPx
+	const stride = self.widthPx * 4
+	const colors = self.color16RGBA
 	-- The colour text aperture is B8000-BFFFF (32 KiB); wrap the CRTC start
 	-- address inside that window instead of reading past it into option ROM.
 	const start = band(self:displayStartBytes(), 0x7FFF)
-	const colors = self.color16RGBA
-	const blank = FONT[63] :: { number }
 	const blinkEnabled = band(self.attr[16], 0x08) ~= 0
 
 	-- CRTC 0A/0B define the cursor scanline span. 0A bit 5 disables the
@@ -2220,86 +2430,125 @@ function Vga.renderText(self: Vga)
 	const cursorBlink = band(cursorEndReg, 0x20) ~= 0 or blinkEnabled
 	const startWord = band(rshift(start, 1), 0xFFFF)
 	const cursorWord = bor(lshift(self.crtc[0x0E] or 0, 8), self.crtc[0x0F] or 0)
-	const cursorOffset = band(cursorWord - startWord, 0xFFFF)
 	const cursorVisible = band(cursorStartReg, 0x20) == 0
-		and cursorStart < TEXT_CELL_HEIGHT
 		and cursorEnd >= cursorStart
-		and cursorOffset < TEXT_COLS * TEXT_ROWS
 		and (not cursorBlink or self.blinkPhase)
-	const cursorRow = if cursorVisible then math.floor(cursorOffset / TEXT_COLS) else -1
-	const cursorCol = if cursorVisible then cursorOffset % TEXT_COLS else -1
+	const cursorCell = if cursorVisible then band(cursorWord - startWord, 0xFFFF) else -1
+	const cursorKey = bor(0x20000, lshift(cursorStart, 18), lshift(cursorEnd, 23))
+
 	-- Glyphs come from the font the VGA BIOS loaded into plane 2 (32 bytes per
 	-- character, the full CP437 set), as on real hardware. Sequencer register 3
 	-- picks character maps A and B; attribute bit 3 selects A. Until a font is
 	-- loaded (plane 2 holds no 'A'), fall back to the built-in ASCII glyphs.
-	const fontPlane = self.planes[3]
+	local font = self.planes[3]
 	const charMap = self.seq[3] or 0
 	local function mapBase(m: number): number
 		return if m < 4 then m * 0x4000 else (m - 4) * 0x4000 + 0x2000
 	end
-	const mapA = mapBase(bor(lshift(band(rshift(charMap, 5), 1), 2), band(rshift(charMap, 2), 3)))
-	const mapB = mapBase(bor(lshift(band(rshift(charMap, 4), 1), 2), band(charMap, 3)))
+	local mapA = mapBase(bor(lshift(band(rshift(charMap, 5), 1), 2), band(rshift(charMap, 2), 3)))
+	local mapB = mapBase(bor(lshift(band(rshift(charMap, 4), 1), 2), band(charMap, 3)))
 	local planeFont = false
 	for scan = 0, TEXT_CELL_HEIGHT - 1 do
-		if buffer.readu8(fontPlane, mapA + 65 * 32 + scan) ~= 0 then
+		if buffer.readu8(font, mapA + 65 * 32 + scan) ~= 0 then
 			planeFont = true
 			break
 		end
 	end
+	if not planeFont then
+		font = FALLBACK_FONT
+		mapA = 0
+		mapB = 0
+	end
 
+	-- A different target, palette or font redraws every cell.
+	local redraw = cache.textTarget ~= target
+	for index = 1, 16 do
+		if cache.textColors[index] ~= colors[index] then
+			cache.textColors[index] = colors[index]
+			redraw = true
+		end
+	end
+	const shadow = cache.font
+	for offset = 0, FONT_MAP_SIZE - 4, 4 do
+		const a = buffer.readu32(font, mapA + offset)
+		const b = buffer.readu32(font, mapB + offset)
+		if
+			a ~= buffer.readu32(shadow, offset)
+			or b ~= buffer.readu32(shadow, FONT_MAP_SIZE + offset)
+		then
+			buffer.writeu32(shadow, offset, a)
+			buffer.writeu32(shadow, FONT_MAP_SIZE + offset, b)
+			redraw = true
+		end
+	end
+	const cells = cache.cells
+	if redraw then
+		cache.textTarget = target
+		cache.blanked = nil
+		buffer.fill(cells, 0, 0xFF) -- no cell state has all bits set
+	end
+
+	const size = TEXT_COLS * TEXT_ROWS * 2
+	const wraps = start + size > TEXT_WINDOW
+	const text: buffer = if wraps
+		then self.mem:copyTo(TEXT_BASE, TEXT_WINDOW)
+		else self.mem:copyTo(TEXT_BASE + start, size)
+	const textStart = if wraps then start else 0
 	for row = 0, TEXT_ROWS - 1 do
-		const sourceRow = band(start + row * TEXT_COLS * 2, 0x7FFF)
+		local firstCol, lastCol = -1, -1
 		for col = 0, TEXT_COLS - 1 do
-			const cell = band(sourceRow + col * 2, 0x7FFF)
-			const code = self.mem:read8(TEXT_BASE + cell)
-			const attribute = self.mem:read8(TEXT_BASE + cell + 1)
-			const foreground = colors[band(attribute, 0x0F) + 1]
-			const backgroundBits = blinkEnabled and band(rshift(attribute, 4), 0x07)
-				or band(rshift(attribute, 4), 0x0F)
-			const background = colors[backgroundBits + 1]
-			const blinking = blinkEnabled and band(attribute, 0x80) ~= 0
-			const backgroundOnly = blinking and not self.blinkPhase
-			const isCursor = cursorVisible and row == cursorRow and col == cursorCol
-			if planeFont then
-				const glyphBase = (if band(attribute, 0x08) ~= 0 then mapA else mapB) + code * 32
-				const column = (col * TEXT_CELL_WIDTH) * 4
-				for scan = 0, TEXT_CELL_HEIGHT - 1 do
-					const bits = buffer.readu8(fontPlane, glyphBase + scan)
-					const cursorOn = isCursor and scan >= cursorStart and scan <= cursorEnd
-					const rowBase = (row * TEXT_CELL_HEIGHT + scan) * width * 4 + column
-					for glyphCol = 0, 7 do
-						const set = band(bits, lshift(1, 7 - glyphCol)) ~= 0
-						const color = if cursorOn
-							then foreground
-							elseif backgroundOnly then background
-							elseif set then foreground
-							else background
-						buffer.writeu32(target, rowBase + glyphCol * 4, color)
-					end
+			const cell = row * TEXT_COLS + col
+			-- The start address is even, so a cell never straddles the wrap.
+			const word = buffer.readu16(text, band(textStart + cell * 2, TEXT_WINDOW - 1))
+			const attribute = rshift(word, 8)
+			local background = rshift(attribute, 4)
+			local key = band(word, 0x0FFF)
+			if blinkEnabled then
+				background = band(background, 0x07)
+				if attribute >= 0x80 and not self.blinkPhase then
+					key = bor(key, 0x10000)
 				end
+			end
+			key = bor(key, lshift(background, 12))
+			if cell == cursorCell then
+				key = bor(key, cursorKey)
+			end
+			if key == buffer.readu32(cells, cell * 4) then
 				continue
 			end
-			const glyph = FONT[code] or blank
-			for glyphRow = 0, 7 do
-				const bits = glyph[glyphRow]
-				const scan0 = glyphRow * 2
-				const scan1 = scan0 + 1
-				const cursor0 = isCursor and scan0 >= cursorStart and scan0 <= cursorEnd
-				const cursor1 = isCursor and scan1 >= cursorStart and scan1 <= cursorEnd
-				const row0 = (row * TEXT_CELL_HEIGHT + scan0) * width * 4
-				const row1 = (row * TEXT_CELL_HEIGHT + scan1) * width * 4
-				const column = (col * TEXT_CELL_WIDTH) * 4
-				for glyphCol = 0, 7 do
-					const set = band(bits, lshift(1, 7 - glyphCol)) ~= 0
-					const color = if backgroundOnly
-						then background
-						elseif set then foreground
-						else background
-					const pixel = column + glyphCol * 4
-					buffer.writeu32(target, row0 + pixel, if cursor0 then foreground else color)
-					buffer.writeu32(target, row1 + pixel, if cursor1 then foreground else color)
-				end
+			buffer.writeu32(cells, cell * 4, key)
+			if firstCol < 0 then
+				firstCol = col
 			end
+			lastCol = col
+
+			const paper = colors[background + 1]
+			const ink = colors[band(attribute, 0x0F) + 1]
+			const glyphInk = if band(key, 0x10000) ~= 0 then paper else ink
+			const map = if band(attribute, 0x08) ~= 0 then mapA else mapB
+			const glyph = map + band(word, 0xFF) * 32
+			local dest = row * TEXT_CELL_HEIGHT * stride + col * TEXT_CELL_WIDTH * 4
+			for scan = 0, TEXT_CELL_HEIGHT - 1 do
+				const bits = buffer.readu8(font, glyph + scan)
+				local on, off = glyphInk, paper
+				if cell == cursorCell and scan >= cursorStart and scan <= cursorEnd then
+					on = ink
+					off = ink
+				end
+				for column = 0, TEXT_CELL_WIDTH - 1 do
+					const lit = band(bits, rshift(0x80, column)) ~= 0
+					buffer.writeu32(target, dest + column * 4, if lit then on else off)
+				end
+				dest += stride
+			end
+		end
+		if firstCol >= 0 then
+			self:markDirtyRect(
+				firstCol * TEXT_CELL_WIDTH,
+				row * TEXT_CELL_HEIGHT,
+				(lastCol - firstCol + 1) * TEXT_CELL_WIDTH,
+				TEXT_CELL_HEIGHT
+			)
 		end
 	end
 end
@@ -2309,22 +2558,7 @@ end
 -- setMode), so copy it before retaining it across frames.
 function Vga.snapshotRGBA(self: Vga): buffer
 	self:syncLegacyMode()
-	if self:isVbeEnabled() then
-		renderVbe(self, 0, 0, self.widthPx, self.heightPx)
-		return self.rgba
-	end
-	if self:isBlanked() then
-		self:blankTarget()
-		return self.rgba
-	end
-	if self.info.kind == "text" then
-		self:renderText()
-	elseif self.info.kind == "linear" or self:isChain4() then
-		self:renderLinear()
-	else
-		self:renderPlanar()
-	end
-	return self.rgba
+	return self:snapshotRegionRGBA(0, 0, self.widthPx, self.heightPx)
 end
 
 -- Convert only the requested rectangle into the retained RGBA buffer. Hosts
@@ -2345,46 +2579,26 @@ function Vga.snapshotRegionRGBA(
 	if x1 <= x0 or y1 <= y0 then
 		return self.rgba
 	end
-	if self:isVbeEnabled() then
-		renderVbe(self, x0, y0, x1, y1)
-		return self.rgba
-	end
 	if self:isBlanked() then
 		self:blankTarget()
 		return self.rgba
 	end
-	if self.info.kind == "text" then
-		-- The text sink reads TextScreen directly; keep the old full-frame
-		-- behaviour for callers that use the VGA text fallback.
-		return self:snapshotRGBA()
+	const vbe = self:isVbeEnabled()
+	if not vbe and self.info.kind == "text" then
+		self:renderText() -- whole screen, changed cells only
+		return self.rgba
 	end
-	if self.info.kind == "linear" or self:isChain4() then
+	renderCache(self).blanked = nil
+	if isVbePacked(self) then
+		blitPacked(self, x0, y0, x1, y1)
+	elseif not vbe and (self.info.kind == "linear" or self:isChain4()) then
 		blitLinear(self, x0, y0, x1, y1)
+	elseif not vbe and self.info.bitsPerPixel == 8 then
+		blitUnchained(self, x0, y0, x1, y1)
 	else
 		blitPlanar(self, x0, y0, x1, y1)
 	end
 	return self.rgba
-end
-
--- Cheap change detector for the visible text plane (80x25 cells = 4000 bytes
--- at the CRTC start). Text-mode writes land in B8000 RAM outside the dirty
--- tracking, so presenters poll this every frame and only snapshot/upload when
--- the plane (or its start address) actually moved.
-function Vga.textChecksum(self: Vga): number
-	const start = band(self:displayStartBytes(), 0x7FFF)
-	const plane = self.mem:copyTo(TEXT_BASE + start, 4096)
-	local hash = 0
-	for i = 0, 4095 do
-		hash = band(hash * 31 + buffer.readu8(plane, i), 0xFFFFFFFF)
-	end
-	const cursorStyle = bor(
-		lshift(band(self.crtc[0x0E] or 0, 0xFF), 24),
-		lshift(band(self.crtc[0x0F] or 0, 0xFF), 16),
-		lshift(band(self.crtc[0x0A] or 0, 0xFF), 8),
-		band(self.crtc[0x0B] or 0, 0xFF)
-	)
-	const phase = if self.blinkPhase then 0x20000000 else 0
-	return band(hash + start + cursorStyle + phase, 0xFFFFFFFF)
 end
 
 function Vga.snapshot(self: Vga): Snapshot
@@ -2413,7 +2627,7 @@ function Vga.fillRect(self: Vga, x: number, y: number, width: number, height: nu
 
 	if self.info.kind == "linear" or self:isChain4() then
 		const start = self:displayStartBytes()
-		const rowBytes = math.max(self.widthPx, self:planarRowBytes())
+		const rowBytes = self:displayPitch()
 		for row = y0, y1 - 1 do
 			const rowBase = start + row * rowBytes
 			for column = x0, x1 - 1 do
@@ -2444,7 +2658,7 @@ function Vga.fillRect(self: Vga, x: number, y: number, width: number, height: nu
 	self.gfx[8] = 0xFF
 	self.seq[2] = 0x0F
 
-	const rowBytes = math.max(math.ceil(self.widthPx / 8), self:planarRowBytes())
+	const rowBytes = self:displayPitch()
 	const start = self:displayStartBytes()
 	const firstByte = math.floor(x0 / 8)
 	const lastByte = math.floor((x1 - 1) / 8)
@@ -2519,6 +2733,7 @@ function Vga.fillTestPattern(self: Vga)
 	self.attrPas = true
 	self.seq[1] = band(self.seq[1], band(bnot(0x20), 0xFF))
 	self.misc = bor(self.misc, 0x02)
+	self.decode = 0
 
 	if self.info.kind == "text" then
 		self:fillTextPattern()

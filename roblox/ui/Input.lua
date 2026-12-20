@@ -28,6 +28,11 @@ const InputMap = require(script.Parent.Parent.Rvpc.InputMap)
 const Input = {}
 Input.__index = Input
 
+-- Motion is held back while this many bytes wait in the 8042, and sent as one
+-- larger movement later: a busy guest then neither lags behind a queue of old
+-- packets nor loses distance.
+const MAX_QUEUED_BYTES = 12
+
 const BUTTON_LEFT = 0x01
 const BUTTON_RIGHT = 0x02
 const BUTTON_MIDDLE = 0x04
@@ -190,9 +195,10 @@ function Input.SetCapture(self: Input, captured: boolean)
 	if self.Captured == shouldCapture then
 		return
 	end
+	if not shouldCapture then
+		self:ReleaseAll()
+	end
 	self.Captured = shouldCapture
-	self._accX = 0
-	self._accY = 0
 	self._skipMouse = if shouldCapture then 2 else 0
 
 	if shouldCapture then
@@ -208,7 +214,7 @@ function Input.SetCapture(self: Input, captured: boolean)
 	else
 		UserInputService.MouseBehavior = self._savedBehavior
 		UserInputService.MouseIconEnabled = self._savedIcon
-		self:_setButtons(0)
+		self._captureSaved = false
 	end
 
 	if self.OnCaptureChanged then
@@ -226,8 +232,16 @@ function Input.ToggleCapture(self: Input): boolean
 end
 
 function Input.Step(self: Input)
-	if not self.Captured or not self.Enabled or self._destroyed or not self.Machine then
+	if not self.Enabled or self._destroyed or not self.Machine then
 		return
+	end
+	if not self.Captured then
+		self:_flushMotion(false)
+		return
+	end
+	-- Camera scripts may set the mouse behaviour back.
+	if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
 	end
 	-- Reconcile with the real button state: only a change since the last poll
 	-- counts, so a press and release that both arrived as events this frame
@@ -362,9 +376,12 @@ function Input._setButtons(self: any, buttons: number)
 	if self._buttons == buttons then
 		return
 	end
+	-- Motion up to now belongs to the old button state (a drag ends where the
+	-- pointer was, not where the last packet left it).
+	self:_flushMotion(true)
 	self._buttons = buttons
 	if self.Machine then
-		self:_mousePacket(self.Machine, 0, 0)
+		self.Machine:mouseMove(0, 0, buttons)
 	end
 end
 
@@ -372,31 +389,26 @@ function Input._mouseDelta(self: any, dx: number, dy: number)
 	if not self.Machine then
 		return
 	end
-	if self.InvertY then
-		dy = -dy
-	end
 	self._accX += dx * self.Sensitivity
-	self._accY += dy * self.Sensitivity
-
-	const stepX = if self._accX >= 0 then math.floor(self._accX) else math.ceil(self._accX)
-	const stepY = if self._accY >= 0 then math.floor(self._accY) else math.ceil(self._accY)
-	self._accX -= stepX
-	self._accY -= stepY
-	if stepX ~= 0 or stepY ~= 0 then
-		self:_mousePacket(self.Machine, stepX, stepY)
-	end
+	self._accY += (if self.InvertY then -dy else dy) * self.Sensitivity
+	self:_flushMotion(false)
 end
 
-function Input._mousePacket(self: any, machine: any, dx: number, dy: number)
-	if type(machine.mouseMove) ~= "function" then
+-- Send the whole-pixel part of the accumulated motion. Kbc clamps each packet to
+-- one signed byte, so a big host delta becomes several packets.
+function Input._flushMotion(self: any, force: boolean)
+	const machine = self.Machine
+	if not machine then
 		return
 	end
-	if dx == 0 and dy == 0 then
-		machine:mouseMove(0, 0, self._buttons)
+	const queue = machine.kbc and machine.kbc.queue
+	if not force and queue and #queue >= MAX_QUEUED_BYTES then
 		return
 	end
-	-- Kbc clamps each packet to +/-127; split big host deltas instead of losing
-	-- the remainder.
+	local dx = if self._accX >= 0 then math.floor(self._accX) else math.ceil(self._accX)
+	local dy = if self._accY >= 0 then math.floor(self._accY) else math.ceil(self._accY)
+	self._accX -= dx
+	self._accY -= dy
 	while dx ~= 0 or dy ~= 0 do
 		const stepX = math.clamp(dx, -127, 127)
 		const stepY = math.clamp(dy, -127, 127)

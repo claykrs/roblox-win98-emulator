@@ -954,4 +954,118 @@ T("text_mode_draws_glyphs_from_the_plane_2_font", function(expect)
 	expectPixel(expect, pixels, 6, 4, 640, 0, 0, 0, "row 4 is background")
 end)
 
+T("input_status_0_is_not_misc_output", function(expect)
+	const vga = fresh()
+	vga:out8(0x3C2, 0x67)
+	expect(vga:in8(0x3CC) == 0x67, "3CC reads Miscellaneous Output")
+	expect(vga:in8(0x3C2) == 0x00, ("3C2 reads %02X"):format(vga:in8(0x3C2)))
+end)
+
+T("feature_control_readback", function(expect)
+	const vga = fresh()
+	vga:out8(0x3DA, 0x02)
+	expect(vga:in8(0x3CA) == 0x02, "3CA reads what 3DA wrote")
+end)
+
+T("attribute_flip_flop_and_index_read", function(expect)
+	const vga = fresh()
+	writeAttr(vga, 3, 0x15)
+	vga:in8(0x3DA)
+	vga:out8(0x3C0, 0x23) -- index 3, PAS set; the flip-flop now expects data
+	expect(vga:in8(0x3C0) == 0x23, "3C0 reads the index in the data phase too")
+	expect(vga:in8(0x3C1) == 0x15, "3C1 reads the register")
+	vga:out8(0x3C0, 0x2A)
+	expect(vga:readAttr(3) == 0x2A, "reading 3C0/3C1 left the flip-flop alone")
+
+	vga:out8(0x3C0, 0x24)
+	vga:out8(0x3DA, 0) -- Feature Control: not a flip-flop reset
+	vga:out8(0x3C0, 0x2B)
+	expect(vga:readAttr(4) == 0x2B, "writing 3DA kept the data phase")
+
+	vga:out8(0x3C0, 0x25)
+	vga:in8(0x3DA)
+	vga:out8(0x3C0, 0x06)
+	expect(vga:in8(0x3C0) == 0x06, "reading 3DA reset the flip-flop; PAS clear")
+end)
+
+T("registers_keep_only_existing_bits", function(expect)
+	const vga = fresh()
+	writeSeq(vga, 2, 0xFF)
+	expect(vga:in8(0x3C5) == 0x0F, "map mask bits")
+	writeSeq(vga, 6, 0x12)
+	expect(vga:in8(0x3C5) == 0x00, "no sequencer 6 (Cirrus unlock register)")
+	writeGfx(vga, 4, 0xFF)
+	expect(vga:in8(0x3CF) == 0x03, "read map bits")
+	writeGfx(vga, 0x0B, 0x55)
+	expect(vga:in8(0x3CF) == 0x00, "no graphics register 0B")
+	writeCrtc(vga, 0x1F, 0x55)
+	expect(vga:in8(0x3D5) == 0x00, "no CRTC register 1F")
+	writeAttr(vga, 2, 0xFF)
+	expect(vga:in8(0x3C1) == 0x3F, "palette bits")
+end)
+
+T("crtc_protect_leaves_line_compare_writable", function(expect)
+	const vga = fresh()
+	expect(vga:setMode(0x12), "mode 12 rejected")
+	vga:out8(0x3D4, 0x07)
+	const before = vga:in8(0x3D5)
+	vga:out8(0x3D5, 0x10)
+	expect(vga:in8(0x3D5) == bit32.bor(before, 0x10), "only bit 4 changed while protected")
+	vga:out8(0x3D5, 0x00)
+	expect(vga:in8(0x3D5) == bit32.band(before, 0xEF), "bit 4 clears again")
+	vga:out8(0x3D4, 0x11)
+	expect(vga:in8(0x3D5) == 0x8C, "protect bit reads back")
+end)
+
+T("crtc_ports_follow_misc_bit_0", function(expect)
+	const vga = fresh()
+	expect(vga:in8(0x3BA) == 0xFF, "no monochrome status port in colour mode")
+	vga:out8(0x3B4, 0x0E)
+	vga:out8(0x3B5, 0x55)
+	expect(vga:readCrtc(0x0E) == 0, "3B4/3B5 ignored in colour mode")
+	vga:out8(0x3C2, 0x66)
+	vga:out8(0x3B4, 0x0E)
+	vga:out8(0x3B5, 0x55)
+	expect(vga:in8(0x3B5) == 0x55, "3B5 answers in monochrome mode")
+	expect(vga:in8(0x3D5) == 0xFF, "3D5 is empty in monochrome mode")
+end)
+
+T("input_status_1_phases", function(expect)
+	const vga = fresh()
+	-- Whatever number of times a loop reads the port per pass, every wait ends.
+	for stride = 1, 4 do
+		const seen = {}
+		for _ = 1, 12 do
+			local value = 0
+			for _ = 1, stride do
+				value = vga:in8(0x3DA)
+			end
+			seen[value] = true
+		end
+		expect(seen[0x00], "display active, stride " .. stride)
+		expect(seen[0x01], "horizontal blank without vertical, stride " .. stride)
+		expect(seen[0x09], "vertical retrace, stride " .. stride)
+	end
+end)
+
+T("dirty_rows_stay_separate", function(expect)
+	const vga = fresh()
+	expect(vga:setMode(0x12), "mode 12 rejected")
+	vga:consumeDirtyRects()
+	vga:write8(0xA0000 + 2 * 80 + 1, 0xFF)
+	vga:write8(0xA0000 + 400 * 80 + 79, 0xFF)
+	const rects = vga:consumeDirtyRects()
+	expect(#rects == 2, "two regions, got " .. #rects)
+	if #rects == 2 then
+		const a, b = rects[1], rects[2]
+		expect(a.x == 8 and a.y == 2 and a.width == 8 and a.height == 1, "top region")
+		expect(b.x == 632 and b.y == 400 and b.width == 8 and b.height == 1, "bottom region")
+	end
+	expect(#vga:consumeDirtyRects() == 0, "consumed")
+	writeGfx(vga, 8, 0x0F)
+	writeCrtc(vga, 0x0C, 0x00)
+	vga:out8(0x3C6, 0xFF)
+	expect(#vga:consumeDirtyRects() == 0, "unchanged display registers do not repaint")
+end)
+
 return TESTS

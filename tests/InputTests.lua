@@ -169,4 +169,73 @@ T("release_clears_buttons", function(expect)
 	expect(buttons(packets) == "1,0", "release on uncapture: " .. buttons(packets))
 end)
 
+T("motion_is_held_while_the_guest_is_busy_and_not_lost", function(expect)
+	const input, uis, packets = setup()
+	input:SetCapture(true)
+	input:Step()
+	input:Step() -- the two frames after the cursor is centred are skipped
+	const queue = {}
+	input.Machine.kbc = { queue = queue }
+	for index = 1, 30 do
+		queue[index] = {}
+	end
+	uis.GetMouseDelta = function()
+		return { X = 100, Y = 0 }
+	end
+	input:Step()
+	input:Step()
+	expect(#packets == 0, "packets piled up behind a full queue")
+	table.clear(queue)
+	uis.GetMouseDelta = function()
+		return { X = 0, Y = 0 }
+	end
+	input:Step()
+	local total = 0
+	for _, packet in packets do
+		total += packet[1]
+	end
+	expect(total == 200, "moved " .. total .. " of 200")
+end)
+
+T("pending_motion_is_sent_before_a_button_change", function(expect)
+	const input, _, packets, mouse = setup()
+	input:SetCapture(true)
+	input.Machine.kbc = { queue = table.create(30, {}) }
+	input:_mouseDelta(5, 0)
+	mouse("MouseButton1", true, true)
+	expect(#packets == 2, "packet count " .. #packets)
+	expect(packets[1][1] == 5 and packets[1][3] == 0, "motion with the button up")
+	expect(packets[2][1] == 0 and packets[2][3] == 1, "then the press")
+end)
+
+T("leaving_capture_or_focus_releases_held_keys", function(expect)
+	for _, leave in { "capture", "focus" } do
+		const input, uis = setup()
+		const released = {}
+		input.Machine.releaseKey = function(_, code)
+			table.insert(released, code)
+		end
+		input:SetCapture(true)
+		const key = { UserInputType = "Keyboard", KeyCode = { Name = "LeftShift" } }
+		uis.InputBegan:Fire(key, false)
+		if leave == "capture" then
+			input:SetCapture(false)
+		else
+			uis.WindowFocusReleased:Fire()
+		end
+		expect(#released == 1, leave .. ": key still held by the guest")
+		uis.InputEnded:Fire(key, false)
+		expect(#released == 1 and released[1] == 0x2A, leave .. ": releases " .. #released)
+		expect(uis.MouseBehavior == "Default", leave .. ": cursor still locked")
+	end
+end)
+
+T("capture_is_reasserted_after_a_camera_script", function(expect)
+	const input, uis = setup()
+	input:SetCapture(true)
+	uis.MouseBehavior = "Default"
+	input:Step()
+	expect(uis.MouseBehavior == "LockCenter", "lock lost")
+end)
+
 return TESTS
