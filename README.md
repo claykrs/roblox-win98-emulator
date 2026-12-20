@@ -12,8 +12,8 @@ Windows 98 SE from the original CD.**
 
 ![The Windows 98 SE desktop and Start menu running inside RVPC](docs/images/start-menu.png)
 
-![Windows 98 SE at its desktop in a Roblox Studio Play session](docs/images/roblox-studio-play-desktop.jpg)
-*The same machine in a Roblox Studio Play session: Windows 98 cold-boots to the desktop in ~15 minutes on the client, its disk streamed block by block through a server script.*
+![Windows 98 SE with its Start menu open in a Roblox Studio Play session](docs/images/roblox-studio-play-desktop.jpg)
+*The same machine in a Roblox Studio Play session: Windows 98 cold-boots to the desktop in ~13 minutes on the client, its disk streamed block by block through a server script; the Start menu here was opened with the emulated mouse.*
 
 No host hypervisor, no native code, no DOS shortcuts: every instruction Windows
 runs is decoded and executed by a Luau interpreter. The same machine runs
@@ -40,7 +40,7 @@ See [status](#status) for what is left.
 
 > **Project status: done.** Windows 98 SE installs, cold-boots to a working
 > desktop with mouse and keyboard headless under Lune (~15 minutes) and in a
-> Roblox Studio Play session (~15 minutes). The one limit left is the guest's:
+> Roblox Studio Play session (~13 minutes). The one limit left is the guest's:
 > the stock Windows 98 driver for the emulated VGA offers 640×480 in 16
 > colours; more colours would need a third-party VBE display driver inside
 > Windows. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
@@ -109,7 +109,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
-| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~15 min (~1.4B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest (click the screen to capture the mouse, F8 releases it) |
+| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~13 min (~1.2B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
 | Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour |
 
 ## Quick start
