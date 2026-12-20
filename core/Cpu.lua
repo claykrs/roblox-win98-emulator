@@ -629,6 +629,39 @@ function Cpu.flushTlbPage(self: Cpu, addr: number)
 	self.tlbGen += 1
 end
 
+-- Raise a guest exception and abandon the instruction. If it cannot be delivered
+-- (bad IDT, gate or stack) the CPU tries a double fault, then shuts down, which
+-- resets the machine.
+local function guestFault(self: any, n: number, errorCode: number, what: string)
+	if self.inSegFault then
+		error(what) -- raised while delivering another one: escalated below
+	end
+	const flags = self.flags
+	for _, vector in { n, 8 } do
+		self.inSegFault = true
+		const ok, err = pcall(self.fault, self, vector, if vector == n then errorCode else 0)
+		self.inSegFault = false
+		if ok or err == ABORT_INSTRUCTION then
+			self.aborting = true
+			error(ABORT_INSTRUCTION, 0)
+		end
+		self.flags = flags
+	end
+	self:tripleFault()
+	self.aborting = true
+	error(ABORT_INSTRUCTION, 0)
+end
+
+-- An undefined encoding raises #UD on the instruction itself. The 8086 has no
+-- such exception, so there it stays a host error.
+local function invalidOpcode(cpu: any, message: string)
+	if cpu.level < CPU_286 then
+		error(message)
+	end
+	cpu:fault(6, nil)
+	error(ABORT_INSTRUCTION, 0)
+end
+
 -- Remember which physical frames back page directories and page tables so
 -- stores into them can invalidate the entries that map through the changed
 -- slot. Frames outside RAM are skipped: stores there are open bus anyway.
@@ -1211,7 +1244,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 		-- Null data selectors (0-3: index 0 in the GDT, any RPL) are legal and
 		-- leave the segment unusable; the register keeps the RPL bits.
 		if reg == "cs" or reg == "ss" then
-			error(("#GP: cannot load null selector into %s"):format(reg))
+			guestFault(self, 13, 0, "#GP: null selector loaded into " .. reg)
 		end
 		setSeg(self, reg, selector)
 		self.segBase[reg] = 0
@@ -1226,44 +1259,35 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 	if desc and band(desc.access, 0x80) == 0 and band(desc.access, 0x1F) ~= 0 then
 		-- Present bit clear on a real descriptor: #NP (#SS for SS), restartable.
 		-- DOS extenders lazily populate LDT slots from their handlers.
-		-- POP Sreg already advanced SP; restart needs it undone
-		buffer.writeu32(self.regs, 16, self.opSP)
 		self:fault(if reg == "ss" then 12 else 11, band(selector, 0xFFFC))
 		return false -- faulted: callers must not touch SP/IP after this
 	end
 	if not desc or band(desc.access, 0x80) == 0 then
 		-- Selector outside the table limit or an empty slot: guest #GP(selector).
 		-- DOSX probes selectors on purpose (validators resume after the fault).
-		if self.inSegFault then
-			error(
-				("#GP: %s selector %04X: absent or outside %s limit"):format(
-					reg,
-					selector,
-					if band(selector, 4) ~= 0 then "LDT" else "GDT"
-				)
-			)
-		end
-		buffer.writeu32(self.regs, 16, self.opSP)
-		self.inSegFault = true
-		const ok = pcall(function()
-			self:fault(if reg == "ss" then 12 else 13, band(selector, 0xFFFC))
-		end)
-		self.inSegFault = false
-		if not ok then
-			error(("#GP: %s selector %04X: absent or outside table limit"):format(reg, selector))
-		end
-		self.aborting = true
-		error(ABORT_INSTRUCTION, 0)
+		guestFault(
+			self,
+			if reg == "ss" then 12 else 13,
+			band(selector, 0xFFFC),
+			("#GP: %s selector %04X: absent or outside table limit"):format(reg, selector)
+		)
+		return false
 	end
 	if reg == "cs" and band(desc.access, 0x18) ~= 0x18 then
-		error(
+		guestFault(
+			self,
+			13,
+			band(selector, 0xFFFC),
 			("#GP: CS selector %04X is not a code segment (access %02X)"):format(
 				selector,
 				desc.access
 			)
 		)
 	elseif reg == "ss" and (band(desc.access, 0x18) ~= 0x10 or band(desc.access, 2) == 0) then
-		error(
+		guestFault(
+			self,
+			13,
+			band(selector, 0xFFFC),
 			("#GP: SS selector %04X is not a writable data segment (access %02X)"):format(
 				selector,
 				desc.access
@@ -1309,19 +1333,7 @@ end
 -- #GP(selector) and abandons the instruction; Win98's VMM provokes these on
 -- purpose and its #GP handler repairs the state.
 function Cpu.farTransferFault(self: Cpu, code: number, what: string)
-	if self.inSegFault then
-		error("#GP: " .. what)
-	end
-	self.inSegFault = true
-	const ok = pcall(function()
-		self:fault(13, code)
-	end)
-	self.inSegFault = false
-	if not ok then
-		error("#GP: " .. what)
-	end
-	self.aborting = true
-	error(ABORT_INSTRUCTION, 0)
+	guestFault(self, 13, code, "#GP: " .. what)
 end
 
 -- Far CALL/JMP, including 286/386 call gates. Ring changes use the TSS
@@ -1379,7 +1391,10 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	end
 	if gateType ~= 0x04 and gateType ~= 0x0C then
 		if not descriptorIsCode(desc) then
-			error(
+			guestFault(
+				self,
+				13,
+				band(selector, 0xFFFC),
 				("#GP: far transfer selector %04X is not code or a call gate (access %02X)"):format(
 					selector,
 					desc.access
@@ -1402,7 +1417,12 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	const cpl = C_cpl(self)
 	const rpl = band(selector, 3)
 	if gateDpl < math.max(cpl, rpl) then
-		error(("#GP: call gate %04X DPL%d below CPL%d/RPL%d"):format(selector, gateDpl, cpl, rpl))
+		guestFault(
+			self,
+			13,
+			band(selector, 0xFFFC),
+			("#GP: call gate %04X DPL%d below CPL%d/RPL%d"):format(selector, gateDpl, cpl, rpl)
+		)
 	end
 	const targetSelector = band(desc.raw2, 0xFFFF)
 	const targetOffset = if gate32
@@ -1411,10 +1431,19 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	const paramCount = band(desc.raw4, 0x1F)
 	const targetDesc = readDescriptor(self, targetSelector)
 	if not targetDesc or band(targetDesc.access, 0x80) == 0 then
-		error(("#GP: call gate %04X target selector %04X absent"):format(selector, targetSelector))
+		guestFault(
+			self,
+			13,
+			band(targetSelector, 0xFFFC),
+			("#GP: call gate %04X target selector %04X absent"):format(selector, targetSelector)
+		)
+		return
 	end
 	if not descriptorIsCode(targetDesc) then
-		error(
+		guestFault(
+			self,
+			13,
+			band(targetSelector, 0xFFFC),
 			("#GP: call gate %04X target %04X is not a code segment (access %02X)"):format(
 				selector,
 				targetSelector,
@@ -1435,10 +1464,20 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	end
 	-- Inner-ring CALL: switch to the TSS ring stack and build the frame.
 	if self.tr == 0 or self.trBase == 0 then
-		error(("#GP: call gate %04X needs a loaded TSS for ring %d"):format(selector, targetRing))
+		guestFault(
+			self,
+			13,
+			band(self.tr, 0xFFFC),
+			("#GP: call gate %04X needs a loaded TSS for ring %d"):format(selector, targetRing)
+		)
 	end
 	if targetRing > 2 then
-		error(("#GP: call gate %04X unsupported target ring %d"):format(selector, targetRing))
+		guestFault(
+			self,
+			13,
+			band(targetSelector, 0xFFFC),
+			("#GP: call gate %04X unsupported target ring %d"):format(selector, targetRing)
+		)
 	end
 	local spOff, ssOff
 	if self.tr32 then
@@ -1449,7 +1488,10 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 		ssOff = spOff + 2
 	end
 	if self.trLimit < ssOff + (if self.tr32 then 3 else 1) then
-		error(
+		guestFault(
+			self,
+			10,
+			band(self.tr, 0xFFFC),
 			("#TS: TSS selector %04X limit %04X too small for ring %d"):format(
 				self.tr,
 				self.trLimit,
@@ -1463,7 +1505,13 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 	const newSs = C_read16(self, self.trBase + ssOff, true)
 	const ssDesc = readDescriptor(self, newSs)
 	if not ssDesc or not descriptorIsWritableData(ssDesc) then
-		error(("#TS: TSS stack selector %04X invalid for ring %d"):format(newSs, targetRing))
+		guestFault(
+			self,
+			10,
+			band(newSs, 0xFFFC),
+			("#TS: TSS stack selector %04X invalid for ring %d"):format(newSs, targetRing)
+		)
+		return
 	end
 	const oldSs = self.ss
 	const oldSp = C_getSP(self)
@@ -1526,7 +1574,7 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 		self:fault(10, 0)
 	end
 	if self.tr == 0 then
-		error("#TS: task switch with no current TSS (LTR never ran)")
+		guestFault(self, 10, tsCode, "#TS: task switch with no current TSS (LTR never ran)")
 	end
 	const desc = readDescriptor(self, newSelector)
 	if desc == nil then
@@ -1671,7 +1719,10 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	const idt = self.idtr
 	const gateOffset = n * 8
 	if gateOffset + 7 > idt.limit then
-		error(
+		guestFault(
+			self,
+			13,
+			n * 8 + 2,
 			("#GP: INT %02X vector %d outside IDT limit %04X at %04X:%04X"):format(
 				n,
 				n,
@@ -1688,7 +1739,7 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	const offsetHigh = C_read16(self, addr + 6, true)
 	const gateType = band(access, 0x1F)
 	if band(access, 0x80) == 0 then
-		error(("#NP: INT %02X gate %d not present"):format(n, n))
+		guestFault(self, 11, n * 8 + 2, ("#NP: INT %02X gate %d not present"):format(n, n))
 	end
 	if gateType == 0x05 then
 		-- Task gate: the DPL check still applies to software INTs, then
@@ -1702,7 +1753,12 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		return
 	end
 	if gateType ~= 0x06 and gateType ~= 0x07 and gateType ~= 0x0E and gateType ~= 0x0F then
-		error(("#GP: INT %02X gate type %02X is not an interrupt/trap gate"):format(n, gateType))
+		guestFault(
+			self,
+			13,
+			n * 8 + 2,
+			("#GP: INT %02X gate type %02X is not an interrupt/trap gate"):format(n, gateType)
+		)
 	end
 	const gate32 = gateType == 0x0E or gateType == 0x0F
 	const frameWidth = if gate32 then 4 else 2
@@ -1716,10 +1772,19 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	end
 	const targetDesc = readDescriptor(self, targetSelector)
 	if not targetDesc or band(targetDesc.access, 0x80) == 0 then
-		error(("#GP: INT %02X target selector %04X absent"):format(n, targetSelector))
+		guestFault(
+			self,
+			13,
+			band(targetSelector, 0xFFFC),
+			("#GP: INT %02X target selector %04X absent"):format(n, targetSelector)
+		)
+		return
 	end
 	if not descriptorIsCode(targetDesc) then
-		error(
+		guestFault(
+			self,
+			13,
+			band(targetSelector, 0xFFFC),
 			("#GP: INT %02X target %04X is not code (access %02X)"):format(
 				n,
 				targetSelector,
@@ -1747,10 +1812,20 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	end
 	if targetRing < cpl then
 		if self.tr == 0 or self.trBase == 0 then
-			error(("#GP: INT %02X needs a loaded TSS for ring %d"):format(n, targetRing))
+			guestFault(
+				self,
+				13,
+				band(self.tr, 0xFFFC),
+				("#GP: INT %02X needs a loaded TSS for ring %d"):format(n, targetRing)
+			)
 		end
 		if targetRing > 2 then
-			error(("#GP: INT %02X unsupported target ring %d"):format(n, targetRing))
+			guestFault(
+				self,
+				13,
+				band(targetSelector, 0xFFFC),
+				("#GP: INT %02X unsupported target ring %d"):format(n, targetRing)
+			)
 		end
 		local spOff, ssOff
 		if self.tr32 then
@@ -1761,7 +1836,10 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 			ssOff = spOff + 2
 		end
 		if self.trLimit < ssOff + (if self.tr32 then 3 else 1) then
-			error(
+			guestFault(
+				self,
+				10,
+				band(self.tr, 0xFFFC),
 				("#TS: TSS selector %04X limit %04X too small for INT %02X"):format(
 					self.tr,
 					self.trLimit,
@@ -1775,7 +1853,13 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		const newSs = C_read16(self, self.trBase + ssOff, true)
 		const ssDesc = readDescriptor(self, newSs)
 		if not ssDesc or not descriptorIsWritableData(ssDesc) then
-			error(("#TS: INT %02X stack selector %04X invalid"):format(n, newSs))
+			guestFault(
+				self,
+				10,
+				band(newSs, 0xFFFC),
+				("#TS: INT %02X stack selector %04X invalid"):format(n, newSs)
+			)
+			return
 		end
 		const oldSs = self.ss
 		const oldSp = C_getSP(self)
@@ -1897,35 +1981,18 @@ function Cpu.linear(self: Cpu, reg: string, off: number, size: number): number
 			-- limit 0): a guest-visible #GP(0)/#SS(0), not a host error. Windows'
 			-- pointer validators (e.g. the DOSX probe at 0367:4B62) rely on the
 			-- fault handler resuming them after a bad selector.
-			if self.inSegFault then
-				error(
-					("#GP: %s selector %04X offset %04X size %d exceeds limit %04X"):format(
-						reg,
-						selector,
-						off,
-						size,
-						limit
-					)
+			guestFault(
+				self,
+				if reg == "ss" then 12 else 13,
+				0,
+				("#GP: %s selector %04X offset %04X size %d exceeds limit %04X"):format(
+					reg,
+					selector,
+					off,
+					size,
+					limit
 				)
-			end
-			self.inSegFault = true
-			const ok = pcall(function()
-				self:fault(if reg == "ss" then 12 else 13, 0)
-			end)
-			self.inSegFault = false
-			if not ok then
-				error(
-					("#GP: %s selector %04X offset %04X size %d exceeds limit %04X"):format(
-						reg,
-						selector,
-						off,
-						size,
-						limit
-					)
-				)
-			end
-			self.aborting = true
-			error(ABORT_INSTRUCTION, 0)
+			)
 		end
 	end
 	return base + off
@@ -3005,7 +3072,10 @@ end
 
 local SEGREG = { "es", "cs", "ss", "ds", "fs", "gs" }
 H[0x8C] = function(cpu: any)
-	local e = C_modrm(cpu)
+	const e = C_modrm(cpu)
+	if e.reg > 5 then
+		invalidOpcode(cpu, "MOV from an undefined segment register")
+	end
 	const value = cpu[SEGREG[e.reg + 1]]
 	if e.mod == 3 and cpu.level >= CPU_386 and cpu.operand32 then
 		-- MOV r32,Sreg zero-extends the 16-bit selector into the 32-bit
@@ -3018,14 +3088,14 @@ end
 H[0x8D] = function(cpu: any)
 	local e = C_modrm(cpu)
 	if e.mod == 3 then
-		error("LEA with register operand")
+		invalidOpcode(cpu, "LEA with register operand")
 	end
 	C_wrw(cpu, e.reg, e.off)
 end
 H[0x8E] = function(cpu: any)
 	const e = C_modrm(cpu)
-	if e.reg == 1 then
-		error("MOV CS, r/m is reserved")
+	if e.reg == 1 or e.reg > 5 then
+		invalidOpcode(cpu, "MOV CS, r/m is reserved")
 	end
 	const reg = SEGREG[e.reg + 1]
 	if C_loadSeg(cpu, reg, C_readRM16(cpu, e)) and reg == "ss" then
@@ -3125,7 +3195,7 @@ H[0x9C] = function(cpu: any) -- PUSHF / PUSHFD
 		return
 	end
 	if cpu.operand32 then
-		C_push32(cpu, bor(cpu.flags, ALWAYS))
+		C_push32(cpu, bor(band(cpu.flags, bnot(bor(VM, RF))), ALWAYS)) -- VM and RF read 0
 	else
 		C_push16(cpu, cpu.flags)
 	end
@@ -3412,6 +3482,9 @@ end
 -- only then write the offset register, so a #NP/#GP on the selector leaves
 -- the register intact for the restarted instruction (les bx,[bx]).
 local function loadFarPointer(cpu: any, e: ModRM, reg: string): boolean
+	if e.mod == 3 then
+		invalidOpcode(cpu, "far pointer in a register")
+	end
 	const width = if cpu.operand32 then 6 else 4
 	const addr = C_linear(cpu, e.seg :: string, e.off :: number, width)
 	const offset = if cpu.operand32 then C_read32(cpu, addr) else C_read16(cpu, addr)
@@ -4222,18 +4295,6 @@ H[0xFD] = function(cpu: any)
 	C_setbits(cpu, DFF, true)
 end
 
--- An undefined encoding raises #UD. In protected mode and V86 it is delivered
--- through the IDT, where the guest decides what to do (the Win9x VMM reflects it
--- to the VM or terminates the offending program). In real mode an undefined
--- opcode is almost always a slide into data, so keep the loud error there.
-local function invalidOpcode(cpu: any, message: string)
-	if band(cpu.cr0, 1) ~= 0 then
-		cpu:fault(6, nil)
-		return
-	end
-	error(message)
-end
-
 H[0xFE] = function(cpu: any)
 	local e = C_modrm(cpu)
 	local cf = C_getF(cpu, CF)
@@ -4252,8 +4313,11 @@ H[0xFE] = function(cpu: any)
 end
 H[0xFF] = function(cpu: any)
 	local e = C_modrm(cpu)
-	local reg = e.reg
+	const reg = e.reg
 	const width = if cpu.operand32 then 4 else 2
+	if e.mod == 3 and (reg == 3 or reg == 5) then
+		invalidOpcode(cpu, "far transfer through a register")
+	end
 	if reg == 0 or reg == 1 then
 		const cf = C_getF(cpu, CF)
 		const res =
@@ -4380,12 +4444,20 @@ end
 local function bound(cpu: any)
 	const e = C_modrm(cpu)
 	if e.mod == 3 then
-		error("BOUND with register operand")
+		invalidOpcode(cpu, "BOUND with register operand")
 	end
-	const index = sign16(C_rr(cpu, e.reg))
-	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
-	const lower = sign16(C_read16(cpu, addr))
-	const upper = sign16(C_read16(cpu, addr + 2))
+	local index, lower, upper
+	if cpu.operand32 then
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 8)
+		index = sign32(C_rr32(cpu, e.reg))
+		lower = sign32(C_read32(cpu, addr))
+		upper = sign32(C_read32(cpu, addr + 4))
+	else
+		const addr = C_linear(cpu, e.seg :: string, e.off :: number, 4)
+		index = sign16(C_rr(cpu, e.reg))
+		lower = sign16(C_read16(cpu, addr))
+		upper = sign16(C_read16(cpu, addr + 2))
+	end
 	if index < lower or index > upper then
 		cpu:fault(5)
 	end
@@ -4581,7 +4653,7 @@ end
 -- ---------------------------------------------------------------------------
 local function loadTable(cpu: any, e: ModRM, which: string)
 	if e.mod == 3 then
-		error("LGDT/LIDT with register operand")
+		invalidOpcode(cpu, "LGDT/LIDT with register operand")
 	end
 	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
 	const limit = C_read16(cpu, addr)
@@ -4636,7 +4708,7 @@ end
 
 local function storeTable(cpu: any, e: ModRM, which: string)
 	if e.mod == 3 then
-		error("SGDT/SIDT with register operand")
+		invalidOpcode(cpu, "SGDT/SIDT with register operand")
 	end
 	const addr = C_linear(cpu, e.seg :: string, e.off :: number, 6)
 	const table = if which == "gdt" then cpu.gdtr else cpu.idtr
@@ -4680,7 +4752,7 @@ end
 local function movControl(cpu: any, op: number)
 	const e = C_modrm(cpu)
 	if e.mod ~= 3 then
-		error("MOV CR/DR with memory operand")
+		invalidOpcode(cpu, "MOV CR/DR with memory operand")
 	end
 	if op == 0x20 or op == 0x21 then
 		local value: number = 0
@@ -4885,7 +4957,10 @@ H0F[0x00] = function(cpu: any)
 		else
 			const tssType = band(desc.access, 0x1F)
 			if tssType ~= 0x01 and tssType ~= 0x03 and tssType ~= 0x09 and tssType ~= 0x0B then
-				error(
+				guestFault(
+					cpu,
+					13,
+					band(selector, 0xFFFC),
 					("#GP: LTR selector %04X is not a TSS (access %02X)"):format(
 						selector,
 						desc.access
@@ -4931,7 +5006,7 @@ H0F[0x00] = function(cpu: any)
 		end
 		C_setbits(cpu, ZF, ok)
 	else
-		error("bad 0F 00 /" .. e.reg)
+		invalidOpcode(cpu, "bad 0F 00 /" .. e.reg)
 	end
 end
 
@@ -4980,7 +5055,7 @@ H0F[0x01] = function(cpu: any)
 			cpu:flushTlbPage(C_linear(cpu, e.seg :: string, e.off :: number, 1))
 		end
 	else
-		error("bad 0F 01 /" .. reg)
+		invalidOpcode(cpu, "bad 0F 01 /" .. reg)
 	end
 end
 
@@ -5005,7 +5080,7 @@ H0F[0x09] = function(cpu: any) -- WBINVD
 end
 H0F[0x20] = function(cpu: any)
 	if cpu.level < CPU_386 then
-		error("#UD: MOV CR0 requires 386")
+		invalidOpcode(cpu, "#UD: MOV CR0 requires 386")
 	end
 	if privilegeDenied(cpu) then
 		return
@@ -5014,7 +5089,7 @@ H0F[0x20] = function(cpu: any)
 end
 H0F[0x21] = function(cpu: any)
 	if cpu.level < CPU_386 then
-		error("#UD: MOV DR requires 386")
+		invalidOpcode(cpu, "#UD: MOV DR requires 386")
 	end
 	if privilegeDenied(cpu) then
 		return
@@ -5023,7 +5098,7 @@ H0F[0x21] = function(cpu: any)
 end
 H0F[0x22] = function(cpu: any)
 	if cpu.level < CPU_386 then
-		error("#UD: MOV CR0 requires 386")
+		invalidOpcode(cpu, "#UD: MOV CR0 requires 386")
 	end
 	if privilegeDenied(cpu) then
 		return
@@ -5032,7 +5107,7 @@ H0F[0x22] = function(cpu: any)
 end
 H0F[0x23] = function(cpu: any)
 	if cpu.level < CPU_386 then
-		error("#UD: MOV DR requires 386")
+		invalidOpcode(cpu, "#UD: MOV DR requires 386")
 	end
 	if privilegeDenied(cpu) then
 		return
@@ -5227,6 +5302,8 @@ local function doubleShift(cpu: any, left: boolean, immediate: boolean)
 		dest = band(bor(rshift(old, shift), lshift(src, bits - shift)), mask)
 		C_setbits(cpu, CF, band(rshift(old, shift - 1), 1) ~= 0)
 	end
+	-- OF reports a changed sign; only defined for a count of 1
+	C_setbits(cpu, OFLG, band(bxor(old, dest), rshift(mask, 1) + 1) ~= 0)
 	if width == 32 then
 		C_writeRM32(cpu, e, dest)
 	else
@@ -5290,17 +5367,11 @@ H[0x0F] = function(cpu: any)
 	const op = C_fetch8(cpu)
 	const h = H0F[op]
 	if not h then
-		-- Undefined 0F opcodes are #UD. With PE set the IDT may carry a real
-		-- handler: DOSX/DPMI hosts deliberately execute invalid opcodes to test
-		-- exception delivery (WIN98 SETUP does exactly this at 0367:AF59 with
-		-- 0F FF after registering a handler via INT 31h AX=0203 BL=06). Deliver
-		-- the exception and let the guest decide. In real mode an undefined
-		-- opcode is almost always a slide into data, so keep the loud error.
-		if band(cpu.cr0, 1) ~= 0 then
-			cpu:fault(6, nil)
-			return
-		end
-		error(
+		-- DOSX/DPMI hosts deliberately execute invalid opcodes to test exception
+		-- delivery (WIN98 SETUP does exactly this at 0367:AF59 with 0F FF after
+		-- registering a handler via INT 31h AX=0203 BL=06).
+		invalidOpcode(
+			cpu,
 			("unimplemented 0F opcode %02X at %04X:%04X"):format(
 				op,
 				cpu.cs,
@@ -5491,30 +5562,35 @@ function Cpu.executeStep(self: Cpu): number
 	end
 	const h = H[op] :: ((cpu: any) -> ())?
 	if not h then
-		-- #UD through the IDT in protected mode/V86 (same rationale as the 0F
-		-- escape: guests register #UD handlers on purpose); loud error in real
-		-- mode, where an undefined opcode is usually a slide.
-		if band(self.cr0, 1) ~= 0 then
-			self:fault(6, nil)
-			return 1
-		end
-		error(
+		invalidOpcode(
+			self,
 			("unimplemented opcode %02X at %04X:%08X"):format(
 				op,
 				self.cs,
 				band(self.ip - 1, C_ipMask(self))
 			)
 		)
+		return 1
 	end
-	h(self)
+	if band(self.flags, TF) == 0 then
+		h(self)
+	else
+		-- Single step: #DB after the instruction, unless it was one that
+		-- entered a handler (delivery clears TF) or masked the trap itself.
+		h(self)
+		if band(self.flags, TF) ~= 0 or op == 0x9D then
+			self.dr[6] = bor(self.dr[6] or 0, 0x4000)
+			self.opActive = false
+			self:interrupt(1, nil, false)
+		end
+	end
 	-- Prefix state is cleared at the start of the next instruction; clearing
 	-- it here as well only added three stores to every retired instruction.
 	self.tsc += 1
 	return 1
 end
 
--- Paging faults unwind the faulting instruction after #PF has been delivered.
--- The pcall is only paid while CR0.PG is set; real-mode/PM bring-up stays fast.
+-- A fault unwinds its instruction after it has been delivered.
 function Cpu.step(self: Cpu): number
 	if self.traceEnabled then
 		self.traceIndex = (self.traceIndex % 4096) + 1
@@ -5523,13 +5599,6 @@ function Cpu.step(self: Cpu): number
 			self.badCsTrace = self:traceDump(40)
 		end
 	end
-	if band(self.cr0, bor(CR0_PG, CR0_PE)) == 0 then
-		const steps = (self :: any):executeStep()
-		self.opActive = false
-		return steps
-	end
-	-- pcall(f, self) instead of a wrapping closure: no allocation per
-	-- instruction while paging is on.
 	const ok, result = pcall((self :: any).executeStep, self)
 	self.aborting = false
 	self.opActive = false

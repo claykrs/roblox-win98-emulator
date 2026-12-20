@@ -123,8 +123,8 @@ local function seed(m, code, regs, protected, flags)
 	if protected then
 		mem:write32(0x808, 0x0000FFFF)
 		mem:write32(0x80C, 0x00CF9B00)
-		mem:write32(0x810, 0x0000FFFF)
-		mem:write32(0x814, 0x00CF9300)
+		mem:write32(0x810, 0x0000007F) -- data stops at 512 KiB, which ends a wild REP
+		mem:write32(0x814, 0x00C09300)
 		for n = 0, 31 do
 			mem:write32(0x1000 + n * 8, 0x00080600)
 			mem:write32(0x1004 + n * 8, 0x00008E00)
@@ -138,7 +138,7 @@ local function seed(m, code, regs, protected, flags)
 		end
 		cpu.ip = CODE
 	else
-		for n = 0, 31 do
+		for n = 0, 255 do
 			mem:write32(n * 4, 0x00000600)
 		end
 		cpu.cs, cpu.ss = CODE / 16, 0x3000
@@ -189,7 +189,7 @@ local function fuzz(protected, rounds, seedValue)
 					else 0x20000 + draw(0x8000)
 			end
 			regs[2] = draw(64) -- short REP counts
-			regs[5] = if protected then 0x80000 else 0x8000
+			regs[5] = if protected then 0x70000 else 0x8000
 			local flags = 2 + draw(2) + draw(2) * 0x10 + draw(2) * 0x40 + draw(4) // 3 * 0x400
 			local function reseed(m)
 				seed(m, code, regs, protected, flags)

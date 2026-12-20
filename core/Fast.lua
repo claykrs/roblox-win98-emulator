@@ -259,6 +259,7 @@ function Fast.new(
 		cpu.ip = ip
 		cpu.opIP = ip
 		cpu.opCS = cpu.cs
+		cpu.opSP = r32(R, SP_OFF)
 		cpu.opActive = false
 		cpu.aborting = false
 	end
@@ -556,6 +557,13 @@ function Fast.new(
 		ops = p.ops
 		delta = physDelta - frame * 4096
 		lo, hi = cpu.fwLo, cpu.fwHi
+		if hi + delta < 0xFFF or hi == ipMask then
+			-- The segment ends in this page. Entries are shared by every segment
+			-- that maps it, so leave the instructions that may cross this one's
+			-- end to the interpreter.
+			hi -= 15
+			return ip <= hi
+		end
 		return true
 	end
 
@@ -604,6 +612,7 @@ function Fast.new(
 		if
 			cpu.halted
 			or cpu.irqDelay > 0
+			or band(cpu.flags, 0x100) ~= 0 -- single step: one slow() per run
 			or owner.exitCode
 			or (ip == 0xFFF0 and cpu.cs == 0xF000)
 		then
@@ -2305,7 +2314,6 @@ function Fast.new(
 	-- Decode the instruction at `ip`; nil leaves it to the interpreter.
 	local function decode(): Op?
 		const start = ip + physDelta
-		const last = hi + physDelta
 		if start + 16 > buffer.len(MEM) then
 			return nil
 		end
@@ -2346,9 +2354,9 @@ function Fast.new(
 			return nil
 		end
 		const f = builder(start, op)
-		-- An instruction that leaves the page or the segment is fetched (and
-		-- faults) byte by byte in the interpreter.
-		if dp - 1 > last or ip + (dp - start) > ipMask then
+		-- An instruction that crosses into the next page is fetched (and faults)
+		-- byte by byte in the interpreter.
+		if rshift(dp - 1, 12) ~= rshift(start, 12) then
 			return nil
 		end
 		return f
@@ -2357,13 +2365,6 @@ function Fast.new(
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
 	local function miss()
 		if ip < lo or ip > hi then
-			if ip > ipMask then
-				if ip > ipMask + 15 then
-					slow() -- an IRETD to 16-bit code with a wild EIP
-					return
-				end
-				ip = band(ip, ipMask) -- ran off the end of the segment
-			end
 			settle()
 			if not seat() then
 				slow()
@@ -2413,7 +2414,7 @@ function Fast.new(
 		lim = limit
 		lk = 0
 		refresh()
-		if cpu.irqDelay > 0 then
+		if cpu.irqDelay > 0 or band(cpu.flags, 0x100) ~= 0 then
 			n = 1
 			slow()
 		end

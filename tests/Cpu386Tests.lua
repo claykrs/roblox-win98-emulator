@@ -623,7 +623,9 @@ T("tlb_hit_rechecks_protection_bits", function(expect)
 	m.mem:write32(0x5000, 0x00900001) -- present, supervisor-only, read-only
 	m.mem:write32(0x900000, 0x55555555)
 	expect(cpu:read32(0x400000) == 0x55555555, "supervisor read")
-	-- Ring 3 must fault on the cached entry with present+user error bits.
+	-- Ring 3 must fault on the cached entry with present+user error bits. There
+	-- is no TSS to take the fault on, so it ends in a shutdown: keep the state.
+	cpu.onTripleFault = function() end
 	cpu.cs = 0x0B
 	local ok = pcall(function()
 		cpu:read32(0x400000)
@@ -1770,6 +1772,85 @@ T("nested_slave_irq_eoi_keeps_the_interrupted_master_irq_in_service", function(e
 	expect(pic.master.isr == 0x08, ("IRQ3 still in service: isr=%02X"):format(pic.master.isr))
 	pic:out8(0x20, 0x20)
 	expect(pic.master.isr == 0, "IRQ3 EOI")
+end)
+
+local function realMachine(code)
+	const m = Machine.new({ Memory = Memory, Cpu = Cpu }, { cpu = { cpuLevel = "486" } })
+	putCode(m, 0x10000, code)
+	m.mem:write8(0x600, 0xF4) -- every vector used below: HLT
+	for _, n in { 1, 5, 6, 13 } do
+		m.mem:write32(n * 4, 0x00000600)
+	end
+	const cpu = m.cpu
+	cpu.cs, cpu.ds, cpu.ss = 0x1000, 0x2000, 0x3000
+	cpu.ip, cpu.r[5] = 0, 0x1000
+	return m, cpu
+end
+
+T("undefined_opcodes_raise_ud_in_real_mode", function(expect)
+	for name, code in
+		{
+			["0F FF"] = { 0x0F, 0xFF },
+			["FE /7"] = { 0xFE, 0xF8 },
+			["FF /7"] = { 0xFF, 0xF8 },
+			["LEA reg"] = { 0x8D, 0xC0 },
+			["LDS reg"] = { 0xC5, 0xC0 },
+			["MOV CS"] = { 0x8E, 0xC8 },
+			["BOUND reg"] = { 0x62, 0xC0 },
+			["CALL FAR reg"] = { 0xFF, 0xD8 },
+		}
+	do
+		const m, cpu = realMachine(code)
+		m:run(2)
+		expect(cpu.halted and cpu.intCounts[6] == 1, name .. " did not raise #UD")
+		expect(m.mem:read16(0x30000 + 0xFFA) == 0, name .. " must push its own address")
+	end
+end)
+
+T("near_branch_past_64k_faults_in_real_mode", function(expect)
+	const m, cpu = realMachine({ 0x66, 0xC3 }) -- RETD to 00020000
+	m.mem:write32(0x31000, 0x00020000)
+	m:run(2)
+	expect(cpu.halted and cpu.intCounts[13] == 1, "no #GP")
+	expect(cpu.r[5] == 0x1000 - 6, "SP must be as before the RET")
+end)
+
+T("trap_flag_single_steps", function(expect)
+	const m, cpu = realMachine({ 0x40, 0x40 })
+	cpu.flags = 0x102
+	m:run(2)
+	expect(cpu.halted and cpu.r[1] == 1, "one INC, then the #DB handler")
+	expect(m.mem:read16(0x30000 + 0xFFA) == 1, "#DB returns to the next instruction")
+	expect(bit32.band(m.mem:read16(0x30000 + 0xFFE), 0x100) ~= 0, "saved TF")
+	expect(bit32.band(cpu.dr[6], 0x4000) ~= 0, "DR6.BS")
+end)
+
+T("double_shift_overflow_flag", function(expect)
+	for _, case in { { 0xA4, 0x40000000, 0x800 }, { 0xA4, 0xC0000000, 0 }, { 0xAC, 0, 0x800 } } do
+		const _m, cpu = realMachine({ 0x66, 0x0F, case[1], 0xD8, 0x01 }) -- EAX, EBX, 1
+		cpu:wr32(0, case[2])
+		cpu:wr32(3, 1)
+		cpu:step()
+		expect(bit32.band(cpu.flags, 0x800) == case[3], ("%02X %X"):format(case[1], case[2]))
+	end
+end)
+
+T("bound_checks_32_bit_operands", function(expect)
+	for index, faults in { [0x12344] = 0, [0x20001] = 1, [0x100] = 1 } do
+		const m, cpu = realMachine({ 0x66, 0x62, 0x06, 0x00, 0x00, 0xF4 })
+		m.mem:write32(0x20000, 0x10000)
+		m.mem:write32(0x20004, 0x20000)
+		cpu:wr32(0, index)
+		m:run(2)
+		expect((cpu.intCounts[5] or 0) == faults, ("index %X"):format(index))
+	end
+end)
+
+T("pushfd_hides_vm_and_rf", function(expect)
+	const m, cpu = realMachine({ 0x66, 0x9C })
+	cpu.flags = 0x10246
+	cpu:step()
+	expect(m.mem:read32(0x31000 - 4) == 0x246, ("%X"):format(m.mem:read32(0x31000 - 4)))
 end)
 
 return TESTS
