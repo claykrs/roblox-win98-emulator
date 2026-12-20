@@ -46,26 +46,29 @@ function VgaSink.invalidate(self: VgaSink)
 	self.vga:markAllDirty()
 end
 
--- Present only when the VGA has a dirty rectangle, or when force is set. The
--- region snapshot preserves pixels outside the rectangle from prior frames.
+-- Present only when the VGA has dirty rectangles, or the whole frame when force
+-- is set. The region snapshot preserves pixels outside a rectangle from prior
+-- frames. present runs once per rectangle.
 function VgaSink.poll(self: VgaSink, force: boolean?): boolean
-	local rect: Rect? = self.vga:consumeDirty()
-	if not rect and not force then
+	const vga = self.vga
+	-- Text writes bypass the VGA; rendering is what finds the changed cells.
+	const text: buffer? = if vga:isTextMode() then vga:snapshotRGBA() else nil
+	const width: number = vga:width()
+	const height: number = vga:height()
+	local rects: { Rect } = vga:consumeDirtyRects()
+	if force then
+		rects = { { x = 0, y = 0, width = width, height = height } }
+	end
+	if #rects == 0 then
 		return false
 	end
-	const activeRect: Rect = rect
-		or {
-			x = 0,
-			y = 0,
-			width = self.vga:width() :: number,
-			height = self.vga:height() :: number,
-		}
-	const pixels =
-		self.vga:snapshotRegionRGBA(activeRect.x, activeRect.y, activeRect.width, activeRect.height)
-	self.present(pixels, self.vga:width() :: number, self.vga:height() :: number, activeRect)
+	for _, rect in rects do
+		const pixels = text or vga:snapshotRegionRGBA(rect.x, rect.y, rect.width, rect.height)
+		self.present(pixels, width, height, rect)
+		self.lastRect = rect
+		self.lastPixels = pixels
+	end
 	self.frames += 1
-	self.lastRect = activeRect
-	self.lastPixels = pixels
 	return true
 end
 
