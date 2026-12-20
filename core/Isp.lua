@@ -4,8 +4,9 @@
 -- The ISP terminates Ethernet/ARP, IPv4, ICMP echo, DHCP, DNS, TCP and a
 -- minimal HTTP/1.0 server for a private 10.0.2.0/24 network. It has no Roblox
 -- or host socket dependency: attach() a NE2000 and it consumes transmitted
--- frames and injects replies. TCP retransmission is host-driven: call tick()
--- if a machine wants idle/time-wait cleanup.
+-- frames and injects replies. Replies the NIC has no ring space for wait in a
+-- queue until it does. A lost segment is sent again after three duplicate ACKs,
+-- or by tick(), which a host may call for that and for idle cleanup.
 
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
 
@@ -26,6 +27,11 @@ const TCP_ACK = 0x10
 
 const TCP_HTTP_PORT = 80
 const TCP_WINDOW = 0xFFFF
+const DEFAULT_MSS = 536 -- RFC 1122, when the SYN carries no MSS option
+const MAX_MSS = 1460
+const MAX_REQUEST = 65536 -- bytes of request head kept per connection
+const MAX_QUEUED_FRAMES = 256
+const WEB_IP = { 10, 0, 2, 80 } -- every DNS name resolves here
 const DEFAULT_HTTP_BODY = "<html><body><h1>RVPC virtual ISP</h1></body></html>"
 
 export type HttpRequest = {
@@ -55,6 +61,11 @@ export type TcpConnection = {
 	requestText: string,
 	httpSent: boolean,
 	lastActivity: number,
+	mss: number?,
+	sendText: string?, -- response being sent
+	sendSeq: number?, -- sequence number of its first byte
+	finSent: boolean?,
+	duplicateAcks: number?,
 }
 
 export type Config = {
@@ -82,6 +93,7 @@ export type Isp = typeof(setmetatable(
 		hostname: string,
 		nic: any,
 		arp: { [string]: Mac },
+		frames: { buffer }, -- waiting for receive ring space
 		nextId: number,
 		tcp: { [string]: TcpConnection },
 		nextTcpSeq: number,
@@ -242,10 +254,11 @@ function Isp.new(config: Config?): Isp
 	self.clientIp = parseIp(cfg.clientIp or "10.0.2.15")
 	self.hostname = cfg.hostname or "rvpc.local"
 	self.nic = nil
+	self.frames = {}
 	self.arp = {
 		[ipString(self.ip)] = self.mac,
 		[ipString(self.dns)] = self.mac,
-		["10.0.2.80"] = self.mac,
+		[ipString(WEB_IP)] = self.mac,
 	}
 	self.nextId = 1
 	self.tcp = {}
@@ -261,14 +274,20 @@ function Isp.setHttpHandler(self: Isp, handler: ((request: HttpRequest) -> HttpR
 	self.httpHandler = handler
 end
 
+local resend: (self: Isp, conn: TcpConnection, destMac: Mac) -> ()
+
 function Isp.tick(self: Isp, now: number?)
 	self.now = now or (self.now + 1)
 	for key, connection in pairs(self.tcp) do
-		if
-			connection.state == "closed"
-			or (connection.state == "time_wait" and self.now - connection.lastActivity > 60)
-		then
+		const age = self.now - connection.lastActivity
+		if connection.state == "closed" or (connection.state == "time_wait" and age > 60) then
 			self.tcp[key] = nil
+		elseif connection.sendText and connection.sndUna ~= connection.sndNxt and age > 2 then
+			const guestMac = self.arp[ipString(connection.guestIp)]
+			if guestMac then
+				connection.lastActivity = self.now
+				resend(self, connection, guestMac)
+			end
 		end
 	end
 end
@@ -281,12 +300,27 @@ function Isp.ipString(self: Isp): string
 	return ipString(self.ip)
 end
 
+local function flushFrames(self: Isp)
+	const nic = self.nic
+	while true do
+		const frame = self.frames[1]
+		if not frame or not nic:canReceive(buffer.len(frame)) then
+			return
+		end
+		table.remove(self.frames, 1)
+		nic:receive(frame)
+	end
+end
+
 -- Attach a device with `receive(frame)` (NE2000) and consume its transmit
 -- callback. The callback signature is device.transmit(frame).
 function Isp.attach(self: Isp, nic: any)
 	self.nic = nic
 	nic.transmit = function(frame: buffer)
 		self:receive(frame)
+	end
+	nic.ready = function()
+		flushFrames(self)
 	end
 end
 
@@ -299,10 +333,29 @@ local function sendEther(self: Isp, dest: Mac, etherType: number, payload: buffe
 	writeMac(frame, 6, self.mac)
 	writeBE16(frame, 12, etherType)
 	buffer.copy(frame, 14, payload, 0, buffer.len(payload))
-	self.nic:receive(frame)
+	if self.nic.canReceive then
+		if #self.frames < MAX_QUEUED_FRAMES then
+			self.frames[#self.frames + 1] = frame
+		end
+		flushFrames(self)
+	else
+		self.nic:receive(frame)
+	end
 end
 
-local function sendIpv4(self: Isp, destMac: Mac, destIp: Ip, protocol: number, payload: buffer)
+-- The gateway, the DNS server and the web server all live in this object.
+local function servesIp(self: Isp, ip: Ip): boolean
+	return sameIp(ip, self.ip) or sameIp(ip, self.dns) or sameIp(ip, WEB_IP)
+end
+
+local function sendIpv4(
+	self: Isp,
+	destMac: Mac,
+	srcIp: Ip,
+	destIp: Ip,
+	protocol: number,
+	payload: buffer
+)
 	const total = 20 + buffer.len(payload)
 	const packet = buffer.create(total)
 	buffer.writeu8(packet, 0, 0x45)
@@ -313,7 +366,7 @@ local function sendIpv4(self: Isp, destMac: Mac, destIp: Ip, protocol: number, p
 	writeBE16(packet, 6, 0x4000)
 	buffer.writeu8(packet, 8, 64)
 	buffer.writeu8(packet, 9, protocol)
-	writeIp(packet, 12, self.ip)
+	writeIp(packet, 12, srcIp)
 	writeIp(packet, 16, destIp)
 	writeBE16(packet, 10, 0)
 	writeBE16(packet, 10, checksum(packet, 0, 20))
@@ -324,6 +377,7 @@ end
 local function sendUdp(
 	self: Isp,
 	destMac: Mac,
+	srcIp: Ip,
 	destIp: Ip,
 	srcPort: number,
 	dstPort: number,
@@ -335,7 +389,7 @@ local function sendUdp(
 	writeBE16(udp, 4, 8 + buffer.len(payload))
 	writeBE16(udp, 6, 0)
 	buffer.copy(udp, 8, payload, 0, buffer.len(payload))
-	sendIpv4(self, destMac, destIp, IP_UDP, udp)
+	sendIpv4(self, destMac, srcIp, destIp, IP_UDP, udp)
 end
 
 local function handleArp(self: Isp, frame: buffer)
@@ -348,7 +402,7 @@ local function handleArp(self: Isp, frame: buffer)
 	const senderIp = readIp(frame, payload + 14)
 	const targetIp = readIp(frame, payload + 24)
 	self.arp[ipString(senderIp)] = senderMac
-	if op ~= 1 or not sameIp(targetIp, self.ip) then
+	if op ~= 1 or not servesIp(self, targetIp) then
 		return
 	end
 	const reply = buffer.create(28)
@@ -358,13 +412,13 @@ local function handleArp(self: Isp, frame: buffer)
 	buffer.writeu8(reply, 5, 4)
 	writeBE16(reply, 6, 2)
 	writeMac(reply, 8, self.mac)
-	writeIp(reply, 14, self.ip)
+	writeIp(reply, 14, targetIp)
 	writeMac(reply, 18, senderMac)
 	writeIp(reply, 24, senderIp)
 	sendEther(self, senderMac, ETH_ARP, reply)
 end
 
-local function handleIcmp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
+local function handleIcmp(self: Isp, srcMac: Mac, srcIp: Ip, destIp: Ip, payload: buffer)
 	if buffer.len(payload) < 8 or buffer.readu8(payload, 0) ~= 8 then
 		return
 	end
@@ -374,7 +428,7 @@ local function handleIcmp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 	buffer.writeu8(reply, 1, 0)
 	writeBE16(reply, 2, 0)
 	writeBE16(reply, 2, checksum(reply, 0, buffer.len(reply)))
-	sendIpv4(self, srcMac, srcIp, IP_ICMP, reply)
+	sendIpv4(self, srcMac, destIp, srcIp, IP_ICMP, reply)
 end
 
 local function dhcpReply(self: Isp, srcMac: Mac, payload: buffer, messageType: number)
@@ -414,11 +468,11 @@ local function dhcpReply(self: Isp, srcMac: Mac, payload: buffer, messageType: n
 	option(3, string.char(self.ip[1], self.ip[2], self.ip[3], self.ip[4]))
 	option(6, string.char(self.dns[1], self.dns[2], self.dns[3], self.dns[4]))
 	option(15, self.hostname)
-	buffer.writeu8(reply, offset, 0)
+	buffer.writeu8(reply, offset, 0xFF) -- END
 	offset += 1
 	const out = buffer.create(offset)
 	buffer.copy(out, 0, reply, 0, offset)
-	sendUdp(self, srcMac, { 255, 255, 255, 255 }, 67, 68, out)
+	sendUdp(self, srcMac, self.ip, { 255, 255, 255, 255 }, 67, 68, out)
 end
 
 local function handleDhcp(self: Isp, srcMac: Mac, payload: buffer)
@@ -427,12 +481,20 @@ local function handleDhcp(self: Isp, srcMac: Mac, payload: buffer)
 	end
 	local messageType = 0
 	local offset = 240
-	while offset < buffer.len(payload) do
+	const size = buffer.len(payload)
+	while offset < size do
 		const code = buffer.readu8(payload, offset)
-		if code == 0 then
+		if code == 0 then -- PAD is a single byte
+			offset += 1
+			continue
+		end
+		if code == 0xFF or offset + 1 >= size then
 			break
 		end
 		const length = buffer.readu8(payload, offset + 1)
+		if offset + 2 + length > size then
+			break
+		end
 		if code == 53 and length >= 1 then
 			messageType = buffer.readu8(payload, offset + 2)
 			break
@@ -472,7 +534,14 @@ local function readDnsName(buf: buffer, offset: number): (string, number)
 	return table.concat(labels, "."), cursor
 end
 
-local function handleDns(self: Isp, srcMac: Mac, srcIp: Ip, srcPort: number, payload: buffer)
+local function handleDns(
+	self: Isp,
+	srcMac: Mac,
+	srcIp: Ip,
+	destIp: Ip,
+	srcPort: number,
+	payload: buffer
+)
 	if buffer.len(payload) < 12 then
 		return
 	end
@@ -498,8 +567,8 @@ local function handleDns(self: Isp, srcMac: Mac, srcIp: Ip, srcPort: number, pay
 	writeBE16(answer, answerStart + 4, 1)
 	writeBE32(answer, answerStart + 6, 60)
 	writeBE16(answer, answerStart + 10, 4)
-	writeIp(answer, answerStart + 12, { 10, 0, 2, 80 })
-	sendUdp(self, srcMac, srcIp, 53, srcPort, answer)
+	writeIp(answer, answerStart + 12, WEB_IP)
+	sendUdp(self, srcMac, destIp, srcIp, 53, srcPort, answer)
 end
 
 local function seqAdd(seq: number, count: number): number
@@ -525,6 +594,7 @@ end
 local function sendTcp(
 	self: Isp,
 	destMac: Mac,
+	srcIp: Ip,
 	destIp: Ip,
 	srcPort: number,
 	dstPort: number,
@@ -545,8 +615,32 @@ local function sendTcp(
 	writeBE16(segment, 16, 0)
 	writeBE16(segment, 18, 0)
 	buffer.copy(segment, 20, payload, 0, buffer.len(payload))
-	writeBE16(segment, 16, tcpChecksum(self.ip, destIp, segment))
-	sendIpv4(self, destMac, destIp, IP_TCP, segment)
+	writeBE16(segment, 16, tcpChecksum(srcIp, destIp, segment))
+	sendIpv4(self, destMac, srcIp, destIp, IP_TCP, segment)
+end
+
+-- Send a segment of an open connection at sequence `seq`.
+local function sendSegment(
+	self: Isp,
+	conn: TcpConnection,
+	destMac: Mac,
+	seq: number,
+	flags: number,
+	payload: buffer?
+)
+	sendTcp(
+		self,
+		destMac,
+		conn.serverIp,
+		conn.guestIp,
+		conn.serverPort,
+		conn.guestPort,
+		seq,
+		conn.rcvNxt,
+		flags,
+		TCP_WINDOW,
+		payload or buffer.create(0)
+	)
 end
 
 local function connectionKey(
@@ -556,14 +650,6 @@ local function connectionKey(
 	serverPort: number
 ): string
 	return ("%s:%d->%s:%d"):format(ipString(guestIp), guestPort, ipString(serverIp), serverPort)
-end
-
-local function bufferToString(buf: buffer): string
-	local chars = table.create(buffer.len(buf))
-	for index = 1, buffer.len(buf) do
-		chars[index] = string.char(buffer.readu8(buf, index - 1))
-	end
-	return table.concat(chars)
 end
 
 local REASONS: { [number]: string } = {
@@ -605,54 +691,68 @@ local function buildHttpResponse(self: Isp, request: HttpRequest): string
 	return text
 end
 
-local function sendHttpResponse(
-	self: Isp,
-	conn: TcpConnection,
-	destMac: Mac,
-	destIp: Ip,
-	text: string
-)
-	const payload = buffer.fromstring(text)
-	sendTcp(
-		self,
-		destMac,
-		destIp,
-		conn.serverPort,
-		conn.guestPort,
-		conn.sndNxt,
-		conn.rcvNxt,
-		bor(TCP_ACK, TCP_PSH),
-		TCP_WINDOW,
-		payload
-	)
-	conn.sndNxt = seqAdd(conn.sndNxt, buffer.len(payload))
-	sendTcp(
-		self,
-		destMac,
-		destIp,
-		conn.serverPort,
-		conn.guestPort,
-		conn.sndNxt,
-		conn.rcvNxt,
-		bor(TCP_ACK, TCP_FIN),
-		TCP_WINDOW,
-		buffer.create(0)
-	)
+-- Send as much of the response as the guest's window allows, in segments of at
+-- most its MSS, then the FIN.
+local function pumpResponse(self: Isp, conn: TcpConnection, destMac: Mac)
+	const text = conn.sendText
+	const start = conn.sendSeq
+	if not text or not start or conn.finSent then
+		return
+	end
+	const mss = conn.mss or DEFAULT_MSS
+	while true do
+		const offset = band(conn.sndNxt - start, 0xFFFFFFFF)
+		const left = #text - offset
+		if left <= 0 then
+			break
+		end
+		const inFlight = band(conn.sndNxt - conn.sndUna, 0xFFFFFFFF)
+		const size = math.min(left, mss, conn.guestWnd - inFlight)
+		if size <= 0 then
+			return -- the next ACK opens the window
+		end
+		const last = size == left
+		sendSegment(
+			self,
+			conn,
+			destMac,
+			conn.sndNxt,
+			if last then bor(TCP_ACK, TCP_PSH) else TCP_ACK,
+			buffer.fromstring(string.sub(text, offset + 1, offset + size))
+		)
+		conn.sndNxt = seqAdd(conn.sndNxt, size)
+	end
+	sendSegment(self, conn, destMac, conn.sndNxt, bor(TCP_ACK, TCP_FIN))
 	conn.sndNxt = seqAdd(conn.sndNxt, 1)
-	conn.state = "fin_wait"
-	conn.httpSent = true
-	conn.lastActivity = self.now
+	conn.finSent = true
 end
 
-local function processHttp(self: Isp, conn: TcpConnection, destMac: Mac, destIp: Ip): boolean
+-- Go back to the first unacknowledged byte.
+function resend(self: Isp, conn: TcpConnection, destMac: Mac)
+	conn.sndNxt = conn.sndUna
+	conn.finSent = false
+	pumpResponse(self, conn, destMac)
+end
+
+local function sendHttpResponse(self: Isp, conn: TcpConnection, destMac: Mac, text: string)
+	conn.sendText = text
+	conn.sendSeq = conn.sndNxt
+	conn.state = "fin_wait"
+	conn.httpSent = true
+	conn.requestText = ""
+	conn.lastActivity = self.now
+	pumpResponse(self, conn, destMac)
+end
+
+local function processHttp(self: Isp, conn: TcpConnection, destMac: Mac): boolean
 	if conn.httpSent then
 		return false
 	end
 	const marker = string.find(conn.requestText, "\r\n\r\n", 1, true)
-	if not marker then
+	if not marker and #conn.requestText < MAX_REQUEST then
 		return false
 	end
-	const head = string.sub(conn.requestText, 1, marker - 1)
+	const head = if marker then string.sub(conn.requestText, 1, marker - 1) else ""
 	const requestLine = string.match(head, "^([^\r\n]*)") or ""
 	const headerText = string.match(head, "^[^\r\n]*\r?\n(.*)$") or ""
 	const method, rawPath, version = string.match(requestLine, "^(%S+)%s+(%S+)%s+(%S+)")
@@ -660,7 +760,7 @@ local function processHttp(self: Isp, conn: TcpConnection, destMac: Mac, destIp:
 		-- A malformed request still gets a deterministic HTTP error.
 		const response =
 			"HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
-		sendHttpResponse(self, conn, destMac, destIp, response)
+		sendHttpResponse(self, conn, destMac, response)
 		return true
 	end
 	const headers: { [string]: string } = {}
@@ -678,26 +778,39 @@ local function processHttp(self: Isp, conn: TcpConnection, destMac: Mac, destIp:
 		headers = headers,
 	}
 	const text = buildHttpResponse(self, request)
-	sendHttpResponse(self, conn, destMac, destIp, text)
+	sendHttpResponse(self, conn, destMac, text)
 	return true
 end
 
-local function sendDuplicateAck(self: Isp, conn: TcpConnection, destMac: Mac, destIp: Ip)
-	sendTcp(
-		self,
-		destMac,
-		destIp,
-		conn.serverPort,
-		conn.guestPort,
-		conn.sndNxt,
-		conn.rcvNxt,
-		TCP_ACK,
-		TCP_WINDOW,
-		buffer.create(0)
-	)
+local function sendAck(self: Isp, conn: TcpConnection, destMac: Mac)
+	sendSegment(self, conn, destMac, conn.sndNxt, TCP_ACK)
 end
 
-local function sendReset(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
+-- The MSS option of a SYN, bounded to what one Ethernet frame carries.
+local function readMss(segment: buffer, dataOffset: number): number
+	local offset = 20
+	while offset < dataOffset do
+		const kind = buffer.readu8(segment, offset)
+		if kind == 1 then
+			offset += 1
+			continue
+		end
+		if kind == 0 or offset + 1 >= dataOffset then
+			break
+		end
+		const length = buffer.readu8(segment, offset + 1)
+		if length < 2 or offset + length > dataOffset then
+			break
+		end
+		if kind == 2 and length == 4 then
+			return math.clamp(readBE16(segment, offset + 2), 64, MAX_MSS)
+		end
+		offset += length
+	end
+	return DEFAULT_MSS
+end
+
+local function sendReset(self: Isp, srcMac: Mac, srcIp: Ip, destIp: Ip, payload: buffer)
 	if buffer.len(payload) < 20 then
 		return
 	end
@@ -720,6 +833,7 @@ local function sendReset(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 	sendTcp(
 		self,
 		srcMac,
+		destIp,
 		srcIp,
 		dstPort,
 		srcPort,
@@ -731,7 +845,7 @@ local function sendReset(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 	)
 end
 
-local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
+local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, destIp: Ip, payload: buffer)
 	if buffer.len(payload) < 20 then
 		return
 	end
@@ -745,7 +859,7 @@ local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 	end
 	const flags = buffer.readu8(payload, 13)
 	const window = readBE16(payload, 14)
-	if tcpChecksum(srcIp, self.ip, payload) ~= 0 then
+	if tcpChecksum(srcIp, destIp, payload) ~= 0 then
 		return
 	end
 	const dataLength = buffer.len(payload) - dataOffset
@@ -753,7 +867,7 @@ local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 	if dataLength > 0 then
 		buffer.copy(data, 0, payload, dataOffset, dataLength)
 	end
-	const key = connectionKey(srcIp, srcPort, self.ip, dstPort)
+	const key = connectionKey(srcIp, srcPort, destIp, dstPort)
 	local conn = self.tcp[key]
 	if band(flags, TCP_RST) ~= 0 then
 		if conn then
@@ -761,14 +875,21 @@ local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 		end
 		return
 	end
+	if
+		conn
+		and band(flags, TCP_SYN) ~= 0
+		and (conn.state == "time_wait" or conn.state == "closed")
+	then
+		conn = nil :: any -- a new connection reuses the port
+	end
 	if not conn then
 		if band(flags, TCP_SYN) ~= 0 and dstPort == TCP_HTTP_PORT then
 			const serverSeq = self.nextTcpSeq
 			self.nextTcpSeq = seqAdd(self.nextTcpSeq, 0x10000)
-			conn = {
+			const created: TcpConnection = {
 				guestIp = srcIp,
 				guestPort = srcPort,
-				serverIp = self.ip,
+				serverIp = destIp,
 				serverPort = dstPort,
 				state = "syn_received",
 				sndUna = serverSeq,
@@ -779,41 +900,20 @@ local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 				requestText = "",
 				httpSent = false,
 				lastActivity = self.now,
+				mss = readMss(payload, dataOffset),
 			}
-			self.tcp[key] = conn
-			sendTcp(
-				self,
-				srcMac,
-				srcIp,
-				conn.serverPort,
-				conn.guestPort,
-				serverSeq,
-				conn.rcvNxt,
-				bor(TCP_SYN, TCP_ACK),
-				TCP_WINDOW,
-				buffer.create(0)
-			)
+			self.tcp[key] = created
+			sendSegment(self, created, srcMac, serverSeq, bor(TCP_SYN, TCP_ACK))
 			return
 		end
-		sendReset(self, srcMac, srcIp, payload)
+		sendReset(self, srcMac, srcIp, destIp, payload)
 		return
 	end
 	conn.lastActivity = self.now
 	conn.guestWnd = window
 	if conn.state == "syn_received" then
 		if band(flags, TCP_SYN) ~= 0 then
-			sendTcp(
-				self,
-				srcMac,
-				srcIp,
-				conn.serverPort,
-				conn.guestPort,
-				conn.sndUna,
-				conn.rcvNxt,
-				bor(TCP_SYN, TCP_ACK),
-				TCP_WINDOW,
-				buffer.create(0)
-			)
+			sendSegment(self, conn, srcMac, conn.sndUna, bor(TCP_SYN, TCP_ACK))
 			return
 		end
 		if band(flags, TCP_ACK) ~= 0 and ack == conn.sndNxt then
@@ -823,63 +923,57 @@ local function handleTcp(self: Isp, srcMac: Mac, srcIp: Ip, payload: buffer)
 			return
 		end
 	end
+	const finSeq = seqAdd(seq, dataLength)
 	if band(flags, TCP_ACK) ~= 0 then
 		if seqLess(conn.sndUna, ack) and not seqLess(conn.sndNxt, ack) then
 			conn.sndUna = ack
+			conn.duplicateAcks = 0
+		elseif
+			ack == conn.sndUna
+			and conn.sendText
+			and conn.sndNxt ~= conn.sndUna
+			and dataLength == 0
+			and band(flags, TCP_FIN) == 0
+		then
+			const duplicates = (conn.duplicateAcks or 0) + 1
+			conn.duplicateAcks = duplicates
+			if duplicates == 3 then
+				resend(self, conn, srcMac)
+			end
 		end
-		if conn.state == "fin_wait" and ack == conn.sndNxt then
+		pumpResponse(self, conn, srcMac)
+		const allAcked = ack == conn.sndNxt and (conn.finSent or not conn.sendText)
+		if conn.state == "fin_wait" and allAcked then
 			conn.state = "time_wait"
-			conn.lastActivity = self.now
-		elseif conn.state == "last_ack" and ack == conn.sndNxt then
+			conn.sendText = nil
+		elseif conn.state == "last_ack" and allAcked then
 			conn.state = "closed"
 		end
 	end
 	if dataLength > 0 then
 		if seq == conn.rcvNxt then
-			conn.rcvNxt = seqAdd(conn.rcvNxt, dataLength)
-			conn.requestText ..= bufferToString(data)
-			const responded = processHttp(self, conn, srcMac, srcIp)
-			if not responded then
-				sendDuplicateAck(self, conn, srcMac, srcIp)
+			conn.rcvNxt = finSeq
+			if not conn.httpSent then
+				conn.requestText ..= buffer.tostring(data)
+			end
+			if not processHttp(self, conn, srcMac) then
+				sendAck(self, conn, srcMac)
 			end
 		else
-			sendDuplicateAck(self, conn, srcMac, srcIp)
+			sendAck(self, conn, srcMac)
 		end
-	elseif band(flags, TCP_FIN) ~= 0 then
-		if seq == conn.rcvNxt then
+	end
+	if band(flags, TCP_FIN) ~= 0 then
+		if finSeq == conn.rcvNxt then
 			conn.rcvNxt = seqAdd(conn.rcvNxt, 1)
-			sendTcp(
-				self,
-				srcMac,
-				srcIp,
-				conn.serverPort,
-				conn.guestPort,
-				conn.sndNxt,
-				conn.rcvNxt,
-				TCP_ACK,
-				TCP_WINDOW,
-				buffer.create(0)
-			)
-			if conn.state == "fin_wait" then
-				conn.state = "time_wait"
-			elseif conn.state == "established" then
-				sendTcp(
-					self,
-					srcMac,
-					srcIp,
-					conn.serverPort,
-					conn.guestPort,
-					conn.sndNxt,
-					conn.rcvNxt,
-					bor(TCP_ACK, TCP_FIN),
-					TCP_WINDOW,
-					buffer.create(0)
-				)
+			sendAck(self, conn, srcMac)
+			if conn.state == "established" then
+				sendSegment(self, conn, srcMac, conn.sndNxt, bor(TCP_ACK, TCP_FIN))
 				conn.sndNxt = seqAdd(conn.sndNxt, 1)
 				conn.state = "last_ack"
 			end
-		else
-			sendDuplicateAck(self, conn, srcMac, srcIp)
+		elseif dataLength == 0 then
+			sendAck(self, conn, srcMac)
 		end
 	end
 end
@@ -911,7 +1005,9 @@ local function handleIpv4(self: Isp, frame: buffer)
 	const payload = buffer.create(totalLength - headerLength)
 	buffer.copy(payload, 0, frame, offset + headerLength, totalLength - headerLength)
 	if protocol == IP_ICMP then
-		handleIcmp(self, srcMac, srcIp, payload)
+		if servesIp(self, destIp) then
+			handleIcmp(self, srcMac, srcIp, destIp, payload)
+		end
 	elseif protocol == IP_UDP then
 		if buffer.len(payload) < 8 then
 			return
@@ -922,12 +1018,12 @@ local function handleIpv4(self: Isp, frame: buffer)
 		buffer.copy(body, 0, payload, 8, buffer.len(body))
 		if dstPort == 67 then
 			handleDhcp(self, srcMac, body)
-		elseif dstPort == 53 then
-			handleDns(self, srcMac, srcIp, srcPort, body)
+		elseif dstPort == 53 and servesIp(self, destIp) then
+			handleDns(self, srcMac, srcIp, destIp, srcPort, body)
 		end
 	elseif protocol == IP_TCP then
-		if sameIp(destIp, self.ip) then
-			handleTcp(self, srcMac, srcIp, payload)
+		if servesIp(self, destIp) then
+			handleTcp(self, srcMac, srcIp, destIp, payload)
 		end
 	end
 end

@@ -90,6 +90,7 @@ end)
 
 T("receive_ring_header_and_irq", function(expect)
 	const n = Ne2000.new()
+	writeReg(n, 0, 0x22) -- start: a stopped chip receives nothing
 	writeReg(n, 15, 0x01) -- IMR: RX
 	const frame = buffer.create(60)
 	for index = 0, 59 do
@@ -98,9 +99,9 @@ T("receive_ring_header_and_irq", function(expect)
 	expect(n:receive(frame), "receive rejected")
 	expect(n:irqPending(), "RX IRQ not pending")
 	const header = remoteRead(n, 0x4600, 4)
-	expect(header[1] == 0x01, "RX status")
+	expect(header[1] == 0x21, "RX status: intact, multicast")
 	expect(header[2] == 0x47, "next page")
-	expect(header[3] == 60 and header[4] == 0, "length")
+	expect(header[3] == 64 and header[4] == 0, "length includes the CRC")
 	const body = remoteRead(n, 0x4604, 4)
 	expect(body[1] == 1 and body[4] == 4, "body")
 	expect(n:takeIrq(), "takeIrq")
@@ -111,8 +112,115 @@ end)
 
 T("receive_rejects_bad_frames", function(expect)
 	const n = Ne2000.new()
+	expect(not n:receive(buffer.create(60)), "stopped chip received")
+	writeReg(n, 0, 0x22)
 	expect(not n:receive(buffer.create(10)), "short frame accepted")
 	expect(not n:receive(buffer.create(2000)), "oversize frame accepted")
+end)
+
+T("prom_reads_back_doubled_and_survives_par_writes", function(expect)
+	const n = Ne2000.new({ mac = "52:54:00:AA:BB:CC" })
+	writeReg(n, 0, 0x61) -- page 1
+	writeReg(n, 1, 0x99)
+	expect(n:in8(0x31F) == 0, "reset port")
+	const prom = remoteRead(n, 0, 32)
+	const want = { 0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC }
+	for index, byte in want do
+		expect(
+			prom[index * 2 - 1] == byte and prom[index * 2] == byte,
+			("PROM byte %d = %02X"):format(index, prom[index * 2 - 1])
+		)
+	end
+	expect(prom[29] == 0x57 and prom[32] == 0x57, "16-bit card signature")
+end)
+
+-- A driver: programs a ring, drains frames through remote DMA using the ring
+-- headers and BNRY as the DP8390 datasheet describes.
+local function openRing(first, stop)
+	const n = Ne2000.new()
+	writeReg(n, 1, first)
+	writeReg(n, 2, stop)
+	writeReg(n, 3, first) -- BNRY
+	writeReg(n, 0, 0x61)
+	writeReg(n, 7, first) -- CURR
+	writeReg(n, 0, 0x22)
+	writeReg(n, 7, 0xFF)
+	return n
+end
+
+local function testFrame(length, seed)
+	const frame = buffer.create(length)
+	for index = 0, length - 1 do
+		buffer.writeu8(frame, index, band(index * 7 + seed, 0xFE))
+	end
+	return frame
+end
+
+local function takeFrame(n, page)
+	const header = remoteRead(n, page * 256, 4)
+	const length = header[3] + header[4] * 256 - 4
+	const body = remoteRead(n, page * 256 + 4, length)
+	writeReg(n, 3, header[2])
+	return body, header[2]
+end
+
+T("long_frames_wrap_at_pstop_and_free_through_bnry", function(expect)
+	const n = openRing(0x46, 0x50) -- 10 pages: one full frame at a time
+	local page = 0x46
+	for round = 1, 12 do
+		const frame = testFrame(1514, round)
+		expect(n:receive(frame), ("round %d rejected"):format(round))
+		const body, nextPage = takeFrame(n, page)
+		expect(#body == 1514, "length " .. #body)
+		for index = 1, #body do
+			if body[index] ~= buffer.readu8(frame, index - 1) then
+				expect(false, ("round %d byte %d differs"):format(round, index))
+				break
+			end
+		end
+		const want = 0x46 + (page - 0x46 + 6) % 10
+		expect(nextPage == want, ("next page %02X want %02X"):format(nextPage, want))
+		page = nextPage
+	end
+	expect(band(readReg(n, 7), 0x10) == 0, "OVW without an overflow")
+end)
+
+T("full_ring_sets_ovw_and_keeps_unread_frames", function(expect)
+	const n = openRing(0x46, 0x50)
+	expect(n:canReceive(1514), "empty ring")
+	expect(n:receive(testFrame(1514, 1)), "first frame")
+	expect(not n:canReceive(1514), "canReceive with 4 pages free")
+	expect(not n:receive(testFrame(1514, 2)), "overflow accepted")
+	expect(band(readReg(n, 7), 0x10) ~= 0, "OVW not set")
+	const body = takeFrame(n, 0x46)
+	expect(body[1] == band(1, 0xFE) and #body == 1514, "unread frame damaged")
+	expect(n:receive(testFrame(1514, 3)), "ring not reusable after BNRY")
+end)
+
+T("guest_register_garbage_never_throws", function(expect)
+	const n = Ne2000.new()
+	local seed = 1
+	local function nextByte()
+		seed = (seed * 1103515245 + 12345) % 0x80000000
+		return band(bit32.rshift(seed, 16), 0xFF)
+	end
+	const ok, err = pcall(function()
+		for _ = 1, 20000 do
+			n:out8(0x300 + band(nextByte(), 0x17), nextByte())
+			n:in16(0x310)
+			if band(seed, 0x70000) == 0 then
+				n:receive(testFrame(1514, 0))
+			end
+		end
+		-- A transmit buffer that runs past the end of packet memory.
+		writeReg(n, 0, 0x22)
+		writeReg(n, 4, 0x7F)
+		writeReg(n, 5, 0xEA)
+		writeReg(n, 6, 0x05)
+		writeReg(n, 0, 0x26)
+	end)
+	expect(ok, tostring(err))
+	expect(band(readReg(n, 0), 0x04) == 0, "TXP stuck after a failed transmit")
 end)
 
 return TESTS

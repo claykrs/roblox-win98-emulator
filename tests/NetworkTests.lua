@@ -158,6 +158,7 @@ T("machine_irq10_pic_and_isr_clear", function(expect)
 	if not m.ne2000 or not m.pic then
 		return
 	end
+	ioOut8(m, 0x300, 0x22) -- start
 	ioOut8(m, 0x30F, 0x01) -- IMR: RX
 	const frame = buffer.create(60)
 	for index = 0, 59 do
@@ -206,7 +207,7 @@ T("machine_arp_round_trip_through_ports", function(expect)
 	const header = remoteRead(m, 0x4600, 4)
 	expect(buffer.readu8(header, 0) == 0x01, "RX status=" .. buffer.readu8(header, 0))
 	const length = buffer.readu8(header, 2) + buffer.readu8(header, 3) * 256
-	expect(length == 42, "ARP reply length=" .. length)
+	expect(length == 64, "ARP reply length=" .. length) -- padded to 60, plus the CRC
 	const reply = remoteRead(m, 0x4604, 42)
 	expect(read16(reply, 12) == 0x0806, "reply ethertype")
 	expect(read16(reply, 14 + 6) == 2, "ARP op")
