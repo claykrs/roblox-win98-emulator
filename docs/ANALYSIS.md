@@ -20,7 +20,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | Busy Windows 98 kernel code (`win98_run --load cold.snap.100000m --bench 20000000 --bench-run 1`) | 0.79 M instructions/s | 5.1 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
-| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~15 min at 1.6–2.3 M/s |
+| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s |
 
 Studio Play is bounded by the shell's frame budget (the emulator gets 30 ms of
 each 33 ms frame), so it gains less than the headless runs.
@@ -75,7 +75,7 @@ Project
 - [x] CI installs `luau-analyze`, so the type check runs.
 - [x] README CI badge points at the repository.
 - [x] Final Windows 98 cold boot under Lune and in Studio Play: desktop,
-      keyboard, mouse capture.
+      keyboard, mouse (pointer moved and clicked OK, Cancel and Start).
 
 ## Limits that are not emulator bugs
 
