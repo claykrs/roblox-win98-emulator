@@ -1106,6 +1106,14 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	-- from a memory access) throws the CPU's abort token, which retires that
 	-- instruction here and resumes the loop.
 	const abortToken = cpu.abortToken
+	-- Debug tools that patch or trace single instructions get the plain
+	-- interpreter; everyone else the decoded-instruction cache.
+	const cached = cpu.level >= 2 and not cpu.traceEnabled and rawget(cpu, "executeStep") == nil
+	if cached and not cpu.fastRun then
+		cpu:enableFast()
+	end
+	const fastRun = if cached then cpu.fastRun else nil
+	local fastActive = false
 	local function stepLoop()
 		while steps < budget and not self.exitCode do
 			devPhase += 1
@@ -1217,39 +1225,16 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				then
 					self:deliverInterrupt()
 				end
-				-- step() only wraps executeStep in tracing/paging support; skip the
-				-- extra call in the common unpaged, untraced case.
-				if not cpu.traceEnabled then
-					cpu:executeStep()
-					cpu.opActive = false
-					-- Burst: run on to just before the next device pass with only the
-					-- per-instruction checks that matter (IRQ, halt, exit, reset
-					-- vector). Each extra instruction is accounted exactly as a full
-					-- loop iteration would account it.
-					if self.booted and not self.atResetVector then
-						const master = if pic then pic.master else nil
-						while devPhase + 1 < DEVICE_BATCH and steps + 2 <= budget do
-							if
-								cpu.halted
-								or self.exitCode
-								or (cpu.ip == 0xFFF0 and cpu.cs == 0xF000)
-							then
-								break
-							end
-							steps += 1
-							devPhase += 1
-							if
-								master
-								and master.irr ~= 0
-								and band(cpu.flags, 0x200) ~= 0
-								and cpu.irqDelay == 0
-							then
-								self:deliverInterrupt()
-							end
-							cpu:executeStep()
-							cpu.opActive = false
-						end
-					end
+				if fastRun then
+					-- Run to the next device pass (or to the first instruction that
+					-- needs this loop: HLT, an unmasked interrupt, exit, reset
+					-- vector). The extra instructions are accounted exactly as full
+					-- loop iterations would account them.
+					fastActive = true
+					const ran = fastRun(math.min(DEVICE_BATCH - devPhase, budget - steps), self)
+					fastActive = false
+					steps += ran - 1
+					devPhase += ran - 1
 				else
 					cpu:step()
 				end
@@ -1259,13 +1244,10 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			-- vector without asserting IDE SRST. Reset the channels so a stale
 			-- OAKCDROM probe error cannot hide the HDD from the next boot's
 			-- SeaBIOS drive scan.
-			if devPhase == 0 then
-				-- Only just serviced: INT 19h is rare, so sample it per device pass.
-				const int19 = cpu.intCounts[0x19] or 0
-				if int19 > self.int19Count then
-					self.int19Count = int19
-					resetIdeChannels(self)
-				end
+			const int19 = cpu.intCounts[0x19] or 0
+			if int19 > self.int19Count then
+				self.int19Count = int19
+				resetIdeChannels(self)
 			end
 			const atResetVector = cpu.ip == 0xFFF0 and cpu.cs == 0xF000
 			if atResetVector or self.atResetVector then
@@ -1289,7 +1271,15 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			error(err, 0)
 		end
 		cpu.aborting = false
-		steps += 1
+		cpu.opActive = false
+		if fastActive then
+			fastActive = false
+			const ran = (cpu :: any).fastAbort()
+			steps += ran
+			devPhase += ran - 1
+		else
+			steps += 1
+		end
 		idle = 0
 	end
 	-- Flush steps still pending since the last device pass so the timers stay

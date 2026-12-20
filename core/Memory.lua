@@ -59,6 +59,9 @@ export type Memory = typeof(setmetatable(
 		a20: boolean,
 		protectStart: number?,
 		protectEnd: number?,
+		-- Told about every store to RAM that goes through this object, so the
+		-- CPU can drop decoded instructions (installed by core/Fast.lua).
+		codeHook: ((addr: number, size: number) -> ())?,
 		aperture: Aperture?,
 		rom: buffer?,
 		romBase: number,
@@ -329,6 +332,9 @@ function Memory:write8(addr: number, value: number)
 		and ((addr < APERTURE_START and addr < self.size) or (addr >= ONE_MIB and addr < self.size))
 	then
 		buffer.writeu8(self.buf, addr, band(value, 0xFF))
+		if self.codeHook then
+			self.codeHook(addr, 1)
+		end
 		return
 	end
 	if self:isProtected(addr) then
@@ -339,6 +345,9 @@ function Memory:write8(addr: number, value: number)
 	end
 	if self:isRam(addr, 1) then
 		buffer.writeu8(self.buf, addr, band(value, 0xFF))
+		if self.codeHook then
+			self.codeHook(addr, 1)
+		end
 		return
 	end
 	if addr >= APERTURE_START and addr <= APERTURE_END and self.aperture then
@@ -352,6 +361,9 @@ function Memory:write8(addr: number, value: number)
 	-- No ROM installed: keep the hypervisor stub window writable.
 	if not self.rom and addr >= Memory.ROM_BASE and addr <= 0xFFFFF and addr < self.size then
 		buffer.writeu8(self.buf, addr, band(value, 0xFF))
+		if self.codeHook then
+			self.codeHook(addr, 1)
+		end
 	end
 	-- ROM, option ROM and open bus are read-only.
 end
@@ -367,6 +379,9 @@ function Memory:write16(addr: number, value: number)
 		and ((last < APERTURE_START and last < self.size) or (addr >= ONE_MIB and last < self.size))
 	then
 		buffer.writeu16(self.buf, addr, band(value, 0xFFFF))
+		if self.codeHook then
+			self.codeHook(addr, 2)
+		end
 		return
 	end
 	if self:isProtected(addr) then
@@ -379,6 +394,9 @@ function Memory:write16(addr: number, value: number)
 	end
 	if self:isRam(addr, 2) then
 		buffer.writeu16(self.buf, addr, band(value, 0xFFFF))
+		if self.codeHook then
+			self.codeHook(addr, 2)
+		end
 		return
 	end
 	if addr >= APERTURE_START and addr + 1 <= APERTURE_END and self.aperture then
@@ -404,6 +422,9 @@ function Memory:write32(addr: number, value: number)
 		and ((last < APERTURE_START and last < self.size) or (addr >= ONE_MIB and last < self.size))
 	then
 		buffer.writeu32(self.buf, addr, band(value, 0xFFFFFFFF))
+		if self.codeHook then
+			self.codeHook(addr, 4)
+		end
 		return
 	end
 	if self:isProtected(addr) then
@@ -417,6 +438,9 @@ function Memory:write32(addr: number, value: number)
 	end
 	if self:isRam(addr, 4) then
 		buffer.writeu32(self.buf, addr, band(value, 0xFFFFFFFF))
+		if self.codeHook then
+			self.codeHook(addr, 4)
+		end
 		return
 	end
 	self:write16(addr, band(value, 0xFFFF))
@@ -430,6 +454,9 @@ function Memory:copyFrom(addr: number, src: buffer)
 	addr = self:translate(addr)
 	if self:isRam(addr, length) and not self:isProtected(addr) then
 		buffer.copy(self.buf, addr, src, 0, length)
+		if self.codeHook and length > 0 then
+			self.codeHook(addr, length)
+		end
 		return
 	end
 	for index = 0, length - 1 do

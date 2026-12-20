@@ -1,9 +1,13 @@
 --!native
 --!strict
 -- Cpu.lua -- 8086/286/386/486 integer core (bit32 only, no native bitwise ops).
--- r[1..8] = AX CX DX BX SP BP SI DI; SP is r[5]; 8-bit reg i<4 low / i>=4 high.
--- rHi[1..8] holds bits 16-31 on the 386/486 path. EIP is kept in `ip` as a full
--- 32-bit value; 16-bit code masks it to 64 KiB on every fetch.
+-- `regs` holds EAX ECX EDX EBX ESP EBP ESI EDI as little-endian dwords, so AX/AL/AH
+-- are narrower reads of the same slot (8-bit reg i<4 low / i>=4 high). `r[1..8]`
+-- and `rHi[1..8]` are views of the low and high words for tools, tests and
+-- checkpoints. EIP is kept in `ip` as a full 32-bit value; 16-bit code masks it
+-- to 64 KiB on every fetch.
+
+const Fast = require("./Fast")
 
 const band, bor, bxor, bnot, lshift, rshift =
 	bit32.band, bit32.bor, bit32.bxor, bit32.bnot, bit32.lshift, bit32.rshift
@@ -109,6 +113,7 @@ export type Cpu = {
 	flagMask: number,
 	r: { number },
 	rHi: { number },
+	regs: buffer,
 	es: number,
 	cs: number,
 	ss: number,
@@ -122,6 +127,7 @@ export type Cpu = {
 	segAccess: { [string]: number },
 	segFlags: { [string]: number },
 	segSel: { [string]: number },
+	segGen: number,
 	ip: number,
 	flags: number,
 	cr0: number,
@@ -133,6 +139,10 @@ export type Cpu = {
 	-- page-table frames so stores into them can invalidate what maps through.
 	tlb: { [number]: number }?,
 	tlbEpoch: number,
+	tlbGen: number,
+	fastRun: ((limit: number, machine: any) -> number)?,
+	fastAbort: (() -> number)?,
+	fastStats: (() -> { [string]: number })?,
 	pfTrack: { [number]: number },
 	pfCount: number,
 	baseOperand32: boolean,
@@ -149,7 +159,6 @@ export type Cpu = {
 	-- is built.
 	opIP: number,
 	opSP: number,
-	opSPHi: number,
 	opActive: boolean,
 	opCS: number,
 	faultIP: number?,
@@ -292,6 +301,7 @@ export type Cpu = {
 	pmInterrupt: (self: Cpu, n: number, errorCode: number?, software: boolean?) -> (),
 	executeStep: (self: Cpu) -> number,
 	step: (self: Cpu) -> number,
+	enableFast: (self: Cpu) -> (),
 	traceDump: (self: Cpu, count: number) -> { string },
 	dump: (self: Cpu) -> { [string]: number },
 }
@@ -338,6 +348,26 @@ Cpu.__index = Cpu
 -- through the metatable (assigned at the end of the module).
 local C_wr32: any, C_setbits: any, C_read16: any, C_modrm: any, C_loadSeg: any, C_linear: any, C_wr: any, C_rr32: any, C_rb: any, C_fetch8: any, C_rr: any, C_write16: any, C_wb: any, C_getF: any, C_read32: any, C_pop16: any, C_fetch16: any, C_write32: any, C_pop32: any, C_rrw: any, C_readRM16: any, C_read8: any, C_readRM8: any, C_pushValue: any, C_getSP: any, C_fetch32: any, C_setSP: any, C_ipMask: any, C_wrw: any, C_write8: any, C_push16: any, C_isProtected: any, C_isV86: any, C_writeRM8: any, C_readRM32: any, C_readRM: any, C_writeRM16: any, C_push32: any, C_stack32: any, C_popValue: any, C_writeRM: any, C_baseOf: any, C_translatePage: any, C_writeRM32: any, C_setSZP: any, C_cpl: any, C_pageFault: any
 
+-- Eight dwords plus one slot that always reads 0 (Fast's "no register").
+const REGS_SIZE = 36
+
+-- A table-like view of every other word of `regs`. The table itself stays empty,
+-- so checkpoints store `regs`, and older ones that list r[i] still restore.
+local function wordView(regs: buffer, offset: number): any
+	return setmetatable({}, {
+		__index = function(_, i: any)
+			return if type(i) == "number"
+					and i >= 1
+					and i <= 8
+				then buffer.readu16(regs, i * 4 - 4 + offset)
+				else nil
+		end,
+		__newindex = function(_, i: number, v: number)
+			buffer.writeu16(regs, i * 4 - 4 + offset, v)
+		end,
+	})
+end
+
 function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	local self = setmetatable({}, Cpu) :: any
 	self.mem = mem
@@ -352,14 +382,16 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	self.level = cpuLevelValue(self.config.cpuLevel)
 	self.fixedFlags = if self.level >= CPU_286 then FIXEDFLAGS_286 else FIXEDFLAGS
 	self.flagMask = if self.level >= CPU_386 then FLAGMASK_386 else FLAGMASK
-	self.r = { 0, 0, 0, 0, 0, 0, 0, 0 }
-	self.rHi = { 0, 0, 0, 0, 0, 0, 0, 0 }
+	self.regs = buffer.create(REGS_SIZE)
+	self.r = wordView(self.regs, 0)
+	self.rHi = wordView(self.regs, 2)
 	self.es, self.cs, self.ss, self.ds = 0, 0, 0, 0
 	self.fs, self.gs = 0, 0
 	self.segBase = { es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0 }
 	self.segLimit = { es = 0xFFFF, cs = 0xFFFF, ss = 0xFFFF, ds = 0xFFFF, fs = 0xFFFF, gs = 0xFFFF }
 	self.segAccess = { es = 0x93, cs = 0x9B, ss = 0x93, ds = 0x93, fs = 0x93, gs = 0x93 }
 	self.segFlags = { es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0 }
+	self.segGen = 0 -- counts segment cache loads
 	self.segSel = { es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0 }
 	self.ip = 0
 	self.flags = bor(self.fixedFlags, IFF)
@@ -406,6 +438,7 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	self.cr3 = 0
 	self.tlb = nil
 	self.tlbEpoch = 1
+	self.tlbGen = 0 -- counts single-page invalidations and newly tracked tables
 	self.pfTrack = {}
 	self.pfCount = 0
 	self.pageFaults = 0
@@ -416,7 +449,6 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	self.descCache = {}
 	self.opIP = 0
 	self.opSP = 0
-	self.opSPHi = 0
 	self.opActive = false
 	self.opCS = 0
 	self.faultIP = nil
@@ -515,8 +547,7 @@ end
 -- IRQ delivery between instructions leaves opSP stale.
 local function rewindStackForFault(self: any)
 	if self.opActive then
-		self.r[5] = self.opSP
-		self.rHi[5] = self.opSPHi
+		buffer.writeu32(self.regs, 16, self.opSP)
 	end
 end
 
@@ -595,6 +626,7 @@ function Cpu.flushTlbPage(self: Cpu, addr: number)
 	if tlb then
 		tlb[band(rshift(addr, 12), 0xFFFFF)] = 0
 	end
+	self.tlbGen += 1
 end
 
 -- Remember which physical frames back page directories and page tables so
@@ -608,6 +640,7 @@ function Cpu.trackPageFrame(self: Cpu, frame: number, kind: number)
 	if old == nil then
 		self.pfTrack[frame] = kind
 		self.pfCount += 1
+		self.tlbGen += 1 -- stores to it may no longer bypass the tracking
 	elseif band(old, kind) == 0 then
 		self.pfTrack[frame] = bor(old, kind)
 	end
@@ -625,6 +658,7 @@ function Cpu.invalidatePageTableWrite(self: Cpu, addr: number)
 	if kind == nil or self.tlb == nil then
 		return
 	end
+	self.tlbGen += 1
 	local slot = rshift(addr - frame, 2)
 	const slotEnd = rshift(addr + 3 - frame, 2)
 	while slot <= slotEnd and slot < 1024 do
@@ -866,6 +900,9 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 		and rawget(mem, "write8") == nil
 	then
 		buffer.writeu8(mem.buf, phys, band(value, 0xFF))
+		if mem.codeHook then
+			(mem.codeHook :: any)(phys, 1)
+		end
 	else
 		mem:write8(phys, value)
 	end
@@ -899,6 +936,9 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 		and rawget(mem, "write16") == nil
 	then
 		buffer.writeu16(mem.buf, phys, band(value, 0xFFFF))
+		if mem.codeHook then
+			(mem.codeHook :: any)(phys, 2)
+		end
 	else
 		mem:write16(phys, value)
 	end
@@ -932,6 +972,9 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 		and rawget(mem, "write32") == nil
 	then
 		buffer.writeu32(mem.buf, phys, band(value, 0xFFFFFFFF))
+		if mem.codeHook then
+			(mem.codeHook :: any)(phys, 4)
+		end
 	else
 		mem:write32(phys, value)
 	end
@@ -982,6 +1025,7 @@ local function cacheReal(self: any, reg: string, selector: number)
 	self.segAccess[reg] = if reg == "cs" then 0x9B else 0x93
 	self.segFlags[reg] = 0
 	self.segSel[reg] = selector
+	self.segGen += 1
 end
 
 function Cpu.reset(self: Cpu)
@@ -1006,6 +1050,7 @@ function Cpu.reset(self: Cpu)
 	self.cr3 = 0
 	self.tlb = nil
 	self.tlbEpoch = 1
+	self.tlbGen += 1
 	self.pfTrack = {}
 	self.pfCount = 0
 	self.cr = { 0, 0, 0, 0 }
@@ -1016,7 +1061,6 @@ function Cpu.reset(self: Cpu)
 	self.faultCS = nil
 	self.opIP = 0
 	self.opSP = 0
-	self.opSPHi = 0
 	self.opActive = false
 	self.opCS = 0
 	self.tsc = 0
@@ -1175,14 +1219,15 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 		self.segAccess[reg] = 0
 		self.segFlags[reg] = 0
 		self.segSel[reg] = selector
+		self.segGen += 1
 		return true
 	end
 	const desc = loadDescriptor(self, selector)
 	if desc and band(desc.access, 0x80) == 0 and band(desc.access, 0x1F) ~= 0 then
 		-- Present bit clear on a real descriptor: #NP (#SS for SS), restartable.
 		-- DOS extenders lazily populate LDT slots from their handlers.
-		self.r[5] = self.opSP -- POP Sreg already advanced SP; restart needs it undone
-		self.rHi[5] = self.opSPHi
+		-- POP Sreg already advanced SP; restart needs it undone
+		buffer.writeu32(self.regs, 16, self.opSP)
 		self:fault(if reg == "ss" then 12 else 11, band(selector, 0xFFFC))
 		return false -- faulted: callers must not touch SP/IP after this
 	end
@@ -1198,8 +1243,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 				)
 			)
 		end
-		self.r[5] = self.opSP
-		self.rHi[5] = self.opSPHi
+		buffer.writeu32(self.regs, 16, self.opSP)
 		self.inSegFault = true
 		const ok = pcall(function()
 			self:fault(if reg == "ss" then 12 else 13, band(selector, 0xFFFC))
@@ -1232,6 +1276,7 @@ function Cpu.loadSeg(self: Cpu, reg: string, selector: number): boolean
 	self.segAccess[reg] = desc.access
 	self.segFlags[reg] = desc.flags
 	self.segSel[reg] = selector
+	self.segGen += 1
 	return true
 end
 
@@ -1887,41 +1932,33 @@ function Cpu.linear(self: Cpu, reg: string, off: number, size: number): number
 end
 
 function Cpu.rb(self: Cpu, i: number): number
-	if i < 4 then
-		return band(self.r[i + 1], 0xFF)
-	end
-	return band(rshift(self.r[i - 3], 8), 0xFF)
+	return buffer.readu8(self.regs, if i < 4 then i * 4 else i * 4 - 15)
 end
 
 function Cpu.wb(self: Cpu, i: number, v: number)
-	v = band(v, 0xFF)
-	if i < 4 then
-		self.r[i + 1] = bor(band(self.r[i + 1], 0xFF00), v)
-	else
-		self.r[i - 3] = bor(band(self.r[i - 3], 0x00FF), lshift(v, 8))
-	end
+	buffer.writeu8(self.regs, if i < 4 then i * 4 else i * 4 - 15, v)
 end
 
 function Cpu.rr(self: Cpu, i: number): number
-	return self.r[i + 1]
+	return buffer.readu16(self.regs, i * 4)
 end
 
 function Cpu.wr(self: Cpu, i: number, v: number)
-	self.r[i + 1] = band(v, 0xFFFF)
 	-- On 386+, a 16-bit register write leaves the upper 16 bits intact.
 	-- The 8086/286 have no upper half, so keep it zero there.
 	if self.level < CPU_386 then
-		self.rHi[i + 1] = 0
+		buffer.writeu32(self.regs, i * 4, band(v, 0xFFFF))
+	else
+		buffer.writeu16(self.regs, i * 4, v)
 	end
 end
 
 function Cpu.rr32(self: Cpu, i: number): number
-	return bor(self.r[i + 1], lshift(self.rHi[i + 1], 16))
+	return buffer.readu32(self.regs, i * 4)
 end
 
 function Cpu.wr32(self: Cpu, i: number, v: number)
-	self.r[i + 1] = band(v, 0xFFFF)
-	self.rHi[i + 1] = band(rshift(v, 16), 0xFFFF)
+	buffer.writeu32(self.regs, i * 4, v)
 end
 
 -- Paged code fetch through a one-page cache. Returns the physical address of
@@ -2012,7 +2049,9 @@ local function fillFetchWindow(self: Cpu, ip: number): boolean
 	const pageStart = phys - off
 	if
 		not (
-			pageStart + 0xFFF < 0xA0000 or (pageStart >= 0x100000 and pageStart + 0xFFF < mem.size)
+			pageStart + 0xFFF < 0xA0000
+			or (pageStart >= 0x100000 and pageStart + 0xFFF < mem.size)
+			or (pageStart >= 0xC0000 and mem:isRam(pageStart, 0x1000))
 		)
 	then
 		return false
@@ -2139,14 +2178,14 @@ function Cpu.fetch32(self: Cpu): number
 end
 
 function Cpu.getSP(self: Cpu): number
-	return if C_stack32(self) then C_rr32(self, 4) else self.r[5]
+	return if C_stack32(self) then C_rr32(self, 4) else C_rr(self, 4)
 end
 
 function Cpu.setSP(self: Cpu, value: number)
 	if C_stack32(self) then
 		C_wr32(self, 4, value)
 	else
-		self.r[5] = band(value, 0xFFFF)
+		buffer.writeu16(self.regs, 16, value)
 	end
 end
 
@@ -2187,8 +2226,8 @@ function Cpu.push16(self: Cpu, v: number)
 	-- translation and paging wrappers. The selector check keeps ensureSeg's
 	-- lazy real-mode reload semantics for directly assigned SS.
 	if band(self.cr0, CR0_PE) == 0 and self.segSel.ss == self.ss then
-		const sp = band(self.r[5] - 2, 0xFFFF)
-		self.r[5] = sp
+		const sp = band(buffer.readu16(self.regs, 16) - 2, 0xFFFF)
+		buffer.writeu16(self.regs, 16, sp)
 		self.mem:write16(self.segBase.ss + sp, v)
 		return
 	end
@@ -2197,9 +2236,9 @@ end
 
 function Cpu.pop16(self: Cpu): number
 	if band(self.cr0, CR0_PE) == 0 and self.segSel.ss == self.ss then
-		const sp = self.r[5]
+		const sp = buffer.readu16(self.regs, 16)
 		const value = self.mem:read16(self.segBase.ss + sp)
-		self.r[5] = band(sp + 2, 0xFFFF)
+		buffer.writeu16(self.regs, 16, band(sp + 2, 0xFFFF))
 		return value
 	end
 	return C_popValue(self, 2)
@@ -2307,23 +2346,23 @@ function Cpu.modrm(self: Cpu): ModRM
 		if mod == 0 and rm == 6 then
 			off, segReg = C_fetch16(self), "ds"
 		else
-			const r = self.r
+			const r = self.regs
 			if rm == 0 then
-				off, segReg = r[4] + r[7], "ds"
+				off, segReg = buffer.readu16(r, 12) + buffer.readu16(r, 24), "ds"
 			elseif rm == 1 then
-				off, segReg = r[4] + r[8], "ds"
+				off, segReg = buffer.readu16(r, 12) + buffer.readu16(r, 28), "ds"
 			elseif rm == 2 then
-				off, segReg = r[6] + r[7], "ss"
+				off, segReg = buffer.readu16(r, 20) + buffer.readu16(r, 24), "ss"
 			elseif rm == 3 then
-				off, segReg = r[6] + r[8], "ss"
+				off, segReg = buffer.readu16(r, 20) + buffer.readu16(r, 28), "ss"
 			elseif rm == 4 then
-				off, segReg = r[7], "ds"
+				off, segReg = buffer.readu16(r, 24), "ds"
 			elseif rm == 5 then
-				off, segReg = r[8], "ds"
+				off, segReg = buffer.readu16(r, 28), "ds"
 			elseif rm == 6 then
-				off, segReg = r[6], "ss"
+				off, segReg = buffer.readu16(r, 20), "ss"
 			else
-				off, segReg = r[4], "ds"
+				off, segReg = buffer.readu16(r, 12), "ds"
 			end
 			if mod == 1 then
 				off += sign8(C_fetch8(self))
@@ -2392,10 +2431,7 @@ end
 -- 0x66 prefix and the CPU is a 386+).
 function Cpu.readRM(self: Cpu, e: ModRM): number
 	if e.mod == 3 then
-		if self.operand32 then
-			return bor(self.r[e.rm + 1], lshift(self.rHi[e.rm + 1], 16))
-		end
-		return self.r[e.rm + 1]
+		return C_rrw(self, e.rm)
 	end
 	const addr = C_linear(self, e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
 	if self.operand32 then
@@ -2406,15 +2442,7 @@ end
 
 function Cpu.writeRM(self: Cpu, e: ModRM, v: number)
 	if e.mod == 3 then
-		if self.operand32 then
-			self.r[e.rm + 1] = band(v, 0xFFFF)
-			self.rHi[e.rm + 1] = band(rshift(v, 16), 0xFFFF)
-		else
-			self.r[e.rm + 1] = band(v, 0xFFFF)
-			if self.level < CPU_386 then
-				self.rHi[e.rm + 1] = 0
-			end
-		end
+		C_wrw(self, e.rm, v)
 		return
 	end
 	const addr = C_linear(self, e.seg :: string, e.off :: number, if self.operand32 then 4 else 2)
@@ -2427,21 +2455,16 @@ end
 
 function Cpu.rrw(self: Cpu, i: number): number
 	if self.operand32 then
-		return bor(self.r[i + 1], lshift(self.rHi[i + 1], 16))
+		return buffer.readu32(self.regs, i * 4)
 	end
-	return self.r[i + 1]
+	return buffer.readu16(self.regs, i * 4)
 end
 
 function Cpu.wrw(self: Cpu, i: number, v: number)
 	if self.operand32 then
-		self.r[i + 1] = band(v, 0xFFFF)
-		self.rHi[i + 1] = band(rshift(v, 16), 0xFFFF)
+		buffer.writeu32(self.regs, i * 4, v)
 	else
-		self.r[i + 1] = band(v, 0xFFFF)
-		-- On 386+, a 16-bit register write leaves the upper 16 bits intact.
-		if self.level < CPU_386 then
-			self.rHi[i + 1] = 0
-		end
+		C_wr(self, i, v)
 	end
 end
 
@@ -3356,8 +3379,10 @@ end
 -- ring-0 code limit to FF000FFF and relies on that fault to catch calls into
 -- its FF00xxxx callback stubs.
 local function checkNearTarget(cpu: any, target: number)
-	if target > cpu.segLimit.cs and band(cpu.cr0, CR0_PE) ~= 0 then
-		C_linear(cpu, "cs", target, 1)
+	if target > cpu.segLimit.cs then
+		C_linear(cpu, "cs", target, 1) -- faults in protected mode
+		cpu:fault(13, 0)
+		error(ABORT_INSTRUCTION, 0)
 	end
 end
 
@@ -4298,7 +4323,8 @@ local function enter(cpu: any)
 end
 local function leave(cpu: any)
 	const width = if cpu.operand32 then 4 else 2
-	C_setSP(cpu, C_rrw(cpu, 5))
+	-- The stack size, not the operand size, picks ESP<-EBP or SP<-BP.
+	C_setSP(cpu, if C_stack32(cpu) then C_rr32(cpu, 5) else C_rr(cpu, 5))
 	C_wrw(cpu, 5, C_popValue(cpu, width))
 end
 local function jccShort(cpu: any, index: number)
@@ -5413,10 +5439,7 @@ function Cpu.executeStep(self: Cpu): number
 	-- Nothing an instruction does can remap its own code page before its last
 	-- operand byte is fetched, so the fetch window is validated once here.
 	self.fwOk = fetchWindowValid(self, self.ip, self.ip)
-	self.opSP = self.r[5]
-	-- Bits 16-31 too: a multi-push that crosses a 64K line before faulting
-	-- must restart with all of ESP.
-	self.opSPHi = self.rHi[5]
+	self.opSP = buffer.readu32(self.regs, 16)
 	self.opActive = true
 	self.faultIP = nil
 	self.faultCS = nil
@@ -5517,6 +5540,15 @@ function Cpu.step(self: Cpu): number
 		error(result, 0)
 	end
 	return result :: number
+end
+
+-- Build the decoded-instruction runner (see Fast.lua). Kept as plain functions so
+-- checkpoints skip it. The machine loop calls this once, on a 386 or later.
+function Cpu.enableFast(self: Cpu)
+	const fast = Fast.new(self, PARITY, doShift, fillFetchWindow)
+	self.fastRun = fast.run
+	self.fastAbort = fast.abort
+	self.fastStats = fast.stats
 end
 
 function Cpu.traceDump(self: Cpu, count: number): { string }

@@ -399,9 +399,9 @@ function Snapshot.apply(target: any, data: string): any
 			pos += 2
 			local t = target
 			for _ = 1, count do
-				local key
-				key, pos = decodeValue(data, pos)
-				t = t[key]
+				local step
+				step, pos = decodeValue(data, pos)
+				t = t[step]
 			end
 			parent[key] = t
 		else

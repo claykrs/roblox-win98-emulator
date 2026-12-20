@@ -1,0 +1,2460 @@
+--!native
+--!optimize 2
+--!strict
+-- Fast.lua -- decoded-instruction cache for the 386/486 core.
+--
+-- Cpu.executeStep decodes every instruction from scratch. Guests run the same
+-- code over and over, so this module decodes an instruction once into a closure
+-- that has its registers, displacement and immediate bound as upvalues, and
+-- keeps the closures per physical code page. Anything it does not know (system
+-- instructions, far transfers, x87) is executed by Cpu.executeStep, so the two
+-- always agree:
+--
+--   * Registers live in one buffer (`cpu.regs`), shared with Cpu.
+--   * Flags are lazy: the last ALU operation is remembered (lk, la, lb, lraw,
+--     lm) and only turned into cpu.flags when something outside this module
+--     can look (a slow instruction, a fault, the end of a run).
+--   * Data accesses go through a 1024-entry read and write TLB per privilege
+--     level whose hits are plain RAM. Everything else (faults, MMIO, page
+--     tables, pages holding decoded code) takes Cpu.read*/write*.
+--   * A store into a decoded instruction drops it: cached pages never enter the
+--     write TLB, and Cpu and Memory report every other store via mem.codeHook.
+--
+-- One step is one instruction, exactly as with executeStep, so device timing
+-- and checkpoints do not depend on which path ran. All state is in upvalues,
+-- which keeps it out of checkpoints.
+
+const band, bor, bxor, bnot, lshift, rshift =
+	bit32.band, bit32.bor, bit32.bxor, bit32.bnot, bit32.lshift, bit32.rshift
+const r8, r16, r32 = buffer.readu8, buffer.readu16, buffer.readu32
+const w8, w16, w32 = buffer.writeu8, buffer.writeu16, buffer.writeu32
+const rf64, wf64 = buffer.readf64, buffer.writef64
+
+const M32 = 0xFFFFFFFF
+const SEG_NAMES = { "es", "cs", "ss", "ds", "fs", "gs" }
+-- Segment ids are byte offsets of 24-byte records: base, lowest and highest
+-- valid offset.
+const SEG_SS, SEG_DS = 48, 72
+const SEG_OF_PREFIX: { [number]: number } =
+	{ [0x26] = 0, [0x2E] = 24, [0x36] = 48, [0x3E] = 72, [0x64] = 96, [0x65] = 120 }
+const NO_REG = 32 -- byte offset of an always-zero register slot
+const SP_OFF = 16
+const STATUS_FLAGS = 0x8D5 -- CF PF AF ZF SF OF
+const MAX_CACHED = 150000 -- decoded instructions before the cache starts over
+
+-- 16-bit ModRM forms: base register, index register, default segment
+const EA16 = {
+	{ 12, 24, SEG_DS },
+	{ 12, 28, SEG_DS },
+	{ 20, 24, SEG_SS },
+	{ 20, 28, SEG_SS },
+	{ NO_REG, 24, SEG_DS },
+	{ NO_REG, 28, SEG_DS },
+	{ 20, NO_REG, SEG_SS },
+	{ 12, NO_REG, SEG_DS },
+}
+
+type Op = () -> ()
+type Page = { map: buffer, ops: { [number]: Op }, count: number }
+type Shift = (cpu: any, op: number, v: number, cnt: number, w: any) -> number
+
+export type Fast = {
+	run: (limit: number, owner: any) -> number,
+	abort: () -> number,
+	stats: () -> { [string]: number },
+}
+
+const Fast = {}
+
+-- `parity` maps a byte to the PF bit, `doShift` is the interpreter's shifter and
+-- `fillWindow` validates CS:ip and leaves fwLo/fwHi/fwDelta/fwMask on the CPU.
+function Fast.new(
+	cpu: any,
+	parity: { [number]: number },
+	doShift: Shift,
+	fillWindow: (cpu: any, ip: number) -> boolean
+): Fast
+	const mem = cpu.mem
+	const MEM: buffer = mem.buf
+	const R: buffer = cpu.regs
+	const S = buffer.create(144)
+
+	-- Data TLBs: 1024 entries of { linear page, physical page base }.
+	const rtU, rtS = buffer.create(8192), buffer.create(8192)
+	const wtU, wtS = buffer.create(8192), buffer.create(8192)
+	local RT, WT = rtS, wtS
+
+	-- Lazy flags. lk: 0 none (cpu.flags is current), 1 ADD/ADC, 2 SUB/CMP,
+	-- 3 logic, 4 INC, 5 DEC, 6 SBB. lraw is the unmasked result, lm the mask.
+	local lk, la, lb, lraw, lm = 0, 0, 0, 0, M32
+
+	local ip = 0
+	local n = 0
+	local lim = 0
+	local retired = 0 -- instructions already added to cpu.tsc this run
+	local owner: any = nil
+
+	-- Current code window: instruction pointers lo..hi sit at offset
+	-- ip + delta of their page and at physical address ip + physDelta.
+	local map = buffer.create(8192)
+	local ops: { [number]: Op } = {}
+	local page: Page = { map = map, ops = ops, count = 0 }
+	local lo, hi, delta, physDelta = 1, 0, 0, 0
+	local ipMask = 0xFFFF
+	local csLimit = M32
+	local sp32 = false
+	local D32 = false
+
+	local pages: { [number]: Page } = {} -- key: physical page * 2 + CS.D
+	local frames: { [number]: boolean } = {} -- physical pages with an entry
+	local cached = 0
+	local flushes = 0
+	local slowSteps = 0
+
+	local seenCr0, seenEpoch, seenGen, seenSeg = -1, -1, -1, -1
+	local seenA20 = false
+
+	----------------------------------------------------------------- flags
+	local function syncFlags()
+		const k = lk
+		const m = lm
+		const res = band(lraw, m)
+		const sign = rshift(m, 1) + 1
+		local f = cpu.flags
+		lk = 0
+		if k == 4 or k == 5 then
+			f = band(f, bnot(0x8D4)) -- INC/DEC keep CF
+		else
+			f = band(f, bnot(STATUS_FLAGS))
+			if k == 1 then
+				if lraw > m then
+					f += 1
+				end
+			elseif k ~= 3 and lraw < 0 then
+				f += 1
+			end
+		end
+		if k ~= 3 then
+			local v = bxor(la, lb)
+			if k == 1 or k == 4 then
+				v = bnot(v)
+			end
+			if band(v, bxor(la, res), sign) ~= 0 then
+				f += 0x800
+			end
+		end
+		if band(bxor(la, lb, res), 16) ~= 0 then
+			f += 16
+		end
+		if res == 0 then
+			f += 64
+		elseif res >= sign then
+			f += 128
+		end
+		cpu.flags = f + parity[band(res, 0xFF)]
+	end
+
+	local function getCF(): boolean
+		const k = lk
+		if k == 0 or k == 4 or k == 5 then
+			return band(cpu.flags, 1) ~= 0
+		elseif k == 1 then
+			return lraw > lm
+		elseif k == 3 then
+			return false
+		end
+		return lraw < 0
+	end
+
+	local function getZF(): boolean
+		if lk == 0 then
+			return band(cpu.flags, 64) ~= 0
+		end
+		return band(lraw, lm) == 0
+	end
+
+	-- INC/DEC leave CF alone, so it has to be settled before they replace the
+	-- remembered operation.
+	local function settleCF()
+		if lk ~= 4 and lk ~= 5 and lk ~= 0 then
+			const c = getCF()
+			cpu.flags = band(cpu.flags, 0xFFFFFFFE) + (if c then 1 else 0)
+		end
+	end
+
+	-- Condition codes 0-15 (O B Z BE S P L LE and their negations).
+	local function cond(cc: number): boolean
+		const base = rshift(cc, 1)
+		local v
+		if base == 2 then
+			v = getZF()
+		elseif base == 1 then
+			v = getCF()
+		elseif base == 3 then
+			v = getCF() or getZF()
+		elseif lk == 2 and base >= 6 then
+			const sign = rshift(lm, 1) + 1
+			const a, b = bxor(la, sign), bxor(lb, sign)
+			v = if base == 6 then a < b else a <= b
+		elseif lk ~= 0 and base == 4 then
+			v = band(lraw, lm) > rshift(lm, 1)
+		else
+			if lk ~= 0 then
+				syncFlags()
+			end
+			const f = cpu.flags
+			if base == 0 then
+				v = band(f, 0x800) ~= 0
+			elseif base == 4 then
+				v = band(f, 0x80) ~= 0
+			elseif base == 5 then
+				v = band(f, 4) ~= 0
+			else
+				v = (band(f, 0x80) ~= 0) ~= (band(f, 0x800) ~= 0)
+				if base == 7 and not v then
+					v = band(f, 64) ~= 0
+				end
+			end
+		end
+		return v ~= (band(cc, 1) ~= 0)
+	end
+
+	-- op: 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP
+	local function alu(op: number, a: number, b: number, m: number): number
+		local raw, k
+		if op == 5 or op == 7 then
+			raw, k = a - b, 2
+		elseif op == 0 then
+			raw, k = a + b, 1
+		elseif op == 4 then
+			raw, k = band(a, b), 3
+		elseif op == 6 then
+			raw, k = bxor(a, b), 3
+		elseif op == 1 then
+			raw, k = bor(a, b), 3
+		elseif op == 2 then
+			raw, k = a + b + (if getCF() then 1 else 0), 1
+		else
+			raw, k = a - b - (if getCF() then 1 else 0), 6
+		end
+		lk, la, lb, lraw, lm = k, a, b, raw, m
+		return band(raw, m)
+	end
+
+	-------------------------------------------------------- translation caches
+	local function flushData()
+		buffer.fill(rtU, 0, 0xFF)
+		buffer.fill(rtS, 0, 0xFF)
+		buffer.fill(wtU, 0, 0xFF)
+		buffer.fill(wtS, 0, 0xFF)
+	end
+	flushData()
+
+	-- Make the CPU object current before code outside this module runs on
+	-- behalf of the instruction at `ip`.
+	local function settle()
+		if lk ~= 0 then
+			syncFlags()
+		end
+		cpu.ip = ip
+		cpu.opIP = ip
+		cpu.opCS = cpu.cs
+		cpu.opActive = false
+		cpu.aborting = false
+	end
+
+	-- Remember the translation Cpu.read*/write* just used for `lin`, if the
+	-- next access there may go straight to RAM.
+	local function remember(lin: number, write: boolean)
+		if mem.protectStart ~= nil then
+			return
+		end
+		lin = band(lin, M32)
+		local phys = lin
+		if band(cpu.cr0, 0x80000000) ~= 0 then
+			const entry = cpu.tlb[rshift(lin, 12)]
+			if entry == nil or entry == 0 or rshift(entry, 25) ~= cpu.tlbEpoch or not mem.a20 then
+				return
+			end
+			if band(entry, 0x800000) ~= 0 then
+				return -- 4 MiB pages stay on the slow path
+			end
+			if write and (band(entry, 1) == 0 or band(entry, 0x200000) == 0) then
+				return -- clean or read-only
+			end
+			phys = lshift(band(entry, 0x1FFFFE), 11)
+		elseif not mem.a20 then
+			phys = band(phys, 0xFFEFFFFF)
+		end
+		const base = band(phys, 0xFFFFF000)
+		if not (base < 0xA0000 or base >= 0x100000) or base + 0xFFF >= mem.size then
+			return
+		end
+		if write then
+			if cpu.pfTrack[base] ~= nil or frames[rshift(base, 12)] then
+				return
+			end
+			-- Debug tools patch these per instance and must see every store.
+			if
+				rawget(mem, "write8") ~= nil
+				or rawget(mem, "write16") ~= nil
+				or rawget(mem, "write32") ~= nil
+			then
+				return
+			end
+		elseif rawget(mem, "read8") ~= nil or rawget(mem, "read32") ~= nil then
+			return
+		end
+		const t = if write then WT else RT
+		const slot = band(rshift(lin, 9), 0x1FF8)
+		w32(t, slot, rshift(lin, 12))
+		w32(t, slot + 4, base)
+	end
+
+	-- A page walk or a store into a page table may have changed translations.
+	local function checkTlb()
+		if cpu.tlbGen ~= seenGen or cpu.tlbEpoch ~= seenEpoch then
+			seenGen = cpu.tlbGen
+			seenEpoch = cpu.tlbEpoch
+			flushData()
+			lo, hi = 1, 0
+		end
+	end
+
+	local loadSegs: () -> ()
+
+	local function rdSlow(seg: number, off: number, size: number): number
+		settle()
+		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
+		const v = if size == 4
+			then cpu:read32(lin)
+			elseif size == 2 then cpu:read16(lin)
+			else cpu:read8(lin)
+		if cpu.segGen ~= seenSeg then
+			loadSegs() -- Cpu.linear loaded a selector assigned by hand
+		end
+		checkTlb()
+		remember(lin, false)
+		return v
+	end
+
+	local function wrSlow(seg: number, off: number, v: number, size: number)
+		settle()
+		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
+		if size == 4 then
+			cpu:write32(lin, v)
+		elseif size == 2 then
+			cpu:write16(lin, v)
+		else
+			cpu:write8(lin, v)
+		end
+		if cpu.segGen ~= seenSeg then
+			loadSegs() -- Cpu.linear loaded a selector assigned by hand
+		end
+		checkTlb()
+		remember(lin, true)
+	end
+
+	local function rd8(seg: number, off: number): number
+		if off <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(RT, slot) == rshift(lin, 12) then
+				return r8(MEM, r32(RT, slot + 4) + band(lin, 0xFFF))
+			end
+		end
+		return rdSlow(seg, off, 1)
+	end
+	-- The tag is compared with the page of the last byte, so an access that
+	-- crosses into the next page never hits.
+	local function rd16(seg: number, off: number): number
+		if off + 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(RT, slot) == rshift(lin + 1, 12) then
+				return r16(MEM, r32(RT, slot + 4) + band(lin, 0xFFF))
+			end
+		end
+		return rdSlow(seg, off, 2)
+	end
+	local function rd32(seg: number, off: number): number
+		if off + 3 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(RT, slot) == rshift(lin + 3, 12) then
+				return r32(MEM, r32(RT, slot + 4) + band(lin, 0xFFF))
+			end
+		end
+		return rdSlow(seg, off, 4)
+	end
+	local function wr8(seg: number, off: number, v: number)
+		if off <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(WT, slot) == rshift(lin, 12) then
+				w8(MEM, r32(WT, slot + 4) + band(lin, 0xFFF), v)
+				return
+			end
+		end
+		wrSlow(seg, off, v, 1)
+	end
+	local function wr16(seg: number, off: number, v: number)
+		if off + 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(WT, slot) == rshift(lin + 1, 12) then
+				w16(MEM, r32(WT, slot + 4) + band(lin, 0xFFF), v)
+				return
+			end
+		end
+		wrSlow(seg, off, v, 2)
+	end
+	local function wr32(seg: number, off: number, v: number)
+		if off + 3 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+			const lin = rf64(S, seg) + off
+			const slot = band(rshift(lin, 9), 0x1FF8)
+			if r32(WT, slot) == rshift(lin + 3, 12) then
+				w32(MEM, r32(WT, slot + 4) + band(lin, 0xFFF), v)
+				return
+			end
+		end
+		wrSlow(seg, off, v, 4)
+	end
+
+	-- Stack. ESP is committed after the access, so a fault leaves it alone.
+	local function push32(v: number)
+		if sp32 then
+			const sp = band(r32(R, SP_OFF) - 4, M32)
+			wr32(SEG_SS, sp, v)
+			w32(R, SP_OFF, sp)
+		else
+			const sp = band(r16(R, SP_OFF) - 4, 0xFFFF)
+			wr32(SEG_SS, sp, v)
+			w16(R, SP_OFF, sp)
+		end
+	end
+	local function push16(v: number)
+		if sp32 then
+			const sp = band(r32(R, SP_OFF) - 2, M32)
+			wr16(SEG_SS, sp, v)
+			w32(R, SP_OFF, sp)
+		else
+			const sp = band(r16(R, SP_OFF) - 2, 0xFFFF)
+			wr16(SEG_SS, sp, v)
+			w16(R, SP_OFF, sp)
+		end
+	end
+	local function top32(): number
+		return rd32(SEG_SS, if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF))
+	end
+	local function top16(): number
+		return rd16(SEG_SS, if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF))
+	end
+	local function drop(bytes: number)
+		if sp32 then
+			w32(R, SP_OFF, band(r32(R, SP_OFF) + bytes, M32))
+		else
+			w16(R, SP_OFF, band(r16(R, SP_OFF) + bytes, 0xFFFF))
+		end
+	end
+
+	------------------------------------------------------- state from the CPU
+	function loadSegs()
+		seenSeg = cpu.segGen
+		const real = band(cpu.cr0, 1) == 0
+		for i, name in SEG_NAMES do
+			const at = (i - 1) * 24
+			wf64(S, at, cpu.segBase[name])
+			local low, high = 0, math.huge
+			if cpu.segSel[name] ~= cpu[name] then
+				-- Selector assigned by hand: Cpu.linear loads it on first use.
+				low, high = 1, 0
+			elseif not real then
+				high = cpu.segLimit[name]
+				if band(cpu.segAccess[name], 0x1C) == 0x14 then -- expand-down
+					low = high + 1
+					high = if band(cpu.segFlags[name], 0x40) ~= 0 then M32 else 0xFFFF
+				end
+			end
+			wf64(S, at + 8, low)
+			wf64(S, at + 16, high)
+		end
+		sp32 = not real and band(cpu.segFlags.ss, 0x40) ~= 0
+		csLimit = cpu.segLimit.cs
+		ipMask = if not real and band(cpu.segFlags.cs, 0x40) ~= 0 then M32 else 0xFFFF
+	end
+
+	-- Pick up whatever the CPU changed outside this module.
+	local function refresh()
+		ip = cpu.ip
+		const cr0 = cpu.cr0
+		if
+			cr0 ~= seenCr0
+			or cpu.tlbEpoch ~= seenEpoch
+			or cpu.tlbGen ~= seenGen
+			or mem.a20 ~= seenA20
+		then
+			if band(bxor(cr0, seenCr0), 1) ~= 0 then
+				seenSeg = -1
+			end
+			seenCr0 = cr0
+			seenEpoch = cpu.tlbEpoch
+			seenGen = cpu.tlbGen
+			seenA20 = mem.a20
+			flushData()
+			lo, hi = 1, 0
+		end
+		-- Real-mode far transfers only assign the selector; its base follows on
+		-- first use.
+		const sel = cpu.segSel
+		if
+			cpu.cs ~= sel.cs
+			or cpu.ds ~= sel.ds
+			or cpu.es ~= sel.es
+			or cpu.ss ~= sel.ss
+			or cpu.fs ~= sel.fs
+			or cpu.gs ~= sel.gs
+		then
+			seenSeg = -1
+		end
+		if cpu.segGen ~= seenSeg then
+			loadSegs()
+			lo, hi = 1, 0
+		end
+		if band(cr0, 1) ~= 0 and (band(cpu.cs, 3) == 3 or band(cpu.flags, 0x20000) ~= 0) then
+			RT, WT = rtU, wtU
+		else
+			RT, WT = rtS, wtS
+		end
+	end
+
+	-- Point the code window at the page holding `ip`. May raise the code fetch's
+	-- page fault.
+	local function seat(): boolean
+		lo, hi = 1, 0
+		if not fillWindow(cpu, ip) then
+			return false
+		end
+		physDelta = cpu.fwDelta
+		ipMask = cpu.fwMask
+		D32 = ipMask == M32
+		const frame = rshift(ip + physDelta, 12)
+		const key = frame * 2 + (if D32 then 1 else 0)
+		local p = pages[key]
+		if not p then
+			p = { map = buffer.create(8192), ops = {}, count = 0 }
+			pages[key] = p
+			if not frames[frame] then
+				frames[frame] = true
+				-- Stores to this page must be seen from now on.
+				buffer.fill(wtU, 0, 0xFF)
+				buffer.fill(wtS, 0, 0xFF)
+			end
+		end
+		page = p
+		map = p.map
+		ops = p.ops
+		delta = physDelta - frame * 4096
+		lo, hi = cpu.fwLo, cpu.fwHi
+		return true
+	end
+
+	-- A store reached physical [phys, phys+size): drop the instructions it may
+	-- have changed. One is at most 15 bytes, so only starts that close before
+	-- the store can cover it.
+	mem.codeHook = function(phys: number, size: number)
+		for frame = rshift(phys, 12), rshift(phys + size - 1, 12) do
+			if frames[frame] then
+				const first = math.max(phys - frame * 4096, 0)
+				const last = math.min(phys + size - 1 - frame * 4096, 0xFFF)
+				for key = frame * 2, frame * 2 + 1 do
+					const p = pages[key]
+					if p then
+						const pm = p.map
+						for at = math.max(first - 14, 0), last do
+							if r16(pm, at * 2) ~= 0 then
+								w16(pm, at * 2, 0)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Execute the instruction at `ip` with the interpreter, then everything an
+	-- interrupt shadow covers. Ends the run if the machine loop has to act.
+	local function slow()
+		if lk ~= 0 then
+			syncFlags()
+		end
+		cpu.ip = ip
+		while true do
+			cpu.tsc += n - 1 - retired
+			retired = n
+			slowSteps += 1
+			cpu:executeStep()
+			cpu.opActive = false
+			if cpu.irqDelay == 0 or n >= lim or cpu.halted then
+				break
+			end
+			n += 1
+		end
+		refresh()
+		if
+			cpu.halted
+			or cpu.irqDelay > 0
+			or owner.exitCode
+			or (ip == 0xFFF0 and cpu.cs == 0xF000)
+		then
+			lim = n
+			return
+		end
+		const pic = owner.pic
+		if pic and pic.master.irr ~= 0 and band(cpu.flags, 0x200) ~= 0 then
+			lim = n
+		end
+	end
+
+	------------------------------------------------------------------ decoder
+	local dp = 0 -- decode cursor (physical)
+	local O32, A32 = false, false
+	local segOverride = -1
+	local rep = 0
+	local mMod, mReg, mRm = 0, 0, 0
+	-- Effective address: (R[eB] + R[eX] * eS + eD) & eM in segment eSeg
+	local eSeg, eB, eX, eS, eD, eM = 0, 0, 0, 0, 0, 0
+	local eSp = false -- addressed through ESP
+
+	local function next8(): number
+		const v = r8(MEM, dp)
+		dp += 1
+		return v
+	end
+	local function next16(): number
+		const v = r16(MEM, dp)
+		dp += 2
+		return v
+	end
+	local function next32(): number
+		const v = r32(MEM, dp)
+		dp += 4
+		return v
+	end
+	local function nextS8(): number
+		const v = r8(MEM, dp)
+		dp += 1
+		return if v >= 0x80 then v - 0x100 else v
+	end
+	local function nextImm(): number
+		return if O32 then next32() else next16()
+	end
+
+	local function modrm()
+		const b = next8()
+		mMod = rshift(b, 6)
+		mReg = band(rshift(b, 3), 7)
+		mRm = band(b, 7)
+		eSp = false
+		if mMod == 3 then
+			return
+		end
+		eB, eX, eS, eD = NO_REG, NO_REG, 1, 0
+		eSeg = SEG_DS
+		if A32 then
+			eM = M32
+			local base = mRm
+			if mRm == 4 then
+				const sib = next8()
+				base = band(sib, 7)
+				const index = band(rshift(sib, 3), 7)
+				if index ~= 4 then
+					eX = index * 4
+					eS = lshift(1, rshift(sib, 6))
+				end
+				eSp = base == 4
+			end
+			if base == 5 and mMod == 0 then
+				eD = next32()
+			else
+				eB = base * 4
+				if base == 4 or base == 5 then
+					eSeg = SEG_SS
+				end
+				if mMod == 1 then
+					eD = nextS8()
+				elseif mMod == 2 then
+					eD = next32()
+				end
+			end
+		else
+			eM = 0xFFFF
+			if mMod == 0 and mRm == 6 then
+				eD = next16()
+			else
+				const form = EA16[mRm + 1]
+				eB, eX, eSeg = form[1], form[2], form[3]
+				if mMod == 1 then
+					eD = nextS8()
+				elseif mMod == 2 then
+					eD = next16()
+				end
+			end
+		end
+		if segOverride >= 0 then
+			eSeg = segOverride
+		end
+	end
+
+	local function reg8(i: number): number
+		return if i < 4 then i * 4 else (i - 4) * 4 + 1
+	end
+
+	-- Each builder reads the operands of one opcode at `dp` and returns the
+	-- closure that executes it, or nil to leave the opcode to the interpreter.
+	type Builder = (start: number, op: number) -> Op?
+	const B: { [number]: Builder } = {}
+	const B0F: { [number]: Builder } = {}
+
+	local function aluRegReg(op: number, dst: number, src: number, width: number, len: number): Op
+		if width == 32 then
+			if op == 0 then
+				return function()
+					const a, b = r32(R, dst), r32(R, src)
+					const raw = a + b
+					w32(R, dst, band(raw, M32))
+					lk, la, lb, lraw, lm = 1, a, b, raw, M32
+					ip += len
+				end
+			elseif op == 5 then
+				return function()
+					const a, b = r32(R, dst), r32(R, src)
+					const raw = a - b
+					w32(R, dst, band(raw, M32))
+					lk, la, lb, lraw, lm = 2, a, b, raw, M32
+					ip += len
+				end
+			elseif op == 7 then
+				return function()
+					const a, b = r32(R, dst), r32(R, src)
+					lk, la, lb, lraw, lm = 2, a, b, a - b, M32
+					ip += len
+				end
+			elseif op == 6 and dst == src then
+				return function()
+					const a = r32(R, dst)
+					w32(R, dst, 0)
+					lk, la, lb, lraw, lm = 3, a, a, 0, M32
+					ip += len
+				end
+			end
+			return function()
+				const v = alu(op, r32(R, dst), r32(R, src), M32)
+				w32(R, dst, v)
+				ip += len
+			end
+		elseif width == 16 then
+			if op == 7 then
+				return function()
+					const a, b = r16(R, dst), r16(R, src)
+					lk, la, lb, lraw, lm = 2, a, b, a - b, 0xFFFF
+					ip += len
+				end
+			end
+			return function()
+				const v = alu(op, r16(R, dst), r16(R, src), 0xFFFF)
+				w16(R, dst, v)
+				ip += len
+			end
+		end
+		if op == 7 then
+			return function()
+				const a, b = r8(R, dst), r8(R, src)
+				lk, la, lb, lraw, lm = 2, a, b, a - b, 0xFF
+				ip += len
+			end
+		end
+		return function()
+			const v = alu(op, r8(R, dst), r8(R, src), 0xFF)
+			w8(R, dst, v)
+			ip += len
+		end
+	end
+
+	local function aluRegImm(op: number, dst: number, imm: number, width: number, len: number): Op
+		if width == 32 then
+			if op == 7 then
+				return function()
+					const a = r32(R, dst)
+					lk, la, lb, lraw, lm = 2, a, imm, a - imm, M32
+					ip += len
+				end
+			elseif op == 0 then
+				return function()
+					const a = r32(R, dst)
+					const raw = a + imm
+					w32(R, dst, band(raw, M32))
+					lk, la, lb, lraw, lm = 1, a, imm, raw, M32
+					ip += len
+				end
+			elseif op == 5 then
+				return function()
+					const a = r32(R, dst)
+					const raw = a - imm
+					w32(R, dst, band(raw, M32))
+					lk, la, lb, lraw, lm = 2, a, imm, raw, M32
+					ip += len
+				end
+			elseif op == 4 then
+				return function()
+					const a = r32(R, dst)
+					const raw = band(a, imm)
+					w32(R, dst, raw)
+					lk, la, lb, lraw, lm = 3, a, imm, raw, M32
+					ip += len
+				end
+			end
+			return function()
+				const v = alu(op, r32(R, dst), imm, M32)
+				w32(R, dst, v)
+				ip += len
+			end
+		elseif width == 16 then
+			if op == 7 then
+				return function()
+					const a = r16(R, dst)
+					lk, la, lb, lraw, lm = 2, a, imm, a - imm, 0xFFFF
+					ip += len
+				end
+			end
+			return function()
+				const v = alu(op, r16(R, dst), imm, 0xFFFF)
+				w16(R, dst, v)
+				ip += len
+			end
+		end
+		if op == 7 then
+			return function()
+				const a = r8(R, dst)
+				lk, la, lb, lraw, lm = 2, a, imm, a - imm, 0xFF
+				ip += len
+			end
+		end
+		return function()
+			const v = alu(op, r8(R, dst), imm, 0xFF)
+			w8(R, dst, v)
+			ip += len
+		end
+	end
+
+	-- reg = alu(reg, [mem])
+	local function aluRegMem(op: number, dst: number, width: number, len: number): Op
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if width == 32 then
+			if op == 7 then
+				return function()
+					const v = rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+					const a = r32(R, dst)
+					lk, la, lb, lraw, lm = 2, a, v, a - v, M32
+					ip += len
+				end
+			end
+			return function()
+				const v = rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+				const res = alu(op, r32(R, dst), v, M32)
+				w32(R, dst, res)
+				ip += len
+			end
+		elseif width == 16 then
+			return function()
+				const v = rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+				const res = alu(op, r16(R, dst), v, 0xFFFF)
+				if op ~= 7 then
+					w16(R, dst, res)
+				end
+				ip += len
+			end
+		end
+		return function()
+			const v = rd8(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			const res = alu(op, r8(R, dst), v, 0xFF)
+			if op ~= 7 then
+				w8(R, dst, res)
+			end
+			ip += len
+		end
+	end
+
+	-- A read-modify-write on memory computes with the flags as they were and
+	-- remembers the new ones only once the store went through, so a write
+	-- fault restarts the instruction with its inputs intact.
+	local function aluStore(
+		op: number,
+		sg: number,
+		off: number,
+		a: number,
+		b: number,
+		width: number,
+		mask: number
+	)
+		local raw, k
+		if op == 0 then
+			raw, k = a + b, 1
+		elseif op == 5 then
+			raw, k = a - b, 2
+		elseif op == 4 then
+			raw, k = band(a, b), 3
+		elseif op == 6 then
+			raw, k = bxor(a, b), 3
+		elseif op == 1 then
+			raw, k = bor(a, b), 3
+		elseif op == 2 then
+			raw, k = a + b + (if getCF() then 1 else 0), 1
+		else
+			raw, k = a - b - (if getCF() then 1 else 0), 6
+		end
+		const v = band(raw, mask)
+		if width == 32 then
+			wr32(sg, off, v)
+		elseif width == 16 then
+			wr16(sg, off, v)
+		else
+			wr8(sg, off, v)
+		end
+		lk, la, lb, lraw, lm = k, a, b, raw, mask
+	end
+
+	-- [mem] = alu([mem], reg); src < 0 means the immediate `imm`
+	local function aluMem(op: number, src: number, imm: number, width: number, len: number): Op
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if width == 32 then
+			if op == 7 then
+				return function()
+					const a = rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+					const v = if src < 0 then imm else r32(R, src)
+					lk, la, lb, lraw, lm = 2, a, v, a - v, M32
+					ip += len
+				end
+			end
+			return function()
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				const a = rd32(sg, off)
+				aluStore(op, sg, off, a, if src < 0 then imm else r32(R, src), 32, M32)
+				ip += len
+			end
+		elseif width == 16 then
+			if op == 7 then
+				return function()
+					const a = rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+					const v = if src < 0 then imm else r16(R, src)
+					lk, la, lb, lraw, lm = 2, a, v, a - v, 0xFFFF
+					ip += len
+				end
+			end
+			return function()
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				const a = rd16(sg, off)
+				aluStore(op, sg, off, a, if src < 0 then imm else r16(R, src), 16, 0xFFFF)
+				ip += len
+			end
+		end
+		if op == 7 then
+			return function()
+				const a = rd8(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+				const v = if src < 0 then imm else r8(R, src)
+				lk, la, lb, lraw, lm = 2, a, v, a - v, 0xFF
+				ip += len
+			end
+		end
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			const a = rd8(sg, off)
+			aluStore(op, sg, off, a, if src < 0 then imm else r8(R, src), 8, 0xFF)
+			ip += len
+		end
+	end
+
+	for op = 0, 7 do
+		B[op * 8] = function(start: number): Op?
+			modrm()
+			const src = reg8(mReg)
+			if mMod == 3 then
+				return aluRegReg(op, reg8(mRm), src, 8, dp - start)
+			end
+			return aluMem(op, src, 0, 8, dp - start)
+		end
+		B[op * 8 + 1] = function(start: number): Op?
+			modrm()
+			const width = if O32 then 32 else 16
+			if mMod == 3 then
+				return aluRegReg(op, mRm * 4, mReg * 4, width, dp - start)
+			end
+			return aluMem(op, mReg * 4, 0, width, dp - start)
+		end
+		B[op * 8 + 2] = function(start: number): Op?
+			modrm()
+			const dst = reg8(mReg)
+			if mMod == 3 then
+				return aluRegReg(op, dst, reg8(mRm), 8, dp - start)
+			end
+			return aluRegMem(op, dst, 8, dp - start)
+		end
+		B[op * 8 + 3] = function(start: number): Op?
+			modrm()
+			const width = if O32 then 32 else 16
+			if mMod == 3 then
+				return aluRegReg(op, mReg * 4, mRm * 4, width, dp - start)
+			end
+			return aluRegMem(op, mReg * 4, width, dp - start)
+		end
+		B[op * 8 + 4] = function(start: number): Op?
+			const imm = next8()
+			return aluRegImm(op, 0, imm, 8, dp - start)
+		end
+		B[op * 8 + 5] = function(start: number): Op?
+			const imm = nextImm()
+			return aluRegImm(op, 0, imm, if O32 then 32 else 16, dp - start)
+		end
+	end
+
+	local function group1(start: number, op: number): Op?
+		modrm()
+		const width = if op == 0x80 or op == 0x82 then 8 elseif O32 then 32 else 16
+		local imm
+		if op == 0x81 then
+			imm = nextImm()
+		elseif op == 0x83 then
+			imm = band(nextS8(), if O32 then M32 else 0xFFFF)
+		else
+			imm = next8()
+		end
+		if mMod == 3 then
+			const dst = if width == 8 then reg8(mRm) else mRm * 4
+			return aluRegImm(mReg, dst, imm, width, dp - start)
+		end
+		return aluMem(mReg, -1, imm, width, dp - start)
+	end
+	B[0x80], B[0x81], B[0x82], B[0x83] = group1, group1, group1, group1
+
+	-- TEST
+	local function testRegReg(x: number, y: number, width: number, len: number): Op
+		if width == 32 then
+			return function()
+				const a, b = r32(R, x), r32(R, y)
+				lk, la, lb, lraw, lm = 3, a, b, band(a, b), M32
+				ip += len
+			end
+		elseif width == 16 then
+			return function()
+				const a, b = r16(R, x), r16(R, y)
+				lk, la, lb, lraw, lm = 3, a, b, band(a, b), 0xFFFF
+				ip += len
+			end
+		end
+		return function()
+			const a, b = r8(R, x), r8(R, y)
+			lk, la, lb, lraw, lm = 3, a, b, band(a, b), 0xFF
+			ip += len
+		end
+	end
+	local function testRegImm(x: number, imm: number, width: number, len: number): Op
+		const mask = if width == 32 then M32 elseif width == 16 then 0xFFFF else 0xFF
+		return function()
+			const a = if width == 8 then r8(R, x) elseif width == 32 then r32(R, x) else r16(R, x)
+			lk, la, lb, lraw, lm = 3, a, imm, band(a, imm), mask
+			ip += len
+		end
+	end
+	local function testMem(src: number, imm: number, width: number, len: number): Op
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			local a, v, mask
+			if width == 8 then
+				a = rd8(sg, off)
+				v = if src < 0 then imm else r8(R, src)
+				mask = 0xFF
+			elseif width == 32 then
+				a = rd32(sg, off)
+				v = if src < 0 then imm else r32(R, src)
+				mask = M32
+			else
+				a = rd16(sg, off)
+				v = if src < 0 then imm else r16(R, src)
+				mask = 0xFFFF
+			end
+			lk, la, lb, lraw, lm = 3, a, v, band(a, v), mask
+			ip += len
+		end
+	end
+	B[0x84] = function(start: number): Op?
+		modrm()
+		const src = reg8(mReg)
+		if mMod == 3 then
+			return testRegReg(reg8(mRm), src, 8, dp - start)
+		end
+		return testMem(src, 0, 8, dp - start)
+	end
+	B[0x85] = function(start: number): Op?
+		modrm()
+		const width = if O32 then 32 else 16
+		if mMod == 3 then
+			return testRegReg(mRm * 4, mReg * 4, width, dp - start)
+		end
+		return testMem(mReg * 4, 0, width, dp - start)
+	end
+	B[0xA8] = function(start: number): Op?
+		const imm = next8()
+		return testRegImm(0, imm, 8, dp - start)
+	end
+	B[0xA9] = function(start: number): Op?
+		const imm = nextImm()
+		return testRegImm(0, imm, if O32 then 32 else 16, dp - start)
+	end
+
+	-- INC/DEC
+	local function incReg(reg: number, down: boolean, len: number): Op
+		const k = if down then 5 else 4
+		const step = if down then -1 else 1
+		if O32 then
+			return function()
+				settleCF()
+				const a = r32(R, reg)
+				const raw = a + step
+				w32(R, reg, band(raw, M32))
+				lk, la, lb, lraw, lm = k, a, 1, raw, M32
+				ip += len
+			end
+		end
+		return function()
+			settleCF()
+			const a = r16(R, reg)
+			const raw = a + step
+			w16(R, reg, band(raw, 0xFFFF))
+			lk, la, lb, lraw, lm = k, a, 1, raw, 0xFFFF
+			ip += len
+		end
+	end
+	local function incMem(down: boolean, width: number, len: number): Op
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		const k = if down then 5 else 4
+		const step = if down then -1 else 1
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			local a, mask
+			if width == 32 then
+				a, mask = rd32(sg, off), M32
+				wr32(sg, off, band(a + step, M32))
+			elseif width == 16 then
+				a, mask = rd16(sg, off), 0xFFFF
+				wr16(sg, off, band(a + step, 0xFFFF))
+			else
+				a, mask = rd8(sg, off), 0xFF
+				wr8(sg, off, band(a + step, 0xFF))
+			end
+			settleCF()
+			lk, la, lb, lraw, lm = k, a, 1, a + step, mask
+			ip += len
+		end
+	end
+	for i = 0, 7 do
+		const reg = i * 4
+		B[0x40 + i] = function(start: number): Op?
+			return incReg(reg, false, dp - start)
+		end
+		B[0x48 + i] = function(start: number): Op?
+			return incReg(reg, true, dp - start)
+		end
+		B[0x50 + i] = function(start: number): Op?
+			const len = dp - start
+			if O32 then
+				return function()
+					push32(r32(R, reg))
+					ip += len
+				end
+			end
+			return function()
+				push16(r16(R, reg))
+				ip += len
+			end
+		end
+		B[0x58 + i] = function(start: number): Op?
+			const len = dp - start
+			if O32 then
+				return function()
+					const v = top32()
+					drop(4)
+					w32(R, reg, v)
+					ip += len
+				end
+			end
+			return function()
+				const v = top16()
+				drop(2)
+				w16(R, reg, v)
+				ip += len
+			end
+		end
+		const byte = reg8(i)
+		B[0xB0 + i] = function(start: number): Op?
+			const imm = next8()
+			const len = dp - start
+			return function()
+				w8(R, byte, imm)
+				ip += len
+			end
+		end
+		B[0xB8 + i] = function(start: number): Op?
+			const imm = nextImm()
+			const len = dp - start
+			if O32 then
+				return function()
+					w32(R, reg, imm)
+					ip += len
+				end
+			end
+			return function()
+				w16(R, reg, imm)
+				ip += len
+			end
+		end
+	end
+	B[0xFE] = function(start: number): Op?
+		modrm()
+		if mReg > 1 then
+			return nil
+		end
+		const down = mReg == 1
+		const len = dp - start
+		if mMod ~= 3 then
+			return incMem(down, 8, len)
+		end
+		const reg = reg8(mRm)
+		const k = if down then 5 else 4
+		const step = if down then -1 else 1
+		return function()
+			settleCF()
+			const a = r8(R, reg)
+			const raw = a + step
+			w8(R, reg, band(raw, 0xFF))
+			lk, la, lb, lraw, lm = k, a, 1, raw, 0xFF
+			ip += len
+		end
+	end
+
+	-- PUSH Sreg and PUSH imm
+	local function pushSeg(name: string): Builder
+		return function(start: number): Op?
+			const len = dp - start
+			if O32 then
+				return function()
+					push32(cpu[name])
+					ip += len
+				end
+			end
+			return function()
+				push16(cpu[name])
+				ip += len
+			end
+		end
+	end
+	B[0x06], B[0x0E], B[0x16], B[0x1E] = pushSeg("es"), pushSeg("cs"), pushSeg("ss"), pushSeg("ds")
+	B0F[0xA0], B0F[0xA8] = pushSeg("fs"), pushSeg("gs")
+	local function pushImm(start: number, op: number): Op?
+		const imm = if op == 0x68 then nextImm() else band(nextS8(), if O32 then M32 else 0xFFFF)
+		const len = dp - start
+		if O32 then
+			return function()
+				push32(imm)
+				ip += len
+			end
+		end
+		return function()
+			push16(imm)
+			ip += len
+		end
+	end
+	B[0x68], B[0x6A] = pushImm, pushImm
+
+	-- Jcc: `d` is relative to the next instruction.
+	local function jcc(cc: number, d: number, len: number): Op
+		const taken = len + d
+		if cc == 4 then
+			return function()
+				if if lk ~= 0 then band(lraw, lm) == 0 else band(cpu.flags, 64) ~= 0 then
+					ip = band(ip + taken, ipMask)
+				else
+					ip += len
+				end
+			end
+		elseif cc == 5 then
+			return function()
+				if if lk ~= 0 then band(lraw, lm) ~= 0 else band(cpu.flags, 64) == 0 then
+					ip = band(ip + taken, ipMask)
+				else
+					ip += len
+				end
+			end
+		elseif cc == 2 or cc == 3 then
+			const want = cc == 2
+			return function()
+				if (if lk == 2 then lraw < 0 else getCF()) == want then
+					ip = band(ip + taken, ipMask)
+				else
+					ip += len
+				end
+			end
+		end
+		return function()
+			if cond(cc) then
+				ip = band(ip + taken, ipMask)
+			else
+				ip += len
+			end
+		end
+	end
+	for cc = 0, 15 do
+		B[0x70 + cc] = function(start: number): Op?
+			const d = nextS8()
+			return jcc(cc, d, dp - start)
+		end
+		B0F[0x80 + cc] = function(start: number): Op?
+			if D32 and not O32 then
+				return nil
+			end
+			const d = nextImm()
+			return jcc(cc, d, dp - start)
+		end
+		B0F[0x90 + cc] = function(start: number): Op?
+			modrm()
+			const len = dp - start
+			if mMod == 3 then
+				const reg = reg8(mRm)
+				return function()
+					w8(R, reg, if cond(cc) then 1 else 0)
+					ip += len
+				end
+			end
+			const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+			return function()
+				wr8(sg, band(r32(R, b) + r32(R, x) * s + d, m), if cond(cc) then 1 else 0)
+				ip += len
+			end
+		end
+	end
+
+	-- XCHG
+	B[0x86] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const reg = reg8(mReg)
+		if mMod == 3 then
+			const rm = reg8(mRm)
+			return function()
+				const a, b = r8(R, rm), r8(R, reg)
+				w8(R, rm, b)
+				w8(R, reg, a)
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			const v = rd8(sg, off)
+			wr8(sg, off, r8(R, reg))
+			w8(R, reg, v)
+			ip += len
+		end
+	end
+	local function swapRegs(x: number, y: number, len: number): Op
+		if O32 then
+			return function()
+				const a, b = r32(R, x), r32(R, y)
+				w32(R, x, b)
+				w32(R, y, a)
+				ip += len
+			end
+		end
+		return function()
+			const a, b = r16(R, x), r16(R, y)
+			w16(R, x, b)
+			w16(R, y, a)
+			ip += len
+		end
+	end
+	B[0x87] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const reg = mReg * 4
+		if mMod == 3 then
+			return swapRegs(mRm * 4, reg, len)
+		end
+		const wide = O32
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			if wide then
+				const v = rd32(sg, off)
+				wr32(sg, off, r32(R, reg))
+				w32(R, reg, v)
+			else
+				const v = rd16(sg, off)
+				wr16(sg, off, r16(R, reg))
+				w16(R, reg, v)
+			end
+			ip += len
+		end
+	end
+	B[0x90] = function(start: number): Op?
+		const len = dp - start
+		return function()
+			ip += len
+		end
+	end
+	for i = 1, 7 do
+		B[0x90 + i] = function(start: number): Op?
+			return swapRegs(0, i * 4, dp - start)
+		end
+	end
+
+	-- MOV
+	B[0x88] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const src = reg8(mReg)
+		if mMod == 3 then
+			const dst = reg8(mRm)
+			return function()
+				w8(R, dst, r8(R, src))
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			wr8(sg, band(r32(R, b) + r32(R, x) * s + d, m), r8(R, src))
+			ip += len
+		end
+	end
+	local function movRegReg(dst: number, src: number, len: number): Op
+		if O32 then
+			return function()
+				w32(R, dst, r32(R, src))
+				ip += len
+			end
+		end
+		return function()
+			w16(R, dst, r16(R, src))
+			ip += len
+		end
+	end
+	B[0x89] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const src = mReg * 4
+		if mMod == 3 then
+			return movRegReg(mRm * 4, src, len)
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if O32 then
+			return function()
+				wr32(sg, band(r32(R, b) + r32(R, x) * s + d, m), r32(R, src))
+				ip += len
+			end
+		end
+		return function()
+			wr16(sg, band(r32(R, b) + r32(R, x) * s + d, m), r16(R, src))
+			ip += len
+		end
+	end
+	B[0x8A] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const dst = reg8(mReg)
+		if mMod == 3 then
+			const src = reg8(mRm)
+			return function()
+				w8(R, dst, r8(R, src))
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const v = rd8(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			w8(R, dst, v)
+			ip += len
+		end
+	end
+	B[0x8B] = function(start: number): Op?
+		modrm()
+		const len = dp - start
+		const dst = mReg * 4
+		if mMod == 3 then
+			return movRegReg(dst, mRm * 4, len)
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if O32 then
+			return function()
+				const v = rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+				w32(R, dst, v)
+				ip += len
+			end
+		end
+		return function()
+			const v = rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			w16(R, dst, v)
+			ip += len
+		end
+	end
+	B[0x8C] = function(start: number): Op?
+		modrm()
+		if mReg > 5 then
+			return nil
+		end
+		const len = dp - start
+		const name = SEG_NAMES[mReg + 1]
+		if mMod == 3 then
+			const dst = mRm * 4
+			const wide = O32
+			return function()
+				if wide then
+					w32(R, dst, cpu[name])
+				else
+					w16(R, dst, cpu[name])
+				end
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			wr16(sg, band(r32(R, b) + r32(R, x) * s + d, m), cpu[name])
+			ip += len
+		end
+	end
+	B[0x8D] = function(start: number): Op?
+		modrm()
+		if mMod == 3 then
+			return nil
+		end
+		const len = dp - start
+		const dst = mReg * 4
+		const b, x, s, d, m = eB, eX, eS, eD, eM
+		if O32 then
+			return function()
+				w32(R, dst, band(r32(R, b) + r32(R, x) * s + d, m))
+				ip += len
+			end
+		end
+		return function()
+			w16(R, dst, band(r32(R, b) + r32(R, x) * s + d, 0xFFFF))
+			ip += len
+		end
+	end
+	B[0x8F] = function(start: number): Op?
+		modrm()
+		if mReg ~= 0 or mMod == 3 or eSp then
+			return nil
+		end
+		const len = dp - start
+		const wide = O32
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			if wide then
+				wr32(sg, off, top32())
+				drop(4)
+			else
+				wr16(sg, off, top16())
+				drop(2)
+			end
+			ip += len
+		end
+	end
+	B[0x98] = function(start: number): Op?
+		const len = dp - start
+		if O32 then
+			return function()
+				const ax = r16(R, 0)
+				w32(R, 0, if ax >= 0x8000 then ax + 0xFFFF0000 else ax)
+				ip += len
+			end
+		end
+		return function()
+			const al = r8(R, 0)
+			w16(R, 0, if al >= 0x80 then al + 0xFF00 else al)
+			ip += len
+		end
+	end
+	B[0x99] = function(start: number): Op?
+		const len = dp - start
+		if O32 then
+			return function()
+				w32(R, 8, if r32(R, 0) >= 0x80000000 then M32 else 0)
+				ip += len
+			end
+		end
+		return function()
+			w16(R, 8, if r16(R, 0) >= 0x8000 then 0xFFFF else 0)
+			ip += len
+		end
+	end
+	local function movOffset(start: number, op: number): Op?
+		const off = if A32 then next32() else next16()
+		const len = dp - start
+		const sg = if segOverride >= 0 then segOverride else SEG_DS
+		const wide = O32
+		if op == 0xA0 then
+			return function()
+				const v = rd8(sg, off)
+				w8(R, 0, v)
+				ip += len
+			end
+		elseif op == 0xA1 then
+			return function()
+				if wide then
+					const v = rd32(sg, off)
+					w32(R, 0, v)
+				else
+					const v = rd16(sg, off)
+					w16(R, 0, v)
+				end
+				ip += len
+			end
+		elseif op == 0xA2 then
+			return function()
+				wr8(sg, off, r8(R, 0))
+				ip += len
+			end
+		end
+		return function()
+			if wide then
+				wr32(sg, off, r32(R, 0))
+			else
+				wr16(sg, off, r16(R, 0))
+			end
+			ip += len
+		end
+	end
+	B[0xA0], B[0xA1], B[0xA2], B[0xA3] = movOffset, movOffset, movOffset, movOffset
+	B[0xC6] = function(start: number): Op?
+		modrm()
+		const imm = next8()
+		const len = dp - start
+		if mMod == 3 then
+			const dst = reg8(mRm)
+			return function()
+				w8(R, dst, imm)
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			wr8(sg, band(r32(R, b) + r32(R, x) * s + d, m), imm)
+			ip += len
+		end
+	end
+	B[0xC7] = function(start: number): Op?
+		modrm()
+		const imm = nextImm()
+		const len = dp - start
+		const wide = O32
+		if mMod == 3 then
+			const dst = mRm * 4
+			return function()
+				if wide then
+					w32(R, dst, imm)
+				else
+					w16(R, dst, imm)
+				end
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		if wide then
+			return function()
+				wr32(sg, band(r32(R, b) + r32(R, x) * s + d, m), imm)
+				ip += len
+			end
+		end
+		return function()
+			wr16(sg, band(r32(R, b) + r32(R, x) * s + d, m), imm)
+			ip += len
+		end
+	end
+
+	-- MOVZX / MOVSX
+	local function movExtend(start: number, op: number): Op?
+		modrm()
+		const len = dp - start
+		const dst = mReg * 4
+		const wide = O32
+		const byte = band(op, 1) == 0
+		-- Operands at or above `bias` gain the sign extension `ext`.
+		const bias = if op < 0xBE then math.huge elseif byte then 0x80 else 0x8000
+		const ext = if byte then 0xFFFFFF00 else 0xFFFF0000
+		if mMod == 3 then
+			const src = if byte then reg8(mRm) else mRm * 4
+			return function()
+				local v = if byte then r8(R, src) else r16(R, src)
+				if v >= bias then
+					v += ext
+				end
+				if wide then
+					w32(R, dst, v)
+				else
+					w16(R, dst, band(v, 0xFFFF))
+				end
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			local v = if byte then rd8(sg, off) else rd16(sg, off)
+			if v >= bias then
+				v += ext
+			end
+			if wide then
+				w32(R, dst, v)
+			else
+				w16(R, dst, band(v, 0xFFFF))
+			end
+			ip += len
+		end
+	end
+	B0F[0xB6], B0F[0xB7], B0F[0xBE], B0F[0xBF] = movExtend, movExtend, movExtend, movExtend
+
+	-- Near control transfers. A target past the CS limit has to fault on the
+	-- branch itself, which the interpreter does.
+	B[0xE8] = function(start: number): Op?
+		if O32 ~= D32 then
+			return nil
+		end
+		const d = nextImm()
+		const len = dp - start
+		const wide = O32
+		return function()
+			const target = band(ip + len + d, ipMask)
+			if target > csLimit then
+				slow()
+				return
+			end
+			if wide then
+				push32(ip + len)
+			else
+				push16(ip + len)
+			end
+			ip = target
+		end
+	end
+	local function jump(start: number, op: number): Op?
+		if op == 0xE9 and O32 ~= D32 then
+			return nil
+		end
+		const d = if op == 0xE9 then nextImm() else nextS8()
+		const taken = dp - start + d
+		return function()
+			const target = band(ip + taken, ipMask)
+			if target > csLimit then
+				slow()
+				return
+			end
+			ip = target
+		end
+	end
+	B[0xE9], B[0xEB] = jump, jump
+	local function ret(_start: number, op: number): Op?
+		const extra = if op == 0xC2 then next16() else 0
+		if O32 then
+			return function()
+				const target = top32()
+				if target > csLimit then
+					slow()
+					return
+				end
+				drop(4 + extra)
+				ip = target
+			end
+		end
+		return function()
+			const target = top16()
+			if target > csLimit then
+				slow()
+				return
+			end
+			drop(2 + extra)
+			ip = target
+		end
+	end
+	B[0xC2], B[0xC3] = ret, ret
+	B[0xFF] = function(start: number): Op?
+		modrm()
+		const wide = O32
+		const len = dp - start
+		const kind = mReg
+		const reg = mRm * 4
+		const isReg = mMod == 3
+		if kind <= 1 then
+			if isReg then
+				return incReg(reg, kind == 1, len)
+			end
+			return incMem(kind == 1, if wide then 32 else 16, len)
+		end
+		if kind ~= 2 and kind ~= 4 and kind ~= 6 then
+			return nil
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			local v
+			if isReg then
+				v = if wide then r32(R, reg) else r16(R, reg)
+			else
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				v = if wide then rd32(sg, off) else rd16(sg, off)
+			end
+			if kind == 6 then
+				if wide then
+					push32(v)
+				else
+					push16(v)
+				end
+				ip += len
+				return
+			end
+			if v > csLimit then
+				slow()
+				return
+			end
+			if kind == 2 then
+				if wide then
+					push32(ip + len)
+				else
+					push16(band(ip + len, 0xFFFF))
+				end
+			end
+			ip = v
+		end
+	end
+	B[0xC9] = function(start: number): Op?
+		const len = dp - start
+		const wide = O32
+		return function()
+			const frame = if sp32 then r32(R, 20) else r16(R, 20)
+			const v = if wide then rd32(SEG_SS, frame) else rd16(SEG_SS, frame)
+			const sp = frame + (if wide then 4 else 2)
+			if sp32 then
+				w32(R, SP_OFF, band(sp, M32))
+			else
+				w16(R, SP_OFF, band(sp, 0xFFFF))
+			end
+			if wide then
+				w32(R, 20, v)
+			else
+				w16(R, 20, v)
+			end
+			ip += len
+		end
+	end
+	local function loop(start: number, op: number): Op?
+		const d = nextS8()
+		const len = dp - start
+		const wide = A32
+		return function()
+			local cx = if wide then r32(R, 4) else r16(R, 4)
+			local take
+			if op == 0xE3 then
+				take = cx == 0
+			else
+				cx = band(cx - 1, if wide then M32 else 0xFFFF)
+				if wide then
+					w32(R, 4, cx)
+				else
+					w16(R, 4, cx)
+				end
+				take = cx ~= 0 and (op == 0xE2 or getZF() == (op == 0xE1))
+			end
+			ip = if take then band(ip + len + d, ipMask) else ip + len
+		end
+	end
+	B[0xE0], B[0xE1], B[0xE2], B[0xE3] = loop, loop, loop, loop
+
+	-- Shifts and rotates. SHL/SHR/SAR on 32 bits are done here, everything else
+	-- by the interpreter's doShift.
+	local function shift32(op: number, v: number, cnt: number): number
+		if lk ~= 0 then
+			syncFlags()
+		end
+		local f = band(cpu.flags, bnot(0x8C5)) -- AF is left alone
+		local res
+		if op == 4 then
+			res = lshift(v, cnt)
+			if band(lshift(v, cnt - 1), 0x80000000) ~= 0 then
+				f += 1
+			end
+			if cnt == 1 and band(bxor(v, res), 0x80000000) ~= 0 then
+				f += 0x800
+			end
+		elseif op == 5 then
+			res = rshift(v, cnt)
+			f += band(rshift(v, cnt - 1), 1)
+			if cnt == 1 and v >= 0x80000000 then
+				f += 0x800
+			end
+		else
+			res = bit32.arshift(v, cnt)
+			f += band(bit32.arshift(v, cnt - 1), 1)
+		end
+		if res == 0 then
+			f += 64
+		elseif res >= 0x80000000 then
+			f += 128
+		end
+		cpu.flags = f + parity[band(res, 0xFF)]
+		return res
+	end
+	local function shift(start: number, op: number): Op?
+		modrm()
+		const kind = mReg
+		const imm = if op <= 0xC1 then next8() elseif op <= 0xD1 then 1 else -1
+		const len = dp - start
+		const width = if band(op, 1) == 0 then 8 elseif O32 then 32 else 16
+		if mMod == 3 then
+			const reg = if width == 8 then reg8(mRm) else mRm * 4
+			if width == 32 and (kind == 4 or kind == 5 or kind == 7) then
+				return function()
+					const cnt = band(if imm >= 0 then imm else r8(R, 4), 31)
+					if cnt ~= 0 then
+						w32(R, reg, shift32(kind, r32(R, reg), cnt))
+					end
+					ip += len
+				end
+			end
+			return function()
+				const cnt = if imm >= 0 then imm else r8(R, 4)
+				if lk ~= 0 then
+					syncFlags()
+				end
+				if width == 32 then
+					w32(R, reg, doShift(cpu, kind, r32(R, reg), cnt, 32))
+				elseif width == 16 then
+					w16(R, reg, doShift(cpu, kind, r16(R, reg), cnt, 16))
+				else
+					w8(R, reg, doShift(cpu, kind, r8(R, reg), cnt, 8))
+				end
+				ip += len
+			end
+		end
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			const cnt = if imm >= 0 then imm else r8(R, 4)
+			const v = if width == 32
+				then rd32(sg, off)
+				elseif width == 16 then rd16(sg, off)
+				else rd8(sg, off)
+			if cnt > 0 then
+				if lk ~= 0 then
+					syncFlags()
+				end
+				const before = cpu.flags
+				const res = doShift(cpu, kind, v, cnt, width)
+				const after = cpu.flags
+				cpu.flags = before -- a faulting store restarts with these
+				if width == 32 then
+					wr32(sg, off, res)
+				elseif width == 16 then
+					wr16(sg, off, res)
+				else
+					wr8(sg, off, res)
+				end
+				cpu.flags = after
+			end
+			ip += len
+		end
+	end
+	for _, op in { 0xC0, 0xC1, 0xD0, 0xD1, 0xD2, 0xD3 } do
+		B[op] = shift
+	end
+
+	-- Group 3: TEST, NOT, NEG; MUL/IMUL/DIV on 32-bit operands
+	local function setCfOf(on: boolean)
+		if lk ~= 0 then
+			syncFlags()
+		end
+		cpu.flags = if on then bor(cpu.flags, 0x801) else band(cpu.flags, 0xFFFFF7FE)
+	end
+	-- 32x32 -> 64, as low and high halves. Every partial product is exact.
+	local function mul32(a: number, b: number): (number, number)
+		const high = rshift(a, 16) * b
+		const sum = band(a, 0xFFFF) * b + band(high, 0xFFFF) * 65536
+		const l = band(sum, M32)
+		return l, (sum - l) / 4294967296 + math.floor(high / 65536)
+	end
+	local function group3(start: number, op: number): Op?
+		modrm()
+		const width = if op == 0xF6 then 8 elseif O32 then 32 else 16
+		const kind = mReg
+		const isReg = mMod == 3
+		const reg = if width == 8 then reg8(mRm) else mRm * 4
+		if kind <= 1 then
+			const imm = if width == 8 then next8() else nextImm()
+			if isReg then
+				return testRegImm(reg, imm, width, dp - start)
+			end
+			return testMem(-1, imm, width, dp - start)
+		end
+		const len = dp - start
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		const mask = if width == 8 then 0xFF elseif width == 16 then 0xFFFF else M32
+		if kind <= 3 then
+			return function()
+				const off = if isReg then 0 else band(r32(R, b) + r32(R, x) * s + d, m)
+				local a, v
+				if width == 32 then
+					a = if isReg then r32(R, reg) else rd32(sg, off)
+					v = if kind == 2 then mask - a else band(-a, mask)
+					if isReg then
+						w32(R, reg, v)
+					else
+						wr32(sg, off, v)
+					end
+				elseif width == 16 then
+					a = if isReg then r16(R, reg) else rd16(sg, off)
+					v = if kind == 2 then mask - a else band(-a, mask)
+					if isReg then
+						w16(R, reg, v)
+					else
+						wr16(sg, off, v)
+					end
+				else
+					a = if isReg then r8(R, reg) else rd8(sg, off)
+					v = if kind == 2 then mask - a else band(-a, mask)
+					if isReg then
+						w8(R, reg, v)
+					else
+						wr8(sg, off, v)
+					end
+				end
+				if kind == 3 then
+					lk, la, lb, lraw, lm = 2, 0, a, -a, mask
+				end
+				ip += len
+			end
+		end
+		if width ~= 32 or kind == 7 then
+			return nil
+		end
+		return function()
+			const v = if isReg
+				then r32(R, reg)
+				else rd32(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			const ax = r32(R, 0)
+			if kind == 6 then
+				if v == 0 or r32(R, 8) ~= 0 then
+					slow() -- #DE and 64-bit dividends
+					return
+				end
+				const q = ax // v
+				w32(R, 0, q)
+				w32(R, 8, ax - q * v)
+			else
+				local l, h = mul32(ax, v)
+				if kind == 5 then
+					-- Signed high half from the unsigned product
+					if ax >= 0x80000000 then
+						h -= v
+					end
+					if v >= 0x80000000 then
+						h -= ax
+					end
+					h = band(h, M32)
+				end
+				w32(R, 0, l)
+				w32(R, 8, h)
+				setCfOf(h ~= (if kind == 5 and l >= 0x80000000 then M32 else 0))
+			end
+			ip += len
+		end
+	end
+	B[0xF6], B[0xF7] = group3, group3
+
+	-- IMUL r, r/m[, imm]
+	local function imul(start: number, op: number): Op?
+		modrm()
+		local imm = -1
+		if op == 0x6B then
+			imm = band(nextS8(), if O32 then M32 else 0xFFFF)
+		elseif op == 0x69 then
+			imm = nextImm()
+		end
+		const len = dp - start
+		const dst = mReg * 4
+		const isReg = mMod == 3
+		const src = mRm * 4
+		const wide = O32
+		const factor = imm
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const off = if isReg then 0 else band(r32(R, b) + r32(R, x) * s + d, m)
+			if wide then
+				const a = if isReg then r32(R, src) else rd32(sg, off)
+				const v = if factor < 0 then r32(R, dst) else factor
+				const prod = (if a >= 0x80000000 then a - 4294967296 else a)
+					* (if v >= 0x80000000 then v - 4294967296 else v)
+				if prod >= -2147483648 and prod <= 2147483647 then
+					w32(R, dst, band(prod, M32))
+					setCfOf(false)
+				else
+					const l = mul32(a, v)
+					w32(R, dst, l)
+					setCfOf(true)
+				end
+			else
+				const a = if isReg then r16(R, src) else rd16(sg, off)
+				const v = if factor < 0 then r16(R, dst) else factor
+				const prod = (if a >= 0x8000 then a - 0x10000 else a)
+					* (if v >= 0x8000 then v - 0x10000 else v)
+				w16(R, dst, band(prod, 0xFFFF))
+				setCfOf(prod < -0x8000 or prod > 0x7FFF)
+			end
+			ip += len
+		end
+	end
+	B[0x69], B[0x6B], B0F[0xAF] = imul, imul, imul
+
+	-- CMC/CLC/STC/CLD/STD
+	local function flagOp(clear: number, set: number, flip: number): Builder
+		const keep = bnot(clear)
+		return function(start: number): Op?
+			const len = dp - start
+			return function()
+				if lk ~= 0 then
+					syncFlags()
+				end
+				cpu.flags = bxor(bor(band(cpu.flags, keep), set), flip)
+				ip += len
+			end
+		end
+	end
+	B[0xF5], B[0xF8], B[0xF9] = flagOp(0, 0, 1), flagOp(1, 0, 0), flagOp(0, 1, 0)
+	B[0xFC], B[0xFD] = flagOp(0x400, 0, 0), flagOp(0, 0x400, 0)
+
+	-- String instructions. One element at a time through the accessors above,
+	-- except that a forward REP MOVS/STOS inside one page of plain RAM is one
+	-- buffer.copy / fill. Kinds: 0 MOVS, 1 CMPS, 2 STOS, 3 LODS, 4 SCAS
+	const STRING_KIND: { [number]: number } =
+		{ [0xA4] = 0, [0xA6] = 1, [0xAA] = 2, [0xAC] = 3, [0xAE] = 4 }
+	local function element(kind: number, sz: number, sg: number, wide: boolean, step: number)
+		const si = if wide then r32(R, 24) else r16(R, 24)
+		const di = if wide then r32(R, 28) else r16(R, 28)
+		local v = 0
+		if kind ~= 2 and kind ~= 4 then
+			v = if sz == 4 then rd32(sg, si) elseif sz == 2 then rd16(sg, si) else rd8(sg, si)
+		else
+			v = if sz == 4 then r32(R, 0) elseif sz == 2 then r16(R, 0) else r8(R, 0)
+		end
+		if kind == 0 or kind == 2 then
+			if sz == 4 then
+				wr32(0, di, v)
+			elseif sz == 2 then
+				wr16(0, di, v)
+			else
+				wr8(0, di, v)
+			end
+		elseif kind == 3 then
+			if sz == 4 then
+				w32(R, 0, v)
+			elseif sz == 2 then
+				w16(R, 0, v)
+			else
+				w8(R, 0, v)
+			end
+		else
+			const b = if sz == 4 then rd32(0, di) elseif sz == 2 then rd16(0, di) else rd8(0, di)
+			const mask = if sz == 4 then M32 elseif sz == 2 then 0xFFFF else 0xFF
+			lk, la, lb, lraw, lm = 2, v, b, v - b, mask
+		end
+		if kind ~= 2 and kind ~= 4 then
+			if wide then
+				w32(R, 24, band(si + step, M32))
+			else
+				w16(R, 24, band(si + step, 0xFFFF))
+			end
+		end
+		if kind ~= 3 then
+			if wide then
+				w32(R, 28, band(di + step, M32))
+			else
+				w16(R, 28, band(di + step, 0xFFFF))
+			end
+		end
+	end
+	-- How many bytes from `off` on lie in one page that hits TLB `t`, inside the
+	-- segment, and their physical address (0, -1 when the first one does not).
+	local function span(t: buffer, seg: number, off: number, top: number): (number, number)
+		const last = math.min(rf64(S, seg + 16), top)
+		if off > last or off < rf64(S, seg + 8) then
+			return 0, -1
+		end
+		const lin = rf64(S, seg) + off
+		const slot = band(rshift(lin, 9), 0x1FF8)
+		if r32(t, slot) ~= rshift(lin, 12) then
+			return 0, -1
+		end
+		const at = band(lin, 0xFFF)
+		return math.min(0x1000 - at, last - off + 1), r32(t, slot + 4) + at
+	end
+	local function bulk(kind: number, sz: number, sg: number, wide: boolean): boolean
+		const cx = if wide then r32(R, 4) else r16(R, 4)
+		if cx < 4 then
+			return false
+		end
+		const top = if wide then M32 else 0xFFFF
+		const si = if wide then r32(R, 24) else r16(R, 24)
+		const di = if wide then r32(R, 28) else r16(R, 28)
+		local room, dst = span(WT, 0, di, top)
+		local src = 0
+		if kind == 0 then
+			const sourceRoom, sourcePhys = span(RT, sg, si, top)
+			room = math.min(room, sourceRoom)
+			src = sourcePhys
+		end
+		const count = math.min(cx, room // sz)
+		if count < 2 or dst < 0 or src < 0 then
+			return false
+		end
+		const bytes = count * sz
+		if kind == 0 then
+			-- A forward copy onto its own tail repeats the pattern, which
+			-- buffer.copy (a memmove) would not.
+			if src < dst and src + bytes > dst then
+				return false
+			end
+			buffer.copy(MEM, dst, MEM, src, bytes)
+			if wide then
+				w32(R, 24, band(si + bytes, M32))
+			else
+				w16(R, 24, band(si + bytes, 0xFFFF))
+			end
+		else
+			const al, value = r8(R, 0), r32(R, 0)
+			if sz == 1 or value == al * 0x1010101 then
+				buffer.fill(MEM, dst, al, bytes)
+			elseif sz == 2 then
+				for at = dst, dst + bytes - 2, 2 do
+					w16(MEM, at, band(value, 0xFFFF))
+				end
+			else
+				for at = dst, dst + bytes - 4, 4 do
+					w32(MEM, at, value)
+				end
+			end
+		end
+		if wide then
+			w32(R, 28, band(di + bytes, M32))
+			w32(R, 4, cx - count)
+		else
+			w16(R, 28, band(di + bytes, 0xFFFF))
+			w16(R, 4, cx - count)
+		end
+		return true
+	end
+	local function stringOp(start: number, op: number): Op?
+		const kind = STRING_KIND[band(op, 0xFE)]
+		const sz = if band(op, 1) == 0 then 1 elseif O32 then 4 else 2
+		const sg = if segOverride >= 0 then segOverride else SEG_DS
+		const wide = A32
+		const len = dp - start
+		const mode = rep
+		if mode == 0 then
+			return function()
+				element(kind, sz, sg, wide, if band(cpu.flags, 0x400) ~= 0 then -sz else sz)
+				ip += len
+			end
+		end
+		const compares = kind == 1 or kind == 4
+		const bulky = kind == 0 or kind == 2
+		return function()
+			const down = band(cpu.flags, 0x400) ~= 0
+			const step = if down then -sz else sz
+			while true do
+				const cx = if wide then r32(R, 4) else r16(R, 4)
+				if cx == 0 then
+					break
+				end
+				if not (bulky and not down and bulk(kind, sz, sg, wide)) then
+					element(kind, sz, sg, wide, step)
+					if wide then
+						w32(R, 4, cx - 1)
+					else
+						w16(R, 4, cx - 1)
+					end
+					-- REPE (1) stops on a difference, REPNE (2) on a match.
+					if compares and (la == lb) ~= (mode == 1) then
+						break
+					end
+				end
+			end
+			ip += len
+		end
+	end
+	for op in STRING_KIND do
+		B[op] = stringOp
+		B[op + 1] = stringOp
+	end
+
+	-- Decode the instruction at `ip`; nil leaves it to the interpreter.
+	local function decode(): Op?
+		const start = ip + physDelta
+		const last = hi + physDelta
+		if start + 16 > buffer.len(MEM) then
+			return nil
+		end
+		dp = start
+		O32, A32 = D32, D32
+		segOverride = -1
+		rep = 0
+		local op = next8()
+		while true do
+			if op == 0x66 then
+				O32 = not D32
+			elseif op == 0x67 then
+				A32 = not D32
+			elseif op == 0xF2 then
+				rep = 2
+			elseif op == 0xF3 then
+				rep = 1
+			elseif op ~= 0xF0 then
+				const seg = SEG_OF_PREFIX[op]
+				if seg == nil then
+					break
+				end
+				segOverride = seg
+			end
+			if dp - start > 4 then
+				return nil
+			end
+			op = next8()
+		end
+		local builder
+		if op == 0x0F then
+			op = next8()
+			builder = B0F[op]
+		else
+			builder = B[op]
+		end
+		if builder == nil then
+			return nil
+		end
+		const f = builder(start, op)
+		-- An instruction that leaves the page or the segment is fetched (and
+		-- faults) byte by byte in the interpreter.
+		if dp - 1 > last or ip + (dp - start) > ipMask then
+			return nil
+		end
+		return f
+	end
+
+	-- No decoded instruction at `ip`: move the window, decode, then execute.
+	local function miss()
+		if ip < lo or ip > hi then
+			if ip > ipMask then
+				if ip > ipMask + 15 then
+					slow() -- an IRETD to 16-bit code with a wild EIP
+					return
+				end
+				ip = band(ip, ipMask) -- ran off the end of the segment
+			end
+			settle()
+			if not seat() then
+				slow()
+				return
+			end
+			const at = r16(map, (ip + delta) * 2)
+			if at ~= 0 then
+				ops[at]()
+				return
+			end
+		end
+		const f = decode() or slow
+		if cached >= MAX_CACHED then
+			pages = {}
+			frames = {}
+			cached = 0
+			flushes += 1
+			flushData()
+			lo, hi = 1, 0
+			f()
+			return
+		end
+		const p = page
+		if p.count >= 8192 then
+			-- Rewritten over and over: drop the dead closures.
+			cached -= p.count
+			p.count = 0
+			table.clear(p.ops)
+			buffer.fill(p.map, 0, 0)
+		end
+		p.count += 1
+		cached += 1
+		p.ops[p.count] = f
+		w16(p.map, (ip + delta) * 2, p.count)
+		f()
+	end
+
+	----------------------------------------------------------------- interface
+	-- Run up to `limit` instructions; returns how many ran. Stops early when the
+	-- machine loop has something to do (interrupt, HLT, exit, reset vector). A
+	-- guest fault unwinds through here with the CPU's abort token; the caller
+	-- then asks abort() for the count.
+	local function run(limit: number, machine: any): number
+		owner = machine
+		n = 0
+		retired = 0
+		lim = limit
+		lk = 0
+		refresh()
+		if cpu.irqDelay > 0 then
+			n = 1
+			slow()
+		end
+		while n < lim do
+			n += 1
+			if ip >= lo and ip <= hi then
+				const at = r16(map, (ip + delta) * 2)
+				if at ~= 0 then
+					ops[at]()
+				else
+					miss()
+				end
+			else
+				miss()
+			end
+		end
+		if lk ~= 0 then
+			syncFlags()
+		end
+		cpu.ip = ip
+		cpu.tsc += n - retired
+		return n
+	end
+
+	-- Instruction number n of the run threw; everything before it retired.
+	local function abort(): number
+		lk = 0
+		lo, hi = 1, 0
+		if n > retired then
+			cpu.tsc += n - 1 - retired
+		end
+		return n
+	end
+
+	return {
+		run = run,
+		abort = abort,
+		stats = function()
+			return { cached = cached, flushes = flushes, slow = slowSteps }
+		end,
+	}
+end
+
+return Fast
