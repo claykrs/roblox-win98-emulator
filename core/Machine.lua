@@ -1094,6 +1094,12 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	const kbc = self.kbc
 	const ide = self.ide
 	const ide2 = self.ide2
+	const channels: { any } = {}
+	for _, channel in { ide or false, ide2 or false } :: { any } do
+		if channel then
+			channels[#channels + 1] = channel
+		end
+	end
 	const ne2000 = self.ne2000
 	const sb16 = self.sb16
 	const fdc = self.fdc
@@ -1143,12 +1149,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				end
 				-- Retire pending PIO write completions (BSY -> DRDY + INTRQ) so guest
 				-- drivers observe the device-busy commit period of a real device.
-				for _ = 1, pending do
-					if ide and ide.writeDoneCycles > 0 then
-						ide:advance()
-					end
-					if ide2 and ide2.writeDoneCycles > 0 then
-						ide2:advance()
+				for _, channel in channels do
+					for _ = 1, math.min(pending, channel.writeDoneCycles) do
+						channel:advance()
 					end
 				end
 				if pic then
