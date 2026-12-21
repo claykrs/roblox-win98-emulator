@@ -63,7 +63,7 @@ See [status](#status) for what is left.
 | Chipset | Dual 8259 PIC, 8254 PIT, MC146818 RTC (alarm + periodic IRQ8, configurable date), 8237 DMA, i440FX/PIIX3 PCI |
 | Storage | IDE/ATAPI with PIO, bus-master DMA and packet commands; floppy controller |
 | Video | VGA text, planar 16-colour, mode 13h, unchained mode X, VBE/Bochs SVGA; optional Cirrus CL-GD5446 (PCI 1013:00B8, banked + linear VRAM, 8/15/16/24/32 bpp, BitBLT engine, hardware cursor) |
-| Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, receive queue resets on FIFO mode changes, internal loopback isolated from host I/O), LPT |
+| Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, receive queue resets on FIFO mode changes, internal loopback isolated from host I/O), LPT1 with ACK handshake |
 | Network / audio | NE2000 Ethernet with a host-side virtual ISP (DHCP/DNS/TCP/HTTP), Sound Blaster 16 |
 | Snapshots | Delta checkpoints of the whole machine — resume a multi-hour install in seconds |
 
@@ -110,6 +110,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 high colour | ✅ with `video = "cirrus"` Plug and Play installs "Cirrus Logic 5446 PCI" from the CD, and Display Properties switches to 800×600, 1024×768 and 1280×1024 High Color without a restart (`docs/images/win98-cirrus-800x600.png`, `win98-cirrus-1024x768.png`); text, icons and windows are drawn by the emulated BitBLT engine. Studio Play boots the same disk to the 800×600 desktop in ~1G steps (`docs/images/roblox-studio-cirrus.jpg`, `mkplace.py win98 --cirrus`, with the driver already installed on the disk) |
 | Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 KB reach the host sink). Roblox has no API to play generated samples, so the Studio shell stays silent |
 | Windows 98 network | ✅ the built-in NE2000 driver gets a DHCP lease (10.0.2.15) from the virtual ISP, `ping rvpc.local` answers, and Internet Explorer loads `http://rvpc.local/` (`docs/images/win98-ie-network.png`) |
+| Windows 98 COM1 / LPT1 | ✅ `echo hello>com1` and `copy file lpt1` from an MS-DOS Prompt reach the host byte for byte, the Modems wizard sends its `AT` probes through the Windows serial driver and IRQ4, and Device Manager lists both ports without a warning (`docs/images/win98-ports.png`). Printing from Windows applications is untested |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
 | Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~13 min (~1.2B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
