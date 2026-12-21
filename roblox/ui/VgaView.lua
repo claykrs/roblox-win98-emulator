@@ -20,6 +20,7 @@ const VgaView = {}
 VgaView.__index = VgaView
 
 const RETRY_SECONDS = 5
+const MAX_IMAGE = 1024 -- largest EditableImage side Roblox accepts
 const BLINK_TICKS_PER_SECOND = 30 -- the unit of Vga.tickBlink
 
 -- A VGA monitor shows every standard mode on the same 4:3 tube: 640x400
@@ -176,33 +177,87 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			parent:GetPropertyChangedSignal("AbsoluteSize"):Connect(applyIntegerScale)
 	end
 
+	-- Releases the current images and any extra tile labels.
+	local tiles: { any } = {}
+	local function releaseTiles()
+		for _, tile in tiles do
+			if tile.image.Destroy then
+				tile.image:Destroy()
+			end
+			if tile.label ~= imageLabel then
+				tile.label:Destroy()
+			end
+		end
+		tiles = {}
+	end
+
 	local function attach(width: number, height: number)
 		if self._destroyed then
 			return
 		end
-		const image = createEditableImage(width, height)
-		if not image then
-			status.Text = "EditableImage unavailable on this client"
-			status.Visible = true
-			self.RetryAt = os.clock() + RETRY_SECONDS
-			return
-		end
-
-		const okContent = pcall(function()
-			imageLabel.ImageContent = Content.fromObject(image)
-		end)
-		if not okContent then
-			if image.Destroy then
-				image:Destroy()
+		releaseTiles()
+		-- An EditableImage is at most MAX_IMAGE pixels on a side, so a larger
+		-- mode (1280x1024) is shown as a grid of images, each in its own label.
+		const columns = math.ceil(width / MAX_IMAGE)
+		const rows = math.ceil(height / MAX_IMAGE)
+		const tileWidth = math.ceil(width / columns)
+		const tileHeight = math.ceil(height / rows)
+		local failure = nil
+		for row = 0, rows - 1 do
+			for column = 0, columns - 1 do
+				const x = column * tileWidth
+				const y = row * tileHeight
+				const w = math.min(tileWidth, width - x)
+				const h = math.min(tileHeight, height - y)
+				const image = createEditableImage(w, h)
+				if not image then
+					failure = "EditableImage unavailable on this client"
+					break
+				end
+				local label = imageLabel
+				if columns * rows > 1 then
+					label = Instance.new("ImageLabel")
+					label.Name = "Tile"
+					label.BackgroundTransparency = 1
+					label.BorderSizePixel = 0
+					label.Position = UDim2.fromScale(x / width, y / height)
+					label.Size = UDim2.fromScale(w / width, h / height)
+					label.ScaleType = Enum.ScaleType.Stretch
+					label.ResampleMode = Enum.ResamplerMode.Pixelated
+					label.Parent = imageLabel
+				end
+				table.insert(
+					tiles,
+					{ image = image, label = label, x = x, y = y, width = w, height = h }
+				)
+				const okContent = pcall(function()
+					label.ImageContent = Content.fromObject(image)
+				end)
+				if not okContent then
+					failure = "Content.fromObject unavailable on this client"
+					break
+				end
 			end
-			status.Text = "Content.fromObject unavailable on this client"
+			if failure then
+				break
+			end
+		end
+		if failure then
+			releaseTiles()
+			status.Text = failure
 			status.Visible = true
 			self.RetryAt = os.clock() + RETRY_SECONDS
 			return
 		end
+		if columns * rows > 1 then
+			pcall(function()
+				imageLabel.ImageContent = Content.none
+			end)
+		end
+		const myTiles = tiles
 
 		status.Visible = false
-		self.EditableImage = image
+		self.EditableImage = tiles[1].image
 		self._width = width
 		self._height = height
 		self.RetryAt = 0
@@ -216,9 +271,18 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		local regionBuffers: { [number]: buffer } = {}
 		local regionCount = 0
 
-		local function packRegion(pixels: buffer, frameWidth: number, rect: any): buffer
-			const regionWidth = rect.width
-			const regionHeight = rect.height
+		-- Copy rect (x, y, width, height in frame pixels) out of a source whose
+		-- top-left pixel is (sourceX, sourceY) and rows are sourceWidth wide.
+		local function packRegion(
+			pixels: buffer,
+			sourceWidth: number,
+			sourceX: number,
+			sourceY: number,
+			x: number,
+			y: number,
+			regionWidth: number,
+			regionHeight: number
+		): buffer
 			const regionBytes = regionWidth * regionHeight * 4
 			local regionBuffer = regionBuffers[regionBytes]
 			if not regionBuffer then
@@ -232,7 +296,7 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			end
 			const rowBytes = regionWidth * 4
 			for row = 0, regionHeight - 1 do
-				const source = ((rect.y + row) * frameWidth + rect.x) * 4
+				const source = ((y - sourceY + row) * sourceWidth + x - sourceX) * 4
 				buffer.copy(regionBuffer, row * rowBytes, pixels, source, rowBytes)
 			end
 			return regionBuffer
@@ -241,26 +305,49 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		self.Sink = VgaSink.new(
 			vga,
 			function(pixels: buffer, frameWidth: number, frameHeight: number, rect: any)
-				if self._destroyed or self.EditableImage ~= image then
+				if self._destroyed or tiles ~= myTiles then
 					return
 				end
 				const regionBytes = rect.width * rect.height * 4
 				const fullBytes = frameWidth * frameHeight * 4
+				-- The sink hands over either the packed rectangle or the full frame.
+				local sourceWidth, sourceX, sourceY
+				if buffer.len(pixels) == regionBytes then
+					sourceWidth, sourceX, sourceY = rect.width, rect.x, rect.y
+				elseif buffer.len(pixels) == fullBytes then
+					sourceWidth, sourceX, sourceY = frameWidth, 0, 0
+				end
 				const okWrite, err = pcall(function()
-					if buffer.len(pixels) == regionBytes then
-						image:WritePixelsBuffer(
-							Vector2.new(rect.x, rect.y),
-							Vector2.new(rect.width, rect.height),
-							pixels
-						)
-					elseif buffer.len(pixels) == fullBytes then
-						image:WritePixelsBuffer(
-							Vector2.new(rect.x, rect.y),
-							Vector2.new(rect.width, rect.height),
-							packRegion(pixels, frameWidth, rect)
-						)
-					else
+					if not sourceWidth then
 						error("unexpected VGA buffer length")
+					end
+					for _, tile in myTiles do
+						const x0 = math.max(rect.x, tile.x)
+						const y0 = math.max(rect.y, tile.y)
+						const x1 = math.min(rect.x + rect.width, tile.x + tile.width)
+						const y1 = math.min(rect.y + rect.height, tile.y + tile.height)
+						if x1 > x0 and y1 > y0 then
+							const whole = sourceWidth == x1 - x0
+								and sourceX == x0
+								and sourceY == y0
+								and buffer.len(pixels) == (x1 - x0) * (y1 - y0) * 4
+							tile.image:WritePixelsBuffer(
+								Vector2.new(x0 - tile.x, y0 - tile.y),
+								Vector2.new(x1 - x0, y1 - y0),
+								if whole
+									then pixels
+									else packRegion(
+										pixels,
+										sourceWidth,
+										sourceX,
+										sourceY,
+										x0,
+										y0,
+										x1 - x0,
+										y1 - y0
+									)
+							)
+						end
 					end
 				end)
 				if not okWrite then
@@ -269,9 +356,7 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 					self.Sink = nil
 					self.EditableImage = nil
 					self.RetryAt = os.clock() + RETRY_SECONDS
-					if image.Destroy then
-						image:Destroy()
-					end
+					releaseTiles()
 				end
 			end
 		)
@@ -291,9 +376,6 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 		const height = vga:height()
 		if self.Sink and (width ~= self._width or height ~= self._height) then
 			self.Sink = nil
-			if self.EditableImage and self.EditableImage.Destroy then
-				self.EditableImage:Destroy()
-			end
 			self.EditableImage = nil
 			attach(width, height)
 			return
@@ -324,9 +406,7 @@ function VgaView.new(vga: any, parent: Instance, options: Options?): VgaView
 			resizeConnection:Disconnect()
 		end
 		self.Sink = nil
-		if self.EditableImage and self.EditableImage.Destroy then
-			self.EditableImage:Destroy()
-		end
+		releaseTiles()
 		self.EditableImage = nil
 		frame:Destroy()
 	end

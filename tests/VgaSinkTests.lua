@@ -208,6 +208,67 @@ T("roblox_view_uploads_changes_and_follows_its_parent", function(expect)
 	expect(not connected, "resize connection leaked")
 end)
 
+T("roblox_view_tiles_modes_wider_than_1024", function(expect)
+	-- Roblox refuses an EditableImage over 1024 pixels on a side.
+	const images = {}
+	const view = loadRoblox("roblox/ui/VgaView.lua", {
+		Content = {
+			fromObject = function(image)
+				return image
+			end,
+		},
+		Instance = {
+			new = function(class)
+				const item = { ClassName = class, Destroy = function() end }
+				item.FindFirstChild = function() end
+				return item
+			end,
+		},
+		game = {
+			GetService = function()
+				return {
+					CreateEditableImage = function(_, options)
+						assert(options.Size.X <= 1024 and options.Size.Y <= 1024, "image too large")
+						const image = { size = options.Size, writes = {} }
+						image.Destroy = function()
+							image.destroyed = true
+						end
+						image.WritePixelsBuffer = function(_, position, size, pixels)
+							assert(buffer.len(pixels) == size.X * size.Y * 4, "buffer length")
+							assert(
+								position.X + size.X <= options.Size.X,
+								"write past the right edge"
+							)
+							table.insert(image.writes, { position, size })
+						end
+						table.insert(images, image)
+						return image
+					end,
+				}
+			end,
+		},
+		script = { Parent = { Parent = { Rvpc = { VgaSink = VgaSink } } } },
+	})
+	const vga = Vga.new(Memory.new(1024 * 1024))
+	vga:setMode(0x12)
+	const screen = view.new(vga, {
+		IsA = function()
+			return false
+		end,
+	}, {})
+	expect(#images == 1, "one image for 640x480")
+	vga:setVbeMode(1280, 1024, 32, true)
+	screen:Poll()
+	expect(#images == 3 and images[1].destroyed, "1280x1024 did not make two tiles")
+	expect(images[2].size.X == 640 and images[3].size.X == 640, "tile widths")
+	expect(#images[2].writes == 1 and #images[3].writes == 1, "each tile gets the first frame")
+	expect(images[3].writes[1][1].X == 0 and images[3].writes[1][2].X == 640, "right tile write")
+	vga:setMode(0x12)
+	screen:Poll()
+	expect(#images == 4 and images[2].destroyed and images[3].destroyed, "tiles not released")
+	screen:Destroy()
+end)
+
 T("frame_budget_adapts", function(expect)
 	const FrameBudget = loadRoblox("roblox/client/FrameBudget.lua")
 	-- A 60 Hz display: a frame is late when the rest of the game (`other`) and
