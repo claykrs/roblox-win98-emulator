@@ -160,8 +160,9 @@ T("sb16_rates_block_and_speaker", function(expect)
 	expect(#frames == 1 and buffer.readu8(frames[1], 0) == 0x80, "direct DAC")
 	writeCommand(sb, 0xD3)
 	expect(not sb.speakerOn, "speaker did not turn off")
+	-- A DSP 4 keeps playing with the speaker "off"; only D8h reports it.
 	writeCommand(sb, 0x10, { 0x81 })
-	expect(#frames == 1, "speaker off still emitted audio")
+	expect(#frames == 2, "speaker off muted a DSP 4")
 end)
 
 T("dsp_write_status_reads_ready", function(expect)
@@ -249,7 +250,7 @@ T("sixteen_bit_playback_uses_the_high_dma_channel", function(expect)
 	dma:out8(0x8B, 0x02)
 	dma:out8(0xD6, 0x49) -- single, read, channel 5
 	dma:out8(0xD4, 0x01) -- unmask channel 5
-	writeCommand(sb, 0xD1)
+	-- No D1h first: the Windows 98 driver never turns the speaker on.
 	writeCommand(sb, 0xB0, { 0x10, 0x01, 0x00 }) -- signed mono, two samples
 	expect(#frames == 1 and buffer.len(frames[1]) == 2, "16-bit block not played")
 	expect(

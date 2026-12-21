@@ -275,11 +275,9 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		queueByte(self, self.versionMinor)
 	elseif command == 0x10 then
 		self.lastDac = params[1] or 0
-		if self.speakerOn then
-			const sample = buffer.create(1)
-			buffer.writeu8(sample, 0, self.lastDac)
-			self.sink(sample)
-		end
+		const sample = buffer.create(1)
+		buffer.writeu8(sample, 0, self.lastDac)
+		self.sink(sample)
 	elseif command == 0x0E then
 		self.aspRegs[params[1]] = params[2]
 	elseif command == 0x0F then
@@ -376,9 +374,9 @@ function Sb16.pump(self: Sb16): number
 		return 0 -- DREQ stays up until the driver unmasks the channel
 	end
 	const count = buffer.len(samples)
-	if self.speakerOn then
-		self.sink(toUnsigned8(self, samples))
-	end
+	-- A DSP 4 does not mute its output on D3h; D1h/D3h only change what D8h
+	-- reports. The Windows 98 driver never sends D1h.
+	self.sink(toUnsigned8(self, samples))
 	self.remaining -= count
 	if self.remaining <= 0 then
 		raiseIrq(self, self.sixteen)
