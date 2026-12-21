@@ -37,6 +37,23 @@ T("loopback_tx_rx", function(expect)
 	expect(not uart:rxAvailable(), "RX queue not drained")
 end)
 
+T("internal_loopback_isolates_host_input", function(expect)
+	const uart = Uart.new(Uart.loopbackBackend())
+	uart:out8(0x3F8, 0x41) -- waiting at the backend
+	uart:out8(0x3FC, 0x18) -- LOOP + OUT2
+	uart:out8(0x3F9, 0x01)
+	expect(not uart:takeIrq(), "host input raised IRQ4 during loopback")
+	expect(band(uart:in8(0x3FD), 1) == 0, "host input visible in LSR")
+	uart:out8(0x3F8, 0x55)
+	expect(uart:takeIrq(), "missing internal RX interrupt")
+	expect(uart:in8(0x3F8) == 0x55, "host byte displaced diagnostic byte")
+	expect(not uart:takeIrq(), "loopback did not drain")
+	uart:out8(0x3FC, 0x08)
+	expect(uart:takeIrq(), "missing host RX interrupt after loopback")
+	expect(uart:in8(0x3F8) == 0x41, "host byte lost")
+	expect(not uart:rxAvailable(), "diagnostic byte leaked to backend")
+end)
+
 T("rx_irq_and_iir", function(expect)
 	const uart = Uart.new(Uart.loopbackBackend())
 	uart:out8(0x3FC, 0x0B) -- DTR, RTS, OUT2

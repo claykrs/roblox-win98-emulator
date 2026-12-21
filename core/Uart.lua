@@ -74,7 +74,8 @@ end
 -- Pull one byte from the host backend. Called from the IRQ pump and on a
 -- register read so polled and interrupt-driven guests both see input.
 function Uart.poll(self: Uart)
-	if #self.rx >= Uart.RX_CAPACITY then
+	-- Internal loopback disconnects the external receiver.
+	if band(self.mcr, 0x10) ~= 0 or #self.rx >= Uart.RX_CAPACITY then
 		return
 	end
 	const backend = self.backend
