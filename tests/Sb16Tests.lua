@@ -184,7 +184,87 @@ T("dsp_identification_and_irq_probe", function(expect)
 	sb:out8(0x224, 0x80)
 	expect(sb:in8(0x225) == 0x02, "mixer IRQ setup")
 	sb:out8(0x224, 0x81)
-	expect(sb:in8(0x225) == 0x02, "mixer DMA setup")
+	expect(sb:in8(0x225) == 0x22, "mixer DMA setup: DMA 1 and 5")
+end)
+
+T("dsp_copyright_string", function(expect)
+	const sb = Sb16.new()
+	resetDsp(sb)
+	sb:in8(0x22A) -- the reset's AAh
+	writeCommand(sb, 0xE3)
+	local text = ""
+	while band(sb:in8(0x22E), 0x80) ~= 0 do
+		const byte = sb:in8(0x22A)
+		if byte == 0 then
+			break
+		end
+		text ..= string.char(byte)
+	end
+	expect(text == "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.", "E3h: " .. text)
+end)
+
+T("asp_registers_answer_and_survive_a_reset", function(expect)
+	const sb = Sb16.new()
+	resetDsp(sb)
+	sb:in8(0x22A) -- the reset's AAh
+	writeCommand(sb, 0x0F, { 0x09 })
+	expect(sb:in8(0x22A) == 0xF8, "0Fh did not answer")
+	writeCommand(sb, 0x0E, { 0x05, 0xAB })
+	resetDsp(sb)
+	sb:in8(0x22A)
+	writeCommand(sb, 0x0F, { 0x05 })
+	expect(sb:in8(0x22A) == 0xAB, "ASP register lost on reset")
+end)
+
+T("mixer_selects_irq_and_dma_channels", function(expect)
+	const sb = Sb16.new()
+	sb:out8(0x224, 0x80)
+	sb:out8(0x225, 0x04)
+	expect(sb.irq == 7 and sb:in8(0x225) == 0x04, "IRQ7 select")
+	sb:out8(0x224, 0x81)
+	sb:out8(0x225, 0x82)
+	expect(sb.dmaChannel == 1 and sb.dma16Channel == 7, "DMA 1/7 select")
+	expect(sb:in8(0x225) == 0x82, "81h readback")
+	sb:out8(0x224, 0x81)
+	sb:out8(0x225, 0x01)
+	expect(sb.dmaChannel == 0 and sb.dma16Channel == nil, "no 16-bit channel")
+	sb:out8(0x224, 0x00)
+	sb:out8(0x225, 0x00) -- mixer reset keeps the resource selection
+	expect(sb.irq == 7 and sb.dmaChannel == 0, "mixer reset changed resources")
+end)
+
+T("sixteen_bit_playback_uses_the_high_dma_channel", function(expect)
+	const dma, memory = newDma()
+	const frames, sink = collectSink()
+	const sb = Sb16.new({ dma = dma, sink = sink })
+	resetDsp(sb)
+	-- Two signed 16-bit samples at 0x20000 on DMA 5 (word address, word count).
+	buffer.writeu16(memory, 0x20000, 0x7F00)
+	buffer.writeu16(memory, 0x20002, 0x8000)
+	dma:out8(0xD8, 0) -- clear the flip-flop
+	dma:out8(0xC4, 0x00)
+	dma:out8(0xC4, 0x00)
+	dma:out8(0xC6, 0x01) -- two words
+	dma:out8(0xC6, 0x00)
+	dma:out8(0x8B, 0x02)
+	dma:out8(0xD6, 0x49) -- single, read, channel 5
+	dma:out8(0xD4, 0x01) -- unmask channel 5
+	writeCommand(sb, 0xD1)
+	writeCommand(sb, 0xB0, { 0x10, 0x01, 0x00 }) -- signed mono, two samples
+	expect(#frames == 1 and buffer.len(frames[1]) == 2, "16-bit block not played")
+	expect(
+		buffer.readu8(frames[1], 0) == 0xFF and buffer.readu8(frames[1], 1) == 0x00,
+		"16-bit to u8"
+	)
+	expect(sb:takeIrq(), "16-bit IRQ")
+	sb:out8(0x224, 0x82)
+	expect(sb:in8(0x225) == 0x22, "82h reports a 16-bit interrupt")
+	sb:in8(0x22F)
+	expect(sb:in8(0x225) == 0x20, "22Fh did not acknowledge")
+	writeCommand(sb, 0xF2)
+	expect(sb:in8(0x225) == 0x21, "82h reports an 8-bit interrupt")
+	sb:in8(0x22E)
+	expect(sb:in8(0x225) == 0x20, "22Eh did not acknowledge")
 end)
 
 T("dsp4_commands_consume_three_parameters", function(expect)

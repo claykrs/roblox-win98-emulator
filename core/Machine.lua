@@ -1184,7 +1184,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 						end
 					end
 					if sb16 and sb16.irqPending and sb16:takeIrq() then
-						pic:raise(5)
+						pic:raise(sb16.irq)
 					end
 					if fdc and fdc.irqPending and fdc:takeIrq() then
 						pic:raise(6)
