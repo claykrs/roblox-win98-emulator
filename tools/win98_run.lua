@@ -13,6 +13,7 @@
 --
 -- Options (millions of steps): --budget (absolute), --steps (relative to --load), --save-at, --save-every (rolling
 -- checkpoints named <save>.<N>m), --verify, --verify-span.
+-- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
 
@@ -21,6 +22,7 @@ local process = require("@lune/process")
 local Memory = require("../core/Memory")
 local Cpu = require("../core/Cpu")
 local Vga = require("../core/Vga")
+local Cirrus = require("../core/Cirrus")
 local Pic = require("../core/Pic")
 local Pit = require("../core/Pit")
 local Cmos = require("../core/Cmos")
@@ -75,6 +77,7 @@ local function build()
 		Memory = Memory,
 		Cpu = Cpu,
 		Vga = Vga,
+		Cirrus = Cirrus,
 		Pic = Pic,
 		Pit = Pit,
 		Cmos = Cmos,
@@ -94,7 +97,14 @@ local function build()
 		memorySize = 32 * 1024 * 1024,
 		cpu = { cpuLevel = "486" },
 		rom = buffer.fromstring(fs.readFile("roms/bios-256k.bin")),
-		vgaRom = buffer.fromstring(fs.readFile("roms/vgabios-stdvga.bin")),
+		video = opts.video,
+		vgaRom = buffer.fromstring(
+			fs.readFile(
+				if opts.video == "cirrus"
+					then "roms/vgabios-cirrus.bin"
+					else "roms/vgabios-stdvga.bin"
+			)
+		),
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
 		cdrom = buffer.fromstring(fs.readFile(opts.iso)),
 		floppy = if bootImage then { image = bootImage } else nil,
@@ -405,6 +415,35 @@ if opts.unmask and opts.load then
 		m.pic.master.imr = bit32.band(m.pic.master.imr, bit32.bnot(bit32.lshift(1, irq)))
 	end
 	print("unmasked irq " .. irq)
+end
+
+-- --blit-log N: print the first N Cirrus BitBLTs (GR20-35 decoded) after loading.
+if opts.blitLog and m.cirrus then
+	local left = tonumber(opts.blitLog) :: number
+	local start = m.cirrus.startBlit
+	m.cirrus.startBlit = function(self)
+		if left > 0 then
+			left -= 1
+			local r = self:blitRegs()
+			print(
+				("BLIT %dx%d dst=%06X/%d src=%06X/%d mode=%02X ext=%02X rop=%02X fg=%X bg=%X clip=%d"):format(
+					r.width,
+					r.height,
+					r.dstAddr,
+					r.dstPitch,
+					r.srcAddr,
+					r.srcPitch,
+					r.mode,
+					r.modeExt,
+					r.rop,
+					r.fgColor,
+					r.bgColor,
+					r.dstLeftClip
+				)
+			)
+		end
+		return start(self)
+	end
 end
 
 local function checkpoint(path)

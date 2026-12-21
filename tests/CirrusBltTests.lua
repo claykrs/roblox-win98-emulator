@@ -441,7 +441,7 @@ T("system-memory copy takes dword-padded rows", function(e)
 	const state = CirrusBlt.start(
 		v,
 		MASK,
-		regs({ width = 3, height = 2, dstAddr = 0x10, dstPitch = 8, mode = 0x02 })
+		regs({ width = 3, height = 2, dstAddr = 0x10, dstPitch = 8, mode = 0x04 })
 	)
 	e(state ~= nil, "returns a CpuSource")
 	const done = feedAll(state, { 1, 2, 3, 0xEE, 4, 5, 6, 0xEE })
@@ -460,7 +460,7 @@ T("system-memory colour expand with dword granularity", function(e)
 			width = 12,
 			height = 2,
 			dstPitch = 16,
-			mode = 0x82,
+			mode = 0x84,
 			modeExt = 0x01,
 			fgColor = 0x77,
 			bgColor = 0x00,
@@ -478,7 +478,7 @@ T("system-memory colour expand packed rows swallow the closing pad", function(e)
 	const state = CirrusBlt.start(
 		v,
 		MASK,
-		regs({ width = 8, height = 3, dstPitch = 8, mode = 0x82, fgColor = 0x77 })
+		regs({ width = 8, height = 3, dstPitch = 8, mode = 0x84, fgColor = 0x77 })
 	)
 	e(CirrusBlt.feedByte(state, 0x80) == false, "row 0")
 	e(CirrusBlt.feedByte(state, 0x40) == false, "row 1")
@@ -491,7 +491,7 @@ end)
 T("system-memory colour pattern", function(e)
 	const v = vram()
 	const state =
-		CirrusBlt.start(v, MASK, regs({ width = 9, height = 1, dstAddr = 0x40, mode = 0x42 }))
+		CirrusBlt.start(v, MASK, regs({ width = 9, height = 1, dstAddr = 0x40, mode = 0x44 }))
 	const data = {}
 	for i = 0, 63 do
 		data[#data + 1] = i
@@ -552,7 +552,7 @@ T("transparency at 32 bpp and video-to-system blits are ignored", function(e)
 	const v = vram()
 	poke(v, 0x80, { 1, 2, 3, 4 })
 	CirrusBlt.start(v, MASK, regs({ width = 4, srcAddr = 0x80, mode = 0x38 }))
-	CirrusBlt.start(v, MASK, regs({ width = 4, srcAddr = 0x80, mode = 0x04 }))
+	CirrusBlt.start(v, MASK, regs({ width = 4, srcAddr = 0x80, mode = 0x02 }))
 	e(bytes(v, 0, 4) == "00 00 00 00", bytes(v, 0, 4))
 end)
 

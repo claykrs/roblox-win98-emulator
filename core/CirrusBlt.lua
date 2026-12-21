@@ -67,8 +67,8 @@ export type CpuSource = {
 
 -- GR30 bits.
 CirrusBlt.MODE_BACKWARD = 0x01
-CirrusBlt.MODE_MEMSYSSRC = 0x02
-CirrusBlt.MODE_MEMSYSDEST = 0x04
+CirrusBlt.MODE_MEMSYSSRC = 0x04
+CirrusBlt.MODE_MEMSYSDEST = 0x02
 CirrusBlt.MODE_TRANSPARENT = 0x08
 CirrusBlt.MODE_PATTERN = 0x40
 CirrusBlt.MODE_COLOREXPAND = 0x80

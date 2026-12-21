@@ -406,7 +406,7 @@ T("blit_runs_through_registers", function(expect)
 	expect(dirty, "blit destination marked dirty")
 	-- system-memory source through the BAR0 blit window: 4x2 bytes, rows padded
 	-- to dwords
-	blit(4, 2, 1024 * 20, 0, 0x02, 0x0D)
+	blit(4, 2, 1024 * 20, 0, 0x04, 0x0D)
 	vga:out8(0x3CE, 0x31)
 	expect(band(vga:in8(0x3CF), 0x01) ~= 0, "busy while waiting for CPU data")
 	m.mem:write32(0xE1000000, 0x44332211)

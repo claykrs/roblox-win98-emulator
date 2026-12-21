@@ -8,6 +8,9 @@ written to tools/out/ (git-ignored) and must never be published.
       RvpcBoot is tools/studio/Win98Boot.luau (disk streamed on demand), plus the
       Win98DiskBridge server script, HttpEnabled and an RvpcShellConfig. Start
       tools/studio/disk_serve.py with your own Windows 98 disk image first.
+  python tools/studio/mkplace.py win98 --cirrus
+      Same, with the Cirrus CL-GD5446 card and roms/vgabios-cirrus.bin (the disk
+      needs the Windows 98 Cirrus driver installed, see docs/WIN98.md).
 """
 import base64, os, re, sys
 
@@ -15,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 STUDIO = os.path.join(ROOT, "tools", "studio")
 variant = sys.argv[1] if len(sys.argv) > 1 else "freedos"
 assert variant in ("freedos", "win98"), "variant is freedos or win98"
+cirrus = "--cirrus" in sys.argv[2:]
 
 model = open(os.path.join(ROOT, "Rvpc.rbxmx"), encoding="utf-8").read()
 body = model[model.index("<Item"): model.rindex("</roblox>")]
@@ -58,7 +62,7 @@ def blobs(prefix, path):
 
 
 roms = blobs("Bios", os.path.join(ROOT, "roms", "bios-256k.bin"))
-roms += blobs("VgaBios", os.path.join(ROOT, "roms", "vgabios-stdvga.bin"))
+roms += blobs("VgaBios", os.path.join(ROOT, "roms", "vgabios-cirrus.bin" if cirrus else "vgabios-stdvga.bin"))
 extra_rs, services = "", ""
 if variant == "freedos":
     roms += blobs("Cd", os.path.join(ROOT, "media", "freedos-boot.iso"))
@@ -66,6 +70,10 @@ if variant == "freedos":
     out = os.path.join(ROOT, "tools", "out", "rvpc-test.rbxlx")
 else:
     boot_src = open(os.path.join(STUDIO, "Win98Boot.luau"), encoding="utf-8").read()
+    if cirrus:
+        boot_src = boot_src.replace("\t\tVga = Rvpc.Vga,\n", "\t\tVga = Rvpc.Vga,\n\t\tCirrus = Rvpc.Cirrus,\n", 1)
+        boot_src = boot_src.replace('\t\tvgaRom = rom("VgaBios"),', '\t\tvideo = "cirrus",\n\t\tvgaRom = rom("VgaBios"),', 1)
+        assert "Rvpc.Cirrus" in boot_src and 'video = "cirrus"' in boot_src, "Win98Boot.luau layout changed"
     extra_rs = script(
         "ModuleScript",
         "RvpcShellConfig",
