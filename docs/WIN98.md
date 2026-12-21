@@ -199,7 +199,8 @@ Windows media is **not** committed. Supply it locally:
   needs `roms/vgabios-cirrus.bin` from QEMU's pc-bios): on the first boot
   Windows installs "Cirrus Logic 5446 PCI" from the CD, then Display
   Properties → Settings offers larger screen areas and High Color; 800×600
-  High Color is verified. A checkpoint taken on one card does not resume on the
+  High Color, 1024×768 and 1280×1024 High Color are verified (answer Windows' "keep this
+  setting?" prompt within 15 seconds or it reverts). A checkpoint taken on one card does not resume on the
   other; cold-boot (`--reset-after-load 1`) when switching.
 - IE's first run starts the MSN / Internet Connection Wizard; mark it done
   with `HKCU\Software\Microsoft\Internet Connection Wizard` `Completed` =
