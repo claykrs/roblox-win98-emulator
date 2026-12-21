@@ -751,6 +751,8 @@ export type Vga = typeof(setmetatable(
 		dispPitch: number,
 		dispUnit: number,
 		dispBytes: number,
+		-- core/Cirrus.lua state when the machine has a CL-GD5446 (nil: stdvga)
+		cirrus: any?,
 	},
 	Vga
 ))
@@ -1696,6 +1698,12 @@ local function markPackedWrite(self: Vga, offset: number, length: number)
 	markRow(self, y1, 0, x1)
 end
 
+-- Dirty marking for a framebuffer write made outside the Vga entry points
+-- (core/Cirrus.lua writes VRAM directly).
+function Vga.markVbeWrite(self: Vga, offset: number, length: number)
+	markPackedWrite(self, offset, length)
+end
+
 -- The CRTC start address is a memory-address counter. Its unit depends on the
 -- addressing mode: CRTC 0x14 bit 6 selects doubleword (x4), otherwise CRTC
 -- 0x17 bit 6 selects byte (x1) or word (x2). Mode 12h is byte mode, mode 13h
@@ -2597,6 +2605,9 @@ function Vga.snapshotRegionRGBA(
 		blitUnchained(self, x0, y0, x1, y1)
 	else
 		blitPlanar(self, x0, y0, x1, y1)
+	end
+	if vbe and self.cirrus then
+		self.cirrus:drawCursor(x0, y0, x1, y1)
 	end
 	return self.rgba
 end

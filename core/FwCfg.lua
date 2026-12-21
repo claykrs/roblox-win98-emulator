@@ -108,7 +108,10 @@ local function buildDirectory(files: { { name: string, select: number, data: str
 	return table.concat(parts)
 end
 
-function FwCfg.new(memorySize: number, vgaRom: buffer?): FwCfg
+-- vgaRomName defaults to a "vgaroms/" file, which SeaBIOS runs without a PCI
+-- device. A "pciVVVV,DDDD.rom" name binds the ROM to that device instead, so
+-- the VGA BIOS can read its BARs (the Cirrus BIOS takes its LFB from BAR0).
+function FwCfg.new(memorySize: number, vgaRom: buffer?, vgaRomName: string?): FwCfg
 	local self = setmetatable({}, FwCfg) :: any
 	const e820 = buildE820(memorySize)
 	-- SeaBIOS matches bootorder entries against enumerated /pci paths. These
@@ -129,7 +132,7 @@ function FwCfg.new(memorySize: number, vgaRom: buffer?): FwCfg
 	}
 	if vgaRom then
 		files[#files + 1] = {
-			name = "vgaroms/vgabios-stdvga.bin",
+			name = vgaRomName or "vgaroms/vgabios-stdvga.bin",
 			select = 0x22,
 			data = buffer.tostring(vgaRom),
 		}

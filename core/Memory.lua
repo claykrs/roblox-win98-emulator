@@ -63,6 +63,10 @@ export type Memory = typeof(setmetatable(
 		-- CPU can drop decoded instructions (installed by core/Fast.lua).
 		codeHook: ((addr: number, size: number) -> ())?,
 		aperture: Aperture?,
+		-- extra device window routed to the aperture (Cirrus PCI BARs); empty
+		-- (0, 0) unless a device sets it, so stdvga only pays on open bus
+		highStart: number,
+		highEnd: number,
 		rom: buffer?,
 		romBase: number,
 		romSize: number,
@@ -94,6 +98,8 @@ function Memory.new(size: number?): Memory
 		romHighBase = 0,
 		romShadowed = false,
 		lowRomLockMask = 0,
+		highStart = 0,
+		highEnd = 0,
 	}, Memory)
 end
 
@@ -273,6 +279,9 @@ function Memory:read8(addr: number): number
 	if addr >= VBE_LFB_START and addr < VBE_LFB_END and self.aperture then
 		return self.aperture:read8(addr)
 	end
+	if addr >= self.highStart and addr < self.highEnd and self.aperture then
+		return self.aperture:read8(addr)
+	end
 	-- No ROM installed: preserve the legacy hypervisor's writable high segment.
 	if not rom and addr >= Memory.ROM_BASE and addr <= 0xFFFFF and addr < self.size then
 		return buffer.readu8(self.buf, addr)
@@ -299,6 +308,9 @@ function Memory:read16(addr: number): number
 		return self.aperture:read16(addr)
 	end
 	if addr >= VBE_LFB_START and addr + 1 < VBE_LFB_END and self.aperture then
+		return self.aperture:read16(addr)
+	end
+	if addr >= self.highStart and addr + 1 < self.highEnd and self.aperture then
 		return self.aperture:read16(addr)
 	end
 	return bor(self:read8(addr), lshift(self:read8(addr + 1), 8))
@@ -358,6 +370,10 @@ function Memory:write8(addr: number, value: number)
 		self.aperture:write8(addr, value)
 		return
 	end
+	if addr >= self.highStart and addr < self.highEnd and self.aperture then
+		self.aperture:write8(addr, value)
+		return
+	end
 	-- No ROM installed: keep the hypervisor stub window writable.
 	if not self.rom and addr >= Memory.ROM_BASE and addr <= 0xFFFFF and addr < self.size then
 		buffer.writeu8(self.buf, addr, band(value, 0xFF))
@@ -404,6 +420,10 @@ function Memory:write16(addr: number, value: number)
 		return
 	end
 	if addr >= VBE_LFB_START and addr + 1 < VBE_LFB_END and self.aperture then
+		self.aperture:write16(addr, value)
+		return
+	end
+	if addr >= self.highStart and addr + 1 < self.highEnd and self.aperture then
 		self.aperture:write16(addr, value)
 		return
 	end

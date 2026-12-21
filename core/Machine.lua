@@ -29,6 +29,7 @@ export type Deps = {
 	Memory: any,
 	Cpu: any,
 	Vga: any?,
+	Cirrus: any?,
 	Pic: any?,
 	Pit: any?,
 	Cmos: any?,
@@ -73,6 +74,9 @@ export type Config = {
 	timerInterval: number?,
 	rom: buffer?,
 	vgaRom: buffer?,
+	-- "cirrus" swaps the Bochs stdvga for a CL-GD5446 (needs deps.Cirrus and
+	-- vgabios-cirrus.bin); anything else keeps the stdvga.
+	video: string?,
 	hdd: buffer?,
 	cdrom: buffer?,
 	hdd2: buffer?,
@@ -88,6 +92,9 @@ export type Machine = typeof(setmetatable(
 		mem: any,
 		cpu: any,
 		vga: any?,
+		cirrus: any?,
+		cirrusBar0: number,
+		cirrusBar1: number,
 		pic: any?,
 		pit: any?,
 		cmos: any?,
@@ -190,7 +197,50 @@ local function configDword(config: { [number]: number }, offset: number): number
 	return value
 end
 
+-- CL-GD5446 header differences (QEMU pci_cirrus_vga): vendor 1013 device
+-- 00B8 revision 0, BAR0 32 MiB prefetchable (LFB + blit window), BAR1 4 KiB
+-- MMIO. A BAR holding its all-ones probe value reads back as the size mask.
+local function cirrusDword(machine: any, offset: number): number?
+	if offset == 0x00 then
+		return 0x00B81013
+	elseif offset == 0x08 then
+		return 0x03000000
+	elseif offset == 0x10 then
+		return bor(machine.cirrusBar0, 0x08)
+	elseif offset == 0x14 then
+		return machine.cirrusBar1
+	end
+	return nil
+end
+
+local function cirrusBarWrite(machine: any, offset: number, value: number)
+	if offset == 0x10 then
+		machine.cirrusBar0 = band(value, 0xFE000000)
+	else
+		machine.cirrusBar1 = band(value, 0xFFFFF000)
+	end
+	const bar0, bar1 = machine.cirrusBar0, machine.cirrusBar1
+	machine.cirrus:setBars(bar0, bar1)
+	-- Route the span of both BARs to the VGA aperture; addresses below 1 MiB
+	-- (unassigned or probing BARs) are never part of it.
+	local low, high = 0, 0
+	for _, range in { { bar0, 0x2000000 }, { bar1, 0x1000 } } do
+		if range[1] >= 0x100000 then
+			low = if high == 0 then range[1] else math.min(low, range[1])
+			high = math.max(high, range[1] + range[2])
+		end
+	end
+	machine.mem.highStart = low
+	machine.mem.highEnd = high
+end
+
 local function vgaDword(machine: any, offset: number): number
+	if machine.cirrus then
+		const value = cirrusDword(machine, offset)
+		if value then
+			return value
+		end
+	end
 	if offset == 0x00 then
 		return 0x11111234 -- Bochs VGA, vendor 1234 device 1111
 	elseif offset == 0x04 then
@@ -310,6 +360,8 @@ local function pciWrite(machine: any, address: number, value: number)
 	if bus == 0 and device == 2 and functionNumber == 0 then
 		if offset == 0x04 then
 			machine.vgaCommand = band(value, 0xFFFF)
+		elseif machine.cirrus and (offset == 0x10 or offset == 0x14) then
+			cirrusBarWrite(machine, offset, value)
 		elseif offset == 0x10 then
 			-- VGA LFB BAR0: 4 MiB memory BAR at 0xE0000000.
 			if value == 0xFFFFFFFF then
@@ -427,6 +479,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	if deps.Vga then
 		self.vga = deps.Vga.new(self.mem)
 		self.mem.aperture = self.vga
+		if cfg.video == "cirrus" then
+			if not deps.Cirrus then
+				error('video = "cirrus" needs deps.Cirrus')
+			end
+			self.cirrus = deps.Cirrus.new(self.vga)
+		end
 	end
 	if deps.Pic then
 		self.pic = deps.Pic.new()
@@ -462,7 +520,11 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		self.rtcState = cmos.rtc
 	end
 	if deps.FwCfg then
-		self.fwcfg = deps.FwCfg.new(self.mem.size, cfg.vgaRom)
+		self.fwcfg = deps.FwCfg.new(
+			self.mem.size,
+			cfg.vgaRom,
+			if self.cirrus then "pci1013,00b8.rom" else nil
+		)
 	end
 	if deps.Ide then
 		self.ide = deps.Ide.new({
@@ -545,6 +607,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	end
 	self.pciAddress = 0
 	self.vgaBar = 0xE0000000
+	self.cirrusBar0 = 0
+	self.cirrusBar1 = 0
+	if self.cirrus then
+		cirrusBarWrite(self, 0x10, 0xE0000000)
+		cirrusBarWrite(self, 0x14, 0xE2000000)
+	end
 	self.ideBars = { 0x1F0, 0x3F6, 0x170, 0x376, 0xC000 }
 	self.ideBarProbe = { false, false, false, false, false }
 	self.ideCommand = 0x00000007
