@@ -17,6 +17,9 @@ Physical memory is a flat byte buffer up to the configured size. The first
 1 MiB follows the PC map; A0000–AFFFF routes to the VGA aperture; B8000–BFFFF
 is colour text RAM; C0000–DFFFF is option-ROM shadow RAM; E0000–EFFFF is BIOS
 extension RAM; F0000–FFFFF is a writable shadow of the BIOS image's last 64 KiB.
+The i440FX PAM registers (config 59h–5Fh) are modelled per 16 KiB segment:
+once SeaBIOS marks a segment read-only (the F-segment and the option ROMs it
+loaded, such as the VGA BIOS at C0000) guest writes and DMA there are dropped.
 The full 256 KiB SeaBIOS image is also mapped read-only at `0xFFFC0000`
 (`0x100000000 - 256 KiB`), which is where 32-bit firmware and the reset vector
 can fetch it. A20M only forces bit 20 low; addresses above the configured RAM
