@@ -126,6 +126,8 @@ export type Cirrus = typeof(setmetatable(
 		blitSource: any?, -- CirrusBlt.CpuSource while a CPU-to-video blit runs
 		blitDirtyStart: number,
 		blitDirtyLength: number,
+		blitDirtyRows: number,
+		blitDirtyPitch: number,
 		blitCount: number,
 		displayKey: string,
 	},
@@ -180,6 +182,8 @@ function Cirrus.new(vga: any): Cirrus
 	self.blitSource = nil
 	self.blitDirtyStart = 0
 	self.blitDirtyLength = 0
+	self.blitDirtyRows = 0
+	self.blitDirtyPitch = 0
 	self.blitCount = 0
 	self.displayKey = ""
 	self:updateBank(0)
@@ -692,12 +696,14 @@ end
 function Cirrus.startBlit(self: Cirrus)
 	self.blitCount += 1
 	const regs = self:blitRegs()
-	-- Destination span for dirty marking; backward blits name the last byte.
+	-- Destination rectangle for dirty marking; backward blits name the last byte.
 	const span = (regs.height - 1) * regs.dstPitch + regs.width
 	self.blitDirtyStart = if band(regs.mode, CirrusBlt.MODE_BACKWARD) ~= 0
 		then regs.dstAddr - span + 1
 		else regs.dstAddr
-	self.blitDirtyLength = span
+	self.blitDirtyLength = regs.width
+	self.blitDirtyRows = regs.height
+	self.blitDirtyPitch = regs.dstPitch
 	const source = CirrusBlt.start(self.vga.vbeFramebuffer, ADDR_MASK, regs)
 	if source then
 		self.blitSource = source
@@ -709,7 +715,12 @@ function Cirrus.startBlit(self: Cirrus)
 end
 
 function Cirrus.finishBlit(self: Cirrus)
-	self.vga:markVbeWrite(math.max(self.blitDirtyStart, 0), self.blitDirtyLength)
+	self.vga:markVbeRect(
+		math.max(self.blitDirtyStart, 0),
+		self.blitDirtyLength,
+		self.blitDirtyRows,
+		self.blitDirtyPitch
+	)
 	self:resetBlit()
 end
 

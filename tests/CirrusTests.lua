@@ -404,6 +404,19 @@ T("blit_runs_through_registers", function(expect)
 		end
 	end
 	expect(dirty, "blit destination marked dirty")
+	-- every row of a tall blit is dirty, not only its first and last
+	blit(16, 10, 1024 * 40 + 8, 0x100000, 0x00, 0x0D)
+	const covered = {}
+	for _, rect in vga:consumeDirtyRects() do
+		if rect.x <= 8 and rect.x + rect.width >= 24 then
+			for y = rect.y, rect.y + rect.height - 1 do
+				covered[y] = true
+			end
+		end
+	end
+	for y = 40, 49 do
+		expect(covered[y] == true, "blit row " .. y .. " marked dirty")
+	end
 	-- system-memory source through the BAR0 blit window: 4x2 bytes, rows padded
 	-- to dwords
 	blit(4, 2, 1024 * 20, 0, 0x04, 0x0D)

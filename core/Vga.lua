@@ -1691,9 +1691,13 @@ local function markPackedWrite(self: Vga, offset: number, length: number)
 		end
 		return
 	end
-	-- An access that straddles two scanlines.
+	-- A span over several scanlines: the tail of the first, every row between
+	-- and the head of the last.
 	if x0 < width then
 		markRow(self, y0, x0, width)
+	end
+	for y = y0 + 1, y1 - 1 do
+		markRow(self, y, 0, width)
 	end
 	markRow(self, y1, 0, x1)
 end
@@ -1702,6 +1706,14 @@ end
 -- (core/Cirrus.lua writes VRAM directly).
 function Vga.markVbeWrite(self: Vga, offset: number, length: number)
 	markPackedWrite(self, offset, length)
+end
+
+-- Dirty marking for a rectangle of `rows` lines of `length` bytes, `pitch`
+-- bytes apart (a Cirrus BitBLT destination).
+function Vga.markVbeRect(self: Vga, offset: number, length: number, rows: number, pitch: number)
+	for row = 0, rows - 1 do
+		markPackedWrite(self, offset + row * pitch, length)
+	end
 end
 
 -- The CRTC start address is a memory-address counter. Its unit depends on the
