@@ -40,10 +40,10 @@ See [status](#status) for what is left.
 
 > **Project status: done.** Windows 98 SE installs, cold-boots to a working
 > desktop with mouse and keyboard headless under Lune (~15 minutes) and in a
-> Roblox Studio Play session (~13 minutes). The one limit left is the guest's:
-> the stock Windows 98 driver for the emulated VGA offers 640×480 in 16
-> colours; more colours would need a third-party VBE display driver inside
-> Windows. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
+> Roblox Studio Play session (~13 minutes). With the optional Cirrus Logic
+> CL-GD5446 card (`--video cirrus`) Windows 98's own Cirrus driver runs at
+> 800×600 in High Color with hardware BitBLT and cursor; the default Bochs VGA
+> stays at 640×480 in 16 colours. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
 > speed work.
 
 | | |
@@ -62,7 +62,7 @@ See [status](#status) for what is left.
 | Firmware | Real SeaBIOS + VGA BIOS images (QEMU builds), PCI BIOS, CMOS disk types |
 | Chipset | Dual 8259 PIC, 8254 PIT, MC146818 RTC (alarm + periodic IRQ8, configurable date), 8237 DMA, i440FX/PIIX3 PCI |
 | Storage | IDE/ATAPI with PIO, bus-master DMA and packet commands; floppy controller |
-| Video | VGA text, planar 16-colour, mode 13h, unchained mode X, VBE/Bochs SVGA |
+| Video | VGA text, planar 16-colour, mode 13h, unchained mode X, VBE/Bochs SVGA; optional Cirrus CL-GD5446 (PCI 1013:00B8, banked + linear VRAM, 8/15/16/24/32 bpp, BitBLT engine, hardware cursor) |
 | Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, receive queue resets on FIFO mode changes, internal loopback isolated from host I/O), LPT |
 | Network / audio | NE2000 Ethernet with a host-side virtual ISP (DHCP/DNS/TCP/HTTP), Sound Blaster 16 |
 | Snapshots | Delta checkpoints of the whole machine — resume a multi-hour install in seconds |
@@ -106,7 +106,8 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | First boot after Setup | ✅ RunOnce steps, hardware wizards, Active Setup |
 | Windows 98 desktop | ✅ Explorer, taskbar, Start menu, Quick Launch, Welcome screen |
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
-| Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
+| Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers the Bochs card) and Intel 82371SB bus-master IDE installed |
+| Windows 98 high colour | ✅ with `video = "cirrus"` Plug and Play installs "Cirrus Logic 5446 PCI" from the CD, and Display Properties switches to 800×600 High Color without a restart (`docs/images/win98-cirrus-800x600.png`); text, icons and windows are drawn by the emulated BitBLT engine. Headless only so far: Studio needs a disk with the driver already installed (`mkplace.py win98 --cirrus`) |
 | Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 KB reach the host sink). Roblox has no API to play generated samples, so the Studio shell stays silent |
 | Windows 98 network | ✅ the built-in NE2000 driver gets a DHCP lease (10.0.2.15) from the virtual ISP, `ping rvpc.local` answers, and Internet Explorer loads `http://rvpc.local/` (`docs/images/win98-ie-network.png`) |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |

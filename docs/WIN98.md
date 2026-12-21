@@ -194,8 +194,13 @@ Windows media is **not** committed. Supply it locally:
 ## Known limits
 
 - No ACPI: Windows 98 runs as Standard PC (SMBIOS 2.4 and APM 1.2 are present).
-- The stock driver for the PCI VGA offers 640×480 in 16 colours; more colours
-  need a third-party VBE display driver inside Windows.
+- The stock driver for the default Bochs PCI VGA offers 640×480 in 16 colours.
+  For more, run with the Cirrus card (`tools/win98_run.lua --video cirrus`,
+  needs `roms/vgabios-cirrus.bin` from QEMU's pc-bios): on the first boot
+  Windows installs "Cirrus Logic 5446 PCI" from the CD, then Display
+  Properties → Settings offers larger screen areas and High Color; 800×600
+  High Color is verified. A checkpoint taken on one card does not resume on the
+  other; cold-boot (`--reset-after-load 1`) when switching.
 - IE's first run starts the MSN / Internet Connection Wizard; mark it done
   with `HKCU\Software\Microsoft\Internet Connection Wizard` `Completed` =
   `01 00 00 00` (a `regedit /s` file) and IE goes straight to the page.

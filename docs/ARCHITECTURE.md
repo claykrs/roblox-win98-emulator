@@ -39,7 +39,9 @@ rewrites address translation and adds paging/V86.
 SeaBIOS. A real 256 KiB QEMU/SeaBIOS image is mapped read-only at `0xFFFC0000`
 and shadowed at `F0000-FFFFF`; the low reset vector is at `F000:FFF0`. The
 `SeaVGABIOS` stdvga ROM is supplied through fw_cfg as
-`vgaroms/vgabios-stdvga.bin` and installs the real INT 10h console. Do not write
+`vgaroms/vgabios-stdvga.bin` and installs the real INT 10h console. With
+`video = "cirrus"` the Cirrus VGA BIOS goes in as `pci1013,00b8.rom` instead,
+so SeaBIOS runs it bound to the card and it can read its LFB from BAR0. Do not write
 an HLE BIOS for the Win98 target; the installer depends on real INT 13h/INT 15h/
 PCI/ACPI behavior.
 

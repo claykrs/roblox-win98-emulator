@@ -500,6 +500,7 @@ end
 
 -- --shot-only PATH: write the current screen of the loaded state to PATH (PPM) and exit.
 if opts.shotOnly then
+	print(("mode %s"):format(m.vga:modeInfo().label or "?"))
 	local pixels = m.vga:snapshotRGBA()
 	local width, height = m.vga:width(), m.vga:height()
 	local out = { ("P6\n%d %d\n255\n"):format(width, height) }
