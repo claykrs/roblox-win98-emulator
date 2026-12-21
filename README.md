@@ -107,7 +107,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 desktop | ✅ Explorer, taskbar, Start menu, Quick Launch, Welcome screen |
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers this card without a third-party VBE driver) and Intel 82371SB bus-master IDE installed |
-| Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 KB reach the host sink). The Roblox shell does not play the samples yet |
+| Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 KB reach the host sink). Roblox has no API to play generated samples, so the Studio shell stays silent |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
 | Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~13 min (~1.2B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |

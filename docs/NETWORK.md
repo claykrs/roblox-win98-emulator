@@ -29,13 +29,9 @@ Implemented now:
 - UDP transport helper.
 - DHCP DISCOVER/OFFER and REQUEST/ACK for `10.0.2.15`.
 - DNS A answers (`rvpc.local` -> `10.0.2.80` by default).
+- TCP (handshake, MSS/window segmenting, retransmit, FIN/RST) and a minimal
+  HTTP/1.0 server on `10.0.2.80:80`; `Isp:setHttpHandler` serves custom pages.
 - NE2000-to-ISP ARP round trip covered by a test.
-
-Next network work:
-
-- TCP state machine and a minimal HTTP server.
-- IRC/BBS/mail services on the virtual ISP.
-- Packet-driver and NDIS smoke tests once FreeDOS/Windows boots.
 
 ## Real internet relay
 
