@@ -99,6 +99,22 @@ T("modem_changes_latch_until_msr_read", function(expect)
 	expect(uart:in8(0x3FE) == 0xB0, "reset clears deltas")
 end)
 
+T("fifo_mode_changes_flush_rx_and_rearm_irq4", function(expect)
+	const uart = Uart.new(nil)
+	uart:out8(0x3FC, 0x08)
+	uart:out8(0x3F9, 0x01)
+	for _, mode in { 1, 0 } do
+		uart:pushByte(0x41)
+		expect(uart:takeIrq(), "missing receive edge")
+		uart:out8(0x3FA, mode)
+		expect(not uart:rxAvailable(), "stale byte after FIFO mode change")
+		uart:pushByte(0x42)
+		expect(uart:takeIrq(), "IRQ4 did not rearm")
+		uart:out8(0x3FA, mode)
+		expect(uart:in8(0x3F8) == 0x42, "same mode discarded data")
+	end
+end)
+
 T("iir_identifies_the_fifo_when_idle", function(expect)
 	const uart = Uart.new()
 	expect(uart:in8(0x3FA) == 0x01, "IIR without FIFO")

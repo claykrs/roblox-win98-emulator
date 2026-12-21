@@ -278,8 +278,10 @@ local function writeRegister(self: Uart, offset: number, byte: number)
 			self.ier = band(byte, 0x0F)
 		end
 	elseif offset == 2 then
+		-- Changing FIFO enable resets the receiver even without an explicit clear.
+		const modeChanged = band(bit32.bxor(self.fcr, byte), 1) ~= 0
 		self.fcr = byte
-		if band(byte, 0x02) ~= 0 then -- clear receive FIFO
+		if modeChanged or band(byte, 0x02) ~= 0 then
 			self.rx = {}
 			self.overrun = false
 		end

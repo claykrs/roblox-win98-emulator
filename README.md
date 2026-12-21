@@ -63,7 +63,7 @@ See [status](#status) for what is left.
 | Chipset | Dual 8259 PIC, 8254 PIT, MC146818 RTC (alarm + periodic IRQ8, configurable date), 8237 DMA, i440FX/PIIX3 PCI |
 | Storage | IDE/ATAPI with PIO, bus-master DMA and packet commands; floppy controller |
 | Video | VGA text, planar 16-colour, mode 13h, unchained mode X, VBE/Bochs SVGA |
-| Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, internal loopback isolated from host I/O), LPT |
+| Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, receive queue resets on FIFO mode changes, internal loopback isolated from host I/O), LPT |
 | Network / audio | NE2000 Ethernet with a host-side virtual ISP (DHCP/DNS/TCP/HTTP), Sound Blaster 16 |
 | Snapshots | Delta checkpoints of the whole machine — resume a multi-hour install in seconds |
 
