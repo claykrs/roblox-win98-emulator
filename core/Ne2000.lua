@@ -73,6 +73,7 @@ export type Ne2000 = typeof(setmetatable(
 		rcnt: number,
 		rsr: number,
 		rxcr: number,
+		txcr: number,
 		isr: number,
 		dcfg: number,
 		imr: number,
@@ -151,6 +152,7 @@ function Ne2000.reset(self: Ne2000)
 	self.rcnt = 0
 	self.rsr = 0
 	self.rxcr = 0
+	self.txcr = 0
 	self.dcfg = 0
 	self.imr = 0
 	self.isr = ISR_RESET
@@ -223,7 +225,10 @@ local function transmitPacket(self: Ne2000)
 	buffer.copy(frame, 0, self.mem, index, self.tcnt)
 	self.tsr = TSR_PTX
 	self.isr = bor(self.isr, ISR_TX)
-	if self.transmit then
+	if band(self.txcr, 0x06) ~= 0 then
+		-- Model all loopback paths at frame level, without a physical transceiver.
+		self:receive(frame)
+	elseif self.transmit then
 		self.transmit(frame)
 	end
 	updateIrq(self)
@@ -375,6 +380,8 @@ local function readRegister(self: Ne2000, offset: number): number
 			return band(rshift(self.start, 8), 0xFF)
 		elseif offset == 2 then
 			return band(rshift(self.stop, 8), 0xFF)
+		elseif offset == 13 then
+			return self.txcr
 		end
 	end
 	return 0
@@ -435,7 +442,7 @@ local function writeRegister(self: Ne2000, offset: number, value: number)
 		elseif offset == 12 then
 			self.rxcr = value
 		elseif offset == 13 then
-			-- transmit configuration: loopback is not modelled
+			self.txcr = value
 		elseif offset == 14 then
 			self.dcfg = value
 		elseif offset == 15 then

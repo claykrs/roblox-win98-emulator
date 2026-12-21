@@ -164,6 +164,32 @@ local function takeFrame(n, page)
 	return body, header[2]
 end
 
+T("loopback_keeps_diagnostic_frames_off_the_wire", function(expect)
+	const n = openRing(0x46, 0x50)
+	local sent = 0
+	n.transmit = function()
+		sent += 1
+	end
+	const frame = table.create(60, 0xAA)
+	frame[60] = 0x55
+	remoteWrite(n, 0x4000, frame)
+	writeReg(n, 4, 0x40)
+	writeReg(n, 5, 60)
+	writeReg(n, 15, 1) -- RX interrupt only
+	writeReg(n, 13, 0x02) -- internal loopback
+	writeReg(n, 0, 0xA2) -- page 2
+	expect(readReg(n, 13) == 0x02, "TCR readback")
+	writeReg(n, 0, 0x26)
+	expect(sent == 0, "loopback escaped to host")
+	expect(band(readReg(n, 7), 3) == 3 and n:irqPending(), "missing RX or TX completion")
+	const body = takeFrame(n, 0x46)
+	expect(#body == 60 and body[1] == 0xAA and body[60] == 0x55, "loopback payload")
+	writeReg(n, 7, 0xFF)
+	writeReg(n, 13, 0)
+	writeReg(n, 0, 0x26)
+	expect(sent == 1 and band(readReg(n, 7), 3) == 2, "normal TX after loopback")
+end)
+
 T("long_frames_wrap_at_pstop_and_free_through_bnry", function(expect)
 	const n = openRing(0x46, 0x50) -- 10 pages: one full frame at a time
 	local page = 0x46

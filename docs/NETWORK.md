@@ -8,7 +8,9 @@
 - MAC/PAR page, receive/transmit status, interrupt mask/status, ring wrap and
   a host transmit callback.
 - Windows 98 has a built-in NE2000 driver; DOS uses a packet driver.
-- `tests/Ne2000Tests.lua` covers reset, PAR, remote DMA, TX, RX headers and IRQs.
+- In any TCR loopback mode, transmitted frames go to the receive ring and
+  stay off the virtual network. Physical transceiver effects are omitted.
+- `tests/Ne2000Tests.lua` covers reset, PAR, remote DMA, TX, loopback, RX headers and IRQs.
 
 ## Host side
 
