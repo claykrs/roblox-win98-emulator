@@ -81,9 +81,9 @@ Project
 ## Limits that are not emulator bugs
 
 - **Colours:** Windows 98's own driver for a plain PCI VGA offers 640×480×16.
-  RVPC emulates the Bochs VBE interface (up to 32-bit colour, linear
-  framebuffer), but using it needs a third-party VBE display driver installed
-  inside Windows.
+  For more, use the optional Cirrus CL-GD5446 card (`video = "cirrus"`):
+  Windows installs its own Cirrus driver from the CD and runs up to 1280×1024
+  in High Color. The Bochs VBE interface would need a third-party driver.
 - **Guest date:** the RTC starts at 2026-01-01 so runs are deterministic; a
   disk last used in another daylight-saving period shows Windows' one-off
   "New clock settings" notice at boot.
