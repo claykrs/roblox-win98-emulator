@@ -42,7 +42,7 @@ See [status](#status) for what is left.
 > desktop with mouse and keyboard headless under Lune (~15 minutes) and in a
 > Roblox Studio Play session (~13 minutes). With the optional Cirrus Logic
 > CL-GD5446 card (`--video cirrus`) Windows 98's own Cirrus driver runs at
-> 800×600 in High Color with hardware BitBLT and cursor; the default Bochs VGA
+> up to 1280×1024 in High Color with hardware BitBLT and cursor; the default Bochs VGA
 > stays at 640×480 in 16 colours. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
 > speed work.
 
