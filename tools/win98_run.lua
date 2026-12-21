@@ -14,6 +14,8 @@
 -- Options (millions of steps): --budget (absolute), --steps (relative to --load), --save-at, --save-every (rolling
 -- checkpoints named <save>.<N>m), --verify, --verify-span.
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
+-- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
+-- to a file when the run ends (the END line always prints both totals).
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
 
@@ -68,6 +70,9 @@ end
 
 -- Bytes of sound the guest played through the SB16 (printed at the end).
 local audioBytes = 0
+-- Bytes the guest sent out of COM1 and LPT1 since the run started.
+local com1Out: { string } = {}
+local lptOut: { string } = {}
 
 local function build()
 	local bootImage = if fs.isFile(opts.boot)
@@ -111,6 +116,16 @@ local function build()
 		audioSink = function(samples: buffer)
 			audioBytes += buffer.len(samples)
 		end,
+		serial = {
+			writeByte = function(_, value: number)
+				table.insert(com1Out, string.char(value))
+			end,
+		},
+		printer = {
+			write = function(_, text: string)
+				table.insert(lptOut, text)
+			end,
+		},
 	})
 	m.timerDivisor = 2
 	return m
@@ -2368,13 +2383,22 @@ if opts.endText then
 	print("-- text screen at end --")
 	print(m:outputText())
 end
+const com1Text, lptText = table.concat(com1Out), table.concat(lptOut)
+if opts.com1Log then
+	fs.writeFile(tostring(opts.com1Log), com1Text)
+end
+if opts.lptLog then
+	fs.writeFile(tostring(opts.lptLog), lptText)
+end
 print(
-	("END %s at %d steps pc=%s elapsed=%.0fs audio=%d bytes"):format(
+	("END %s at %d steps pc=%s elapsed=%.0fs audio=%d com1=%d lpt=%d bytes"):format(
 		stopReason,
 		st.executed,
 		m:bootPc(),
 		os.clock() - startedAt,
-		audioBytes
+		audioBytes,
+		#com1Text,
+		#lptText
 	)
 )
 print(m:outputText())

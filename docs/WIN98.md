@@ -21,7 +21,8 @@
 Done: Windows 98 SE installs, cold-boots to the desktop (~15 min headless, ~13
 min in Studio Play) and runs Explorer, the PS/2 mouse, the PCI VGA and PIIX IDE
 drivers, Sound Blaster 16 WAV playback and the NE2000 network (DHCP lease,
-`ping`, Internet Explorer over HTTP from the virtual ISP). See the README
+`ping`, Internet Explorer over HTTP from the virtual ISP), and COM1 and LPT1
+from an MS-DOS Prompt. See the README
 status table; the sections below are the bring-up history.
 
 ## Bring-up history

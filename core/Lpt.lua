@@ -20,6 +20,7 @@ export type Lpt = {
 	backend: Backend?,
 	data: number,
 	control: number,
+	acking: boolean,
 	bytes: number,
 	new: (backend: Backend?) -> Lpt,
 	reset: (self: Lpt) -> (),
@@ -44,12 +45,14 @@ end
 function Lpt.reset(self: Lpt)
 	self.data = 0
 	self.control = 0x0C -- SELECT and INIT asserted, STROBE low
+	self.acking = false
 	self.bytes = 0
 end
 
--- Parallel-port status byte: ~BUSY, ~ACK, PE, SELECT, ~ERROR.
+-- Parallel-port status byte: ~BUSY, ~ACK, PE, SELECT, ~ERROR. Bits 0-2 read 0:
+-- the BIOS passes bit 0 on to INT 17h callers, where it means timeout.
 function Lpt.status(_self: Lpt): number
-	return 0xDF -- ready, selected, no paper error
+	return 0xD8 -- ready, selected, no paper error
 end
 
 -- INT 17h AH status: not busy, selected, no error/timeout.
@@ -88,6 +91,7 @@ end
 
 function Lpt.strobe(self: Lpt)
 	self:emit(string.char(self.data))
+	self.acking = true
 end
 
 function Lpt.in8(self: Lpt, port: number): number
@@ -95,6 +99,12 @@ function Lpt.in8(self: Lpt, port: number): number
 	if offset == 0 then
 		return self.data
 	elseif offset == 1 then
+		if self.acking then
+			-- The printer pulses ACK low after each byte; the BIOS waits for it.
+			-- The pulse lasts one status read.
+			self.acking = false
+			return band(self:status(), 0xBF)
+		end
 		return self:status()
 	elseif offset == 2 then
 		return self.control

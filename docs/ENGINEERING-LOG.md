@@ -524,3 +524,10 @@ branch with natural lowercase messages.
 - **Floppy under Windows 98:** from the Cirrus desktop checkpoint, `a:\` from Run opens the boot floppy in Explorer, and an MS-DOS Prompt window copies `WIN.INI` to `A:\RVPC.TXT`, lists it (6,469 bytes) and types it back. No emulator change needed.
 - **Full-screen MS-DOS on the Cirrus card:** Alt+Enter in an MS-DOS Prompt window switches the card to 80×25 text (`ver` and `dir c:\` print normally), and Alt+Enter again returns to the 800×600 High Color desktop with the window and its text intact.
 - **True Color:** Display Properties applies True Color (24 bit) at 800×600 without a restart ("Apply the new color settings without restarting"); the card runs 24 bpp with a 2400-byte pitch and the desktop draws correctly.
+
+## Update (2026-12-21, Windows 98 COM1 and LPT1)
+- **LPT1 printed nothing:** `echo hi>lpt1` in an MS-DOS Prompt answered "Not ready writing device LPT1". Two faults in `core/Lpt.lua`, each with a test in `tests/LptTests.lua`. The status port read `DFh`, and SeaBIOS INT 17h returns it XOR 48h, so reserved bit 0 reached DOS as "timeout"; it now reads `D8h`. After the strobe the BIOS waits for ACK (bit 6) to go low, which never happened, so every byte timed out; the first status read after a strobe now shows ACK low.
+- **LPT1 verified:** `echo hi>lpt1` delivers `hi\r\n` and `copy c:\autoexec.bat lpt1` delivers the file (166 bytes in all).
+- **COM1 verified, no bug found:** `mode com1:9600,n,8,1` then `echo hello>com1` delivers `hello\r\n`. The Modems control panel's detection goes through the protected-mode serial driver: 16 `ATE0Q0V1\r` probes (144 bytes) and 40 IRQ4s, then "did not find any new modems", as expected with nothing attached. Receiving from the host under Windows was not exercised.
+- Device Manager lists Communications Port (COM1) and Printer Port (LPT1) without a warning mark (`docs/images/win98-ports.png`).
+- Tools: `win98_run --com1-log PATH` and `--lpt-log PATH` save what the guest sent; the END line prints both byte counts. In key scripts, `{CTRL}` is a harmless filler key for waiting.
