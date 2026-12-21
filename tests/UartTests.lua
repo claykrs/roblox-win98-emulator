@@ -57,9 +57,29 @@ end)
 T("modem_loopback_crosses_rts_and_dtr", function(expect)
 	const uart = Uart.new()
 	uart:out8(0x3FC, 0x11) -- loopback + DTR
-	expect(uart:in8(0x3FE) == 0x20, ("DTR -> DSR, MSR=%02X"):format(uart:in8(0x3FE)))
+	expect(uart:in8(0x3FE) == 0x29, "DSR high, CTS and DCD changed")
 	uart:out8(0x3FC, 0x12) -- loopback + RTS
-	expect(uart:in8(0x3FE) == 0x10, ("RTS -> CTS, MSR=%02X"):format(uart:in8(0x3FE)))
+	expect(uart:in8(0x3FE) == 0x13, "CTS high, CTS and DSR changed")
+end)
+
+T("modem_changes_latch_until_msr_read", function(expect)
+	const uart = Uart.new()
+	uart:out8(0x3FC, 0x1F) -- all outputs high in loopback
+	expect(uart:in8(0x3FE) == 0xF0, "rising RI is not a trailing edge")
+	uart:out8(0x3FC, 0x19) -- RI and CTS fall
+	uart:out8(0x3FC, 0x1B) -- CTS returns
+	expect(not uart:takeIrq(), "masked modem IRQ")
+	uart:out8(0x3F9, 0x0A) -- THRE and modem
+	expect(uart:takeIrq(), "missing IRQ4")
+	expect(uart:in8(0x3FA) == 2, "THRE takes priority")
+	expect(uart:in8(0x3FA) == 0, "modem status pending")
+	expect(uart:irqPending() and not uart:takeIrq(), "IIR must leave IRQ asserted")
+	expect(uart:in8(0x3FE) == 0xB5, "latched CTS and trailing RI")
+	expect(uart:in8(0x3FE) == 0xB0 and not uart:irqPending(), "MSR acknowledges changes")
+	uart:out8(0x3FC, 0x18)
+	expect(uart:takeIrq(), "next modem edge")
+	uart:reset()
+	expect(uart:in8(0x3FE) == 0xB0, "reset clears deltas")
 end)
 
 T("iir_identifies_the_fifo_when_idle", function(expect)

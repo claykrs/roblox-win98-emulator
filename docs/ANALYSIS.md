@@ -63,6 +63,7 @@ FPU
 
 Devices
 - [x] UART IRQ4 raised by the machine loop (gated by OUT2); COM1 and LPT1 reset with the machine.
+- [x] COM1 loopback latches CTS, DSR and DCD changes and falling RI until the guest reads MSR. Modem status has the lowest interrupt priority.
 - [x] ATA error register after reset/diagnostics; ATAPI byte-count chunking; DMA waits for START.
 - [x] NE2000 receive ring: long frames, BNRY, wrap-around; virtual ISP answers DNS and HTTP.
 - [x] FDC VERIFY and ND bit; RTC periodic flag; XMS error codes; PIT one-shot; SB16 commands.

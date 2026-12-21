@@ -26,6 +26,7 @@ export type Uart = {
 	ier: number,
 	lcr: number,
 	mcr: number,
+	modemDelta: number,
 	fcr: number,
 	divisorLow: number,
 	divisorHigh: number,
@@ -62,6 +63,7 @@ function Uart.reset(self: Uart)
 	self.ier = 0
 	self.lcr = 0x03 -- 8N1
 	self.mcr = 0
+	self.modemDelta = 0
 	self.fcr = 0
 	self.divisorLow = 12 -- 9600 with a 1.8432 MHz clock
 	self.divisorHigh = 0
@@ -145,7 +147,7 @@ function Uart.irqPending(self: Uart): boolean
 	if band(self.ier, 0x02) ~= 0 and self.threPending then
 		return true
 	end
-	return false
+	return band(self.ier, 0x08) ~= 0 and self.modemDelta ~= 0
 end
 
 -- IRQ4 is edge triggered: report each rise of the interrupt line once. `irqLine`
@@ -173,6 +175,9 @@ function Uart.interruptId(self: Uart): number
 		end
 		if band(self.ier, 0x02) ~= 0 and self.threPending then
 			return bor(fifo, 0x02) -- transmitter holding register empty
+		end
+		if band(self.ier, 0x08) ~= 0 and self.modemDelta ~= 0 then
+			return fifo -- modem status
 		end
 		return bor(fifo, 0x01)
 	end)()
@@ -234,7 +239,9 @@ local function readRegister(self: Uart, offset: number): number
 		self.overrun = false
 		return status
 	elseif offset == 6 then
-		return self:modemStatus()
+		const status = bor(self:modemStatus(), self.modemDelta)
+		self.modemDelta = 0
+		return status
 	elseif offset == 7 then
 		return self.scratch
 	end
@@ -278,7 +285,12 @@ local function writeRegister(self: Uart, offset: number, byte: number)
 	elseif offset == 3 then
 		self.lcr = byte
 	elseif offset == 4 then
+		const previous = self:modemStatus()
 		self.mcr = byte
+		-- CTS, DSR and DCD latch either edge. RI latches only a falling edge.
+		const changed = bit32.bxor(previous, self:modemStatus())
+		const edges = band(changed, bor(0xB0, previous))
+		self.modemDelta = bor(self.modemDelta, bit32.rshift(edges, 4))
 	elseif offset == 7 then
 		self.scratch = byte
 	end
