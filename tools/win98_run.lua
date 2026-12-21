@@ -165,6 +165,8 @@ local st = newState()
 if opts.load then
 	local started = os.clock()
 	st = Snapshot.apply(m, fs.readFile(opts.load))
+	-- Older checkpoints stored the ROM lock as 32 KiB chunks; rebuild it from PAM.
+	Machine.applyPam(m)
 	print(("loaded %s at step %d in %.1fs"):format(opts.load, st.executed, os.clock() - started))
 	-- --hide-pnp 1: hide the PnP BIOS header in the loaded state's BIOS shadow (F-segment)
 	-- and in its ROM image (which a reset copies back), as a fresh Machine does by default.
@@ -2223,6 +2225,7 @@ if verifyAt then
 	local want_screen = m:outputText()
 	m = build()
 	st = Snapshot.apply(m, blob)
+	Machine.applyPam(m)
 	advance(verifyAt + verifySpan)
 	local got = fingerprint()
 	print("original: " .. want)

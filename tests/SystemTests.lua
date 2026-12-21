@@ -1038,4 +1038,39 @@ T("guest_stores_reach_the_vbe_linear_framebuffer", function(expect)
 	expect(buffer.readu8(pixels, o) == 0, "pixel past the string")
 end)
 
+T("pam_read_only_segments_drop_writes_to_option_roms", function(expect)
+	const m = freshMachine()
+	const io = m.cpu.io
+	-- Before the lock the C0000 window is plain RAM (SeaBIOS copies option ROMs there).
+	m.mem:write8(0xC0000, 0x55)
+	expect(m.mem:read8(0xC0000) == 0x55, "C0000 not writable before the lock")
+	-- SeaBIOS make_bios_readonly with a 40 KiB VGA BIOS: PAM1 = 11h (C0000-C7FFF),
+	-- PAM2 = 31h (C8000-CBFFF read-only, CC000-CFFFF RAM), PAM0 = 10h (F-segment).
+	io.out32(0xCF8, 0x80000058)
+	io.out8(0xCFE, 0x11)
+	io.out8(0xCFF, 0x31)
+	io.out8(0xCFD, 0x10)
+	for _, addr in { 0xC0000, 0xC4000, 0xC8000, 0xCBFFF, 0xF0000, 0xFFFF0 } do
+		const before = m.mem:read8(addr)
+		m.mem:write8(addr, bit32.bxor(before, 0xFF))
+		m.mem:write16(addr, 0x1234)
+		m.mem:write32(addr, 0x12345678)
+		expect(m.mem:read8(addr) == before, string.format("%05X written while read-only", addr))
+	end
+	for _, addr in { 0xCC000, 0xE0000, 0xEA1EC } do
+		m.mem:write8(addr, 0x5A)
+		expect(m.mem:read8(addr) == 0x5A, string.format("%05X should stay writable", addr))
+	end
+	-- Bus-master DMA (copyFrom) into a locked segment is dropped too.
+	const before = m.mem:read8(0xC2000)
+	const dma = buffer.create(16)
+	buffer.fill(dma, 0, bit32.bxor(before, 0xFF))
+	m.mem:copyFrom(0xC2000, dma)
+	expect(m.mem:read8(0xC2000) == before, "DMA wrote a read-only segment")
+	-- make_bios_writable (33h everywhere) unlocks it again.
+	io.out32(0xCFC, 0x33333300)
+	m.mem:write8(0xC0000, 0x66)
+	expect(m.mem:read8(0xC0000) == 0x66, "C0000 still locked after PAM1 = 33h")
+end)
+
 return TESTS

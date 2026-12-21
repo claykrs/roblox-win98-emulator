@@ -141,31 +141,31 @@ function Memory:hasRom(): boolean
 end
 
 -- SeaBIOS locks the legacy BIOS shadow through the i440FX PAM registers just
--- before boot. The F-segment holds the running firmware and must become
--- read-only. E0000-EFFFF is BIOS extension RAM, and SeaBIOS keeps its
--- real-mode IRQ stack there (SS=DA80, SP=F9xx lands at EA1EC), so it must stay
--- writable after the lock.
--- The i440FX PAM registers protect individual 32 KiB chunks of
--- C0000-FFFFF. The VGA option ROM uses E8000-EFFFF as a writable stack even
--- after the BIOS locks its own F-segment, so this must be a bitmask, not one
--- global boolean.
+-- before boot: the F-segment and the option ROMs it loaded (the VGA BIOS at
+-- C0000) become read-only, so guest writes there are dropped as on real
+-- hardware. E0000-EFFFF stays writable: SeaBIOS keeps its real-mode IRQ stack
+-- there (SS=DA80, SP=F9xx lands at EA1EC). Each mask bit is one 16 KiB PAM
+-- segment of C0000-FFFFF (bit 0 = C0000-C3FFF, bits 12-15 = F0000-FFFFF).
 function Memory:setLowRomLockMask(mask: number)
-	self.lowRomLockMask = band(mask, 0xFF)
+	self.lowRomLockMask = band(mask, 0xFFFF)
 end
 
 function Memory:lockLowRom(locked: boolean)
-	self.lowRomLockMask = if locked then 0xC0 else 0
+	self.lowRomLockMask = if locked then 0xF000 else 0
 end
 
 function Memory:isLowRomLocked(addr: number): boolean
 	if self.lowRomLockMask == 0 or addr < 0xC0000 or addr > 0xFFFFF then
 		return false
 	end
-	const chunk = band(rshift(addr - 0xC0000, 15), 7)
+	const chunk = rshift(addr - 0xC0000, 14)
 	return band(self.lowRomLockMask, lshift(1, chunk)) ~= 0
 end
 
 function Memory:hasLockedLowRom(addr: number, length: number): boolean
+	if self.lowRomLockMask == 0 or addr + length <= 0xC0000 or addr > 0xFFFFF then
+		return false
+	end
 	for index = 0, length - 1 do
 		if self:isLowRomLocked(addr + index) then
 			return true
@@ -472,7 +472,11 @@ end
 function Memory:copyFrom(addr: number, src: buffer)
 	const length = buffer.len(src)
 	addr = self:translate(addr)
-	if self:isRam(addr, length) and not self:isProtected(addr) then
+	if
+		self:isRam(addr, length)
+		and not self:isProtected(addr)
+		and not self:hasLockedLowRom(addr, length)
+	then
 		buffer.copy(self.buf, addr, src, 0, length)
 		if self.codeHook and length > 0 then
 			self.codeHook(addr, length)

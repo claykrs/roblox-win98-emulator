@@ -432,11 +432,34 @@ local function pciWrite(machine: any, address: number, value: number)
 	end
 	if offset == 0x58 or offset == 0x5C then
 		machine.hostConfig[offset] = band(value, 0xFFFFFFFF)
-		-- PAM0 bit 4 set with read-only encoding (0x10/0x11) is SeaBIOS's
-		-- "make_bios_readonly" state for F0000-FFFFF.
-		const pam0 = band(rshift(machine.hostConfig[0x58] or 0, 8), 0xFF)
-		machine.mem:lockLowRom(band(pam0, 0x30) == 0x10)
+		Machine.applyPam(machine)
 	end
+end
+
+-- i440FX PAM0-PAM6 (config 59h-5Fh): two bits per 16 KiB segment of
+-- C0000-EFFFF (PAM1 low nibble = C0000, ... PAM6 high nibble = EC000) and one
+-- field for F0000-FFFFF (PAM0 bits 5:4). Read-enable without write-enable
+-- (01) is SeaBIOS's make_bios_readonly state: writes there are dropped.
+-- Other encodings keep the segment writable RAM.
+function Machine.applyPam(machine: any)
+	const lo = machine.hostConfig[0x58] or 0
+	const hi = machine.hostConfig[0x5C] or 0
+	local mask = 0
+	if band(rshift(lo, 12), 3) == 1 then
+		mask = 0xF000
+	end
+	for segment = 0, 11 do
+		const pam = segment // 2 + 1 -- PAM1..PAM6 at 5Ah..5Fh
+		const byteIndex = pam + 1 -- byte within the 58h/5Ch dwords pair
+		const byte = if byteIndex < 4
+			then band(rshift(lo, byteIndex * 8), 0xFF)
+			else band(rshift(hi, (byteIndex - 4) * 8), 0xFF)
+		const field = band(rshift(byte, (segment % 2) * 4), 3)
+		if field == 1 then
+			mask = bor(mask, lshift(1, segment))
+		end
+	end
+	machine.mem:setLowRomLockMask(mask)
 end
 
 -- Overwrite the signature of every PnP BIOS installation header ("$PnP",

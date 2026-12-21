@@ -58,6 +58,7 @@ local function build(slow: boolean)
 	})
 	m.timerDivisor = 2
 	Snapshot.apply(m, state)
+	Machine.applyPam(m)
 	if slow then
 		-- An instance-level executeStep makes Machine.run use the interpreter.
 		local step = m.cpu.executeStep
