@@ -86,7 +86,8 @@ Project
   in High Color. The Bochs VBE interface would need a third-party driver.
 - **Guest date:** the RTC starts at 2026-01-01 so runs are deterministic; a
   disk last used in another daylight-saving period shows Windows' one-off
-  "New clock settings" notice at boot.
+  "New clock settings" notice at boot. Booting such a disk once with
+  `win98_run --rtc-date 2026-01-01` and shutting down clears it for good.
 - **Studio's synthetic mouse** (the MCP input tool) produces no relative motion
   while the mouse is locked, so automated pointer checks go through the shell's
   `RvpcCmd` `move` verb; a real mouse drives the guest directly.
