@@ -134,6 +134,32 @@ T("prom_reads_back_doubled_and_survives_par_writes", function(expect)
 	expect(prom[29] == 0x57 and prom[32] == 0x57, "16-bit card signature")
 end)
 
+-- Windows 98's NE2000 driver sets word mode (DCR 49h) and reads the station
+-- address with six byte INs from a 12-byte remote read: each IN moves one word.
+T("word_mode_byte_access_moves_a_word", function(expect)
+	const n = Ne2000.new({ mac = "52:54:00:12:34:56" })
+	writeReg(n, 14, 0x49) -- DCR: word transfers
+	writeReg(n, 10, 12) -- remote byte count: six words
+	writeReg(n, 11, 0)
+	writeReg(n, 8, 0)
+	writeReg(n, 9, 0)
+	writeReg(n, 0, 0x0A) -- START | RREAD
+	const mac = {}
+	for index = 1, 6 do
+		mac[index] = n:in8(0x310)
+	end
+	expect(
+		mac[1] == 0x52 and mac[2] == 0x54 and mac[3] == 0x00 and mac[4] == 0x12 and mac[6] == 0x56,
+		("station address %02X-%02X-%02X-%02X-%02X-%02X"):format(table.unpack(mac))
+	)
+	expect(readReg(n, 8) == 12, "remote address advanced by a word per IN")
+	remoteWrite(n, 0x4000, { 0xAB, 0xCD }) -- count 2: the first OUT already moves the word
+	expect(readReg(n, 8) == 2, "byte OUT stores a word")
+	writeReg(n, 14, 0x48) -- byte mode
+	const back = remoteRead(n, 0x4000, 2)
+	expect(back[1] == 0xAB and back[2] == 0x00, "word written with a zero high byte")
+end)
+
 -- A driver: programs a ring, drains frames through remote DMA using the ring
 -- headers and BNRY as the DP8390 datasheet describes.
 local function openRing(first, stop)

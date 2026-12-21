@@ -8,6 +8,14 @@
 - MAC/PAR page, receive/transmit status, interrupt mask/status, ring wrap and
   a host transmit callback.
 - Windows 98 has a built-in NE2000 driver; DOS uses a packet driver.
+- In word mode (DCR.WTS) an 8-bit access to the data port moves a whole word
+  (the low byte is returned or written, the address advances by 2), as on
+  the real card. Windows 98's driver reads the station address with six byte
+  `IN`s in word mode; before this it saw `52-52-54-54-00-00`.
+- Checked in Windows 98: DHCP lease `10.0.2.15` / gateway `10.0.2.2`
+  (`winipcfg`), `ping rvpc.local`, and Internet Explorer loading
+  `http://rvpc.local/`. IE's first run opens the MSN signup wizard; see
+  [WIN98.md](WIN98.md#known-limits) for the registry value that skips it.
 - In any TCR loopback mode, transmitted frames go to the receive ring and
   stay off the virtual network. Physical transceiver effects are omitted.
 - `tests/Ne2000Tests.lua` covers reset, PAR, remote DMA, TX, loopback, RX headers and IRQs.

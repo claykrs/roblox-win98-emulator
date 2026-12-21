@@ -465,6 +465,12 @@ function Ne2000.in8(self: Ne2000, port: number): number
 	if offset < Ne2000.DATA_OFFSET then
 		return readRegister(self, offset)
 	elseif offset < Ne2000.RESET_OFFSET then
+		-- In word mode the chip moves a whole word per data-port access, so an
+		-- 8-bit read gets its low byte and the address advances by 2. Windows
+		-- 98's NE2000 driver reads the station address this way.
+		if band(self.dcfg, 0x01) ~= 0 then
+			return band(self:in16(port), 0xFF)
+		end
 		return dmaReadByte(self)
 	end
 	self:reset() -- reading the reset port pulses the chip's reset line
@@ -476,7 +482,11 @@ function Ne2000.out8(self: Ne2000, port: number, value: number)
 	if offset < Ne2000.DATA_OFFSET then
 		writeRegister(self, offset, value)
 	elseif offset < Ne2000.RESET_OFFSET then
-		dmaWriteByte(self, value)
+		if band(self.dcfg, 0x01) ~= 0 then
+			self:out16(port, band(value, 0xFF))
+		else
+			dmaWriteByte(self, value)
+		end
 	else
 		self:reset()
 	end

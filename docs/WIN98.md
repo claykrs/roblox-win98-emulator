@@ -18,6 +18,14 @@
 
 ## Current status
 
+Done: Windows 98 SE installs, cold-boots to the desktop (~15 min headless, ~13
+min in Studio Play) and runs Explorer, the PS/2 mouse, the PCI VGA and PIIX IDE
+drivers, Sound Blaster 16 WAV playback and the NE2000 network (DHCP lease,
+`ping`, Internet Explorer over HTTP from the virtual ISP). See the README
+status table; the sections below are the bring-up history.
+
+## Bring-up history
+
 SeaBIOS boots the Win98 SE CD (El Torito, 1.44M floppy emulation) to the
 "Microsoft Windows 98 CD-ROM Startup Menu". With `2` (Boot from CD-ROM)
 answered, the CD's DOS startup image loads and the OTI-91X ATAPI CD driver
@@ -181,22 +189,16 @@ Windows media is **not** committed. Supply it locally:
    OEMSETUP starts. (The stock image's AIC/BT ASPI drivers are skipped.)
 3. Partition and format the virtual HDD (FAT16/32).
 4. Copy CAB files, reboot into the GUI setup.
-5. First boot to the desktop; install VGA/mouse/sound/network drivers.
+5. First boot to the desktop; Windows installs the VGA, mouse, sound and network drivers.
 
-## Known blockers to clear
+## Known limits
 
-- OTI-91X IDE detection is fixed (`ed95334` signature, empty-channel bus
-  float after it); the stock ASPI wait is fixed by the RTC periodic IRQ8
-  model (`41c1608`), and both stock and IDE-only images reach Setup
-  formatting.
-- SETUP's Welcome dialog is up; the next frontier is driving it (Continue,
-  license, directory, copy, reboot). Setup text rendering also drops the letters
-  W/w in the sidebar/banner bitmap text - check the VGA planar blit path.
-- No ACPI: Win98 falls back to Standard PC. SMBIOS 2.4 and APM 1.2 are
-  present.
-- 80-bit x87 and hardware task gates landed (`9e81135`, `39b96de`); recheck
-  only if SETUP/VMM trips them.
-- PS/2 mouse integration and audio/network drivers after first boot.
+- No ACPI: Windows 98 runs as Standard PC (SMBIOS 2.4 and APM 1.2 are present).
+- The stock driver for the PCI VGA offers 640×480 in 16 colours; more colours
+  need a third-party VBE display driver inside Windows.
+- IE's first run starts the MSN / Internet Connection Wizard; mark it done
+  with `HKCU\Software\Microsoft\Internet Connection Wizard` `Completed` =
+  `01 00 00 00` (a `regedit /s` file) and IE goes straight to the page.
 
 ## Non-goals for the first 98 boot
 
