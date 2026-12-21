@@ -115,7 +115,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
 | Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~13 min (~1.2B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
-| Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour |
+| Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour. Re-measured 2026-12-21 (`--reset-after-load 1` on a shut-down disk): the desktop is up ~0.9G steps and under 5 min after reset on the Bochs VGA disk, ~0.3G steps and ~2 min on the Cirrus disk |
 
 ## Quick start
 
