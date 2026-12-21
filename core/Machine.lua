@@ -1180,7 +1180,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					end
 					if ne2000 and (ne2000.irqLine or band(ne2000.isr, ne2000.imr) ~= 0) then
 						if ne2000:takeIrq() then
-							pic:raise(10)
+							pic:raise(ne2000.irq)
 						end
 					end
 					if sb16 and sb16.irqPending and sb16:takeIrq() then

@@ -67,7 +67,7 @@ PCI/ACPI behavior.
 
 ## Network
 
-- NE2000 at 0x300, IRQ10, 16 KiB packet ring.
+- NE2000 at 0x300, IRQ3 (Windows 98's own pick; IRQ10/11 carry the PCI PIRQs), 16 KiB packet ring.
 - Guest runs a real NDIS/packet driver; Windows 98 has NE2000 support.
 - Host side implements ARP/IP/ICMP/UDP/TCP/DHCP/DNS in Luau.
 - A relay outside Roblox can provide real TCP/UDP; Roblox `HttpService` cannot

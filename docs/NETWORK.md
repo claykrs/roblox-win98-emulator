@@ -2,7 +2,7 @@
 
 ## Guest side
 
-- `core/Ne2000.lua`: DP8390-compatible ISA card at `0x300`, IRQ10.
+- `core/Ne2000.lua`: DP8390-compatible ISA card at `0x300`, IRQ3 (what Windows 98 assigns a detected NE2000; IRQ10/11 carry the PCI PIRQs).
 - 32 KiB packet RAM; pages `0x46..0x7F` form the receive ring, with 16-bit
   remote DMA through `0x310`.
 - MAC/PAR page, receive/transmit status, interrupt mask/status, ring wrap and

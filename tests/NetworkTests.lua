@@ -1,5 +1,5 @@
 --!nonstrict
--- NetworkTests.lua -- Machine-level NE2000 + Isp wiring (ports, IRQ10, ARP).
+-- NetworkTests.lua -- Machine-level NE2000 + Isp wiring (ports, IRQ3, ARP).
 
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
 const Memory = require("../core/Memory")
@@ -131,7 +131,7 @@ T("machine_ne2000_attach_and_par", function(expect)
 		return
 	end
 	expect(m.ne2000.base == 0x300, ("base=%04X"):format(m.ne2000.base))
-	expect(m.ne2000.irq == 10, ("irq=%d"):format(m.ne2000.irq))
+	expect(m.ne2000.irq == 3, ("irq=%d"):format(m.ne2000.irq))
 	expect(m.ne2000:macString() == "52:54:00:AA:BB:CC", "MAC=" .. m.ne2000:macString())
 	expect(m.isp:ipString() == "10.0.2.2", "ISP IP=" .. m.isp:ipString())
 	expect(m.isp:macString() == "52:54:00:12:34:56", "ISP MAC=" .. m.isp:macString())
@@ -167,7 +167,7 @@ T("machine_irq10_pic_and_isr_clear", function(expect)
 	expect(m.ne2000:receive(frame), "receive rejected")
 	expect(m.ne2000:irqPending(), "RX IRQ not pending")
 
-	-- Unmask the cascade and IRQ10 so the PIC can deliver vector 0x72.
+	-- Unmask IRQ3 so the master PIC can deliver it.
 	m.pic.master.imr = 0
 	m.pic.slave.imr = 0
 	m.cpu.halted = true
@@ -177,13 +177,12 @@ T("machine_irq10_pic_and_isr_clear", function(expect)
 	m:run(1)
 
 	expect(m.irqCount == 1, "irqCount=" .. m.irqCount)
-	expect(band(m.pic.slave.isr, 0x04) ~= 0, "IRQ10 not in service")
-	expect(band(m.pic.master.isr, 0x04) ~= 0, "cascade not in service")
+	expect(band(m.pic.master.isr, 0x08) ~= 0, "IRQ3 not in service")
+	expect(m.pic.slave.isr == 0, "slave PIC in service")
 
 	ioOut8(m, 0x307, 0x01) -- clear NIC RX ISR
 	expect(not m.ne2000:irqPending(), "NIC ISR did not clear")
 	expect(not m.ne2000:takeIrq(), "NIC IRQ line still asserted")
-	ioOut8(m, 0xA0, 0x20) -- slave EOI
 	ioOut8(m, 0x20, 0x20) -- master EOI
 	expect(m.pic.slave.isr == 0 and m.pic.master.isr == 0, "PIC ISR did not clear")
 end)

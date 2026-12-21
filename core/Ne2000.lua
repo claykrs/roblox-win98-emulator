@@ -1,7 +1,7 @@
 --!strict
 -- Ne2000.lua -- DP8390-compatible NE2000 Ethernet controller.
 --
--- The guest sees the classic 16-bit ISA card at 0x300/IRQ10: 16 register
+-- The guest sees the classic 16-bit ISA card at 0x300/IRQ3: 16 register
 -- bytes, a remote-DMA data port, a reset port, the station address PROM at 0
 -- and 16 KiB of packet memory at 4000h-7FFFh (receive/transmit ring). The host injects and receives
 -- Ethernet frames through callbacks, so the core stays environment-pure.
@@ -12,7 +12,9 @@ const Ne2000 = {}
 Ne2000.__index = Ne2000
 
 Ne2000.BASE = 0x300
-Ne2000.IRQ = 10
+-- IRQ3: what Windows 98 assigns a detected NE2000 (the probe finds no line,
+-- so it takes the first free one); IRQ10/11 carry the PCI PIRQs.
+Ne2000.IRQ = 3
 Ne2000.DATA_OFFSET = 0x10
 Ne2000.RESET_OFFSET = 0x18 -- 18h-1Fh all decode to the reset port
 Ne2000.PROM_SIZE = 32
@@ -179,7 +181,7 @@ function Ne2000.irqPending(self: Ne2000): boolean
 	return band(self.isr, self.imr) ~= 0
 end
 
--- One-shot line read for a machine that raises IRQ10 on a rising edge.
+-- One-shot line read for a machine that raises the IRQ on a rising edge.
 function Ne2000.takeIrq(self: Ne2000): boolean
 	if not self:irqPending() then
 		self.irqLine = false

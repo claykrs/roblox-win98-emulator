@@ -64,6 +64,9 @@ do
 	end
 end
 
+-- Bytes of sound the guest played through the SB16 (printed at the end).
+local audioBytes = 0
+
 local function build()
 	local bootImage = if fs.isFile(opts.boot)
 		then buffer.fromstring(fs.readFile(opts.boot))
@@ -95,6 +98,9 @@ local function build()
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
 		cdrom = buffer.fromstring(fs.readFile(opts.iso)),
 		floppy = if bootImage then { image = bootImage } else nil,
+		audioSink = function(samples: buffer)
+			audioBytes += buffer.len(samples)
+		end,
 	})
 	m.timerDivisor = 2
 	return m
@@ -2320,11 +2326,12 @@ if opts.endText then
 	print(m:outputText())
 end
 print(
-	("END %s at %d steps pc=%s elapsed=%.0fs"):format(
+	("END %s at %d steps pc=%s elapsed=%.0fs audio=%d bytes"):format(
 		stopReason,
 		st.executed,
 		m:bootPc(),
-		os.clock() - startedAt
+		os.clock() - startedAt,
+		audioBytes
 	)
 )
 print(m:outputText())
