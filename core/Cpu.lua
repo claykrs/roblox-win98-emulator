@@ -1802,30 +1802,25 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	const access = C_read8(self, addr + 5, true)
 	const offsetHigh = C_read16(self, addr + 6, true)
 	const gateType = band(access, 0x1F)
-	if band(access, 0x80) == 0 then
-		guestFault(self, 11, n * 8 + 2, ("#NP: INT %02X gate %d not present"):format(n, n))
-	end
-	if gateType == 0x05 then
-		-- Task gate: the DPL check still applies to software INTs, then
-		-- delivery is a nested task switch to the gate's TSS selector.
-		const gateDpl = band(rshift(access, 5), 3)
-		if software and gateDpl < C_cpl(self) then
-			self:fault(13, bor(lshift(n, 3), 2)) -- #GP(vector*8+2): IDT-referenced
-			return
-		end
-		self:taskSwitch(targetSelector, "int")
-		return
-	end
-	if gateType ~= 0x06 and gateType ~= 0x07 and gateType ~= 0x0E and gateType ~= 0x0F then
+	-- The checks go in this order: type, privilege, present. EMM386 leaves the
+	-- gates of INTs it reflects empty and expects #GP, not #NP.
+	if
+		gateType ~= 0x05
+		and gateType ~= 0x06
+		and gateType ~= 0x07
+		and gateType ~= 0x0E
+		and gateType ~= 0x0F
+	then
 		guestFault(
 			self,
 			13,
 			n * 8 + 2,
-			("#GP: INT %02X gate type %02X is not an interrupt/trap gate"):format(n, gateType)
+			("#GP: INT %02X gate type %02X is not an interrupt, trap or task gate"):format(
+				n,
+				gateType
+			)
 		)
 	end
-	const gate32 = gateType == 0x0E or gateType == 0x0F
-	const frameWidth = if gate32 then 4 else 2
 	const cpl = C_cpl(self)
 	const gateDpl = band(rshift(access, 5), 3)
 	if software and gateDpl < cpl then
@@ -1834,6 +1829,16 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 		self:fault(13, bor(lshift(n, 3), 2))
 		return
 	end
+	if band(access, 0x80) == 0 then
+		guestFault(self, 11, n * 8 + 2, ("#NP: INT %02X gate %d not present"):format(n, n))
+	end
+	if gateType == 0x05 then
+		-- Task gate: a nested task switch to the gate's TSS selector.
+		self:taskSwitch(targetSelector, "int")
+		return
+	end
+	const gate32 = gateType == 0x0E or gateType == 0x0F
+	const frameWidth = if gate32 then 4 else 2
 	const targetDesc = readDescriptor(self, targetSelector)
 	if not targetDesc or band(targetDesc.access, 0x80) == 0 then
 		guestFault(

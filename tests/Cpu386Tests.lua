@@ -912,6 +912,34 @@ T("v86_trapped_string_io_aborts_the_instruction", function(expect)
 	expect(m2.cpu:rr32(0) == 0x1234, string.format("EAX=%X after a trapped IN", m2.cpu:rr32(0)))
 end)
 
+-- EMM386 leaves the gate of an INT it reflects itself all zeros: the gate's type
+-- and privilege come before its present bit, so this is #GP and not #NP.
+T("int_checks_type_and_privilege_before_present", function(expect)
+	const function vectorOf(access: number, interpreted: boolean): (number, number)
+		const m = freshMachine()
+		v86TrapSetup(m, 0x3202)
+		installGate(m, 11, 0x7000, 8, 0x8E)
+		installGate(m, 0x12, 0x6800, 8, access)
+		putCode(m, 0x7000, { 0xEB, 0xFE })
+		putCode(m, 0x10100, { 0xCD, 0x12 }) -- INT 12h
+		if interpreted then
+			m.cpu.executeStep = m.cpu.executeStep -- an override turns the cache off
+		end
+		m:run(1)
+		return m.cpu.ip, m.mem:read32(m.cpu:rr32(4))
+	end
+	for _, interpreter in { true, false } do
+		for _, access in { 0x00, 0x0E, 0x05, 0xE0 } do
+			const ip, code = vectorOf(access, interpreter)
+			expect(ip == 0x6000 and code == 0x92, ("gate %02X: %X, %X"):format(access, ip, code))
+		end
+		for _, access in { 0x6E, 0x65 } do
+			const ip, code = vectorOf(access, interpreter)
+			expect(ip == 0x7000 and code == 0x92, ("gate %02X: %X, %X"):format(access, ip, code))
+		end
+	end
+end)
+
 T("v86_cli_traps_to_gp_at_iopl_0", function(expect)
 	const m = freshMachine()
 	v86TrapSetup(m, 0x202)
