@@ -658,6 +658,188 @@ T("mode3_text_regression", function(expect)
 	expectPixel(expect, pixels, 3, 2, 640, 255, 255, 255, "text start address")
 end)
 
+-- Repaints what consumeDirtyRects reports, then compares with a full redraw.
+local function expectDirtyComplete(expect, vga, label)
+	const width, height = vga:width(), vga:height()
+	for _, rect in vga:consumeDirtyRects() do
+		vga:snapshotRegionRGBA(rect.x, rect.y, rect.width, rect.height)
+	end
+	const partial = buffer.tostring(vga.rgba)
+	const full = buffer.tostring(vga:snapshotRGBA())
+	expect(#full == width * height * 4 and partial == full, label .. ": a change was not marked")
+end
+
+-- Mode 0Dh (320x200x16) as the VGA BIOS programs it, 44 bytes per row.
+local function setModeD(vga)
+	vga:setMode(0x12)
+	writeSeq(vga, 1, 0x09)
+	writeCrtc(vga, 0x11, 0x0E)
+	for index, value in { 0x2D, 0x27, 0x28, 0x90, 0x2B, 0x80, 0xBF, 0x1F, 0x00, 0xC0 } do
+		writeCrtc(vga, index - 1, value)
+	end
+	writeCrtc(vga, 0x12, 0x8F)
+	writeCrtc(vga, 0x13, 22)
+end
+
+local function setCga(vga, high)
+	vga:setMode(0x12)
+	writeCrtc(vga, 0x11, 0x0E)
+	writeCrtc(vga, 0x01, if high then 0x4F else 0x27)
+	writeCrtc(vga, 0x07, 0x1F)
+	writeCrtc(vga, 0x09, 0xC1)
+	writeCrtc(vga, 0x12, 0x8F)
+	writeCrtc(vga, 0x13, if high then 0x28 else 0x14)
+	writeCrtc(vga, 0x17, if high then 0xC2 else 0xA2)
+	writeSeq(vga, 4, if high then 0x06 else 0x02)
+	writeGfx(vga, 5, if high then 0x00 else 0x30)
+	writeGfx(vga, 6, if high then 0x0D else 0x0F)
+end
+
+T("pel_panning_planar", function(expect)
+	const vga = fresh()
+	setModeD(vga)
+	expect(vga:mode() == 0x0D, "mode 0Dh")
+	vga:write8(0xA0000, 0x10) -- pixel 3
+	vga:write8(0xA0000 + 40, 0x80) -- pixel 320: first one past the right edge
+	writeAttr(vga, 0x13, 3)
+	local pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 320, 255, 255, 255, "panned to the left edge")
+	expectPixel(expect, pixels, 317, 0, 320, 255, 255, 255, "hidden byte comes in on the right")
+	expectPixel(expect, pixels, 316, 0, 320, 0, 0, 0, "only one pixel of it")
+	expectPixel(expect, pixels, 0, 1, 320, 0, 0, 0, "next line untouched")
+	for _, offset in { 1, 39, 40, 41, 43, 44, 84, 199 * 44 + 40, 65535 } do
+		vga:write8(0xA0000 + offset, 0xA5)
+		expectDirtyComplete(expect, vga, "panned write at " .. offset)
+	end
+	-- A pitch of exactly one screen: the byte after a line starts the next.
+	writeCrtc(vga, 0x13, 20)
+	vga:snapshotRGBA()
+	vga:consumeDirtyRects()
+	for _, offset in { 40, 80, 81, 8000 } do
+		vga:write8(0xA0000 + offset, 0x81)
+		expectDirtyComplete(expect, vga, "panned write at a line start, " .. offset)
+	end
+	writeCrtc(vga, 0x08, 0x20)
+	writeAttr(vga, 0x13, 0)
+	vga:write8(0xA0001, 0xFF)
+	pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 320, 255, 255, 255, "byte panning")
+end)
+
+T("pel_panning_256_colours", function(expect)
+	const vga = fresh()
+	vga:setMode(0x13)
+	vga:write8(0xA0002, 0x0F)
+	writeAttr(vga, 0x13, 4)
+	local pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 320, 255, 255, 255, "mode 13h panned by two pixels")
+	vga:consumeDirtyRects()
+	for _, offset in { 1, 319, 320, 321, 322, 63999, 64000, 64001, 64002 } do
+		vga:write8(0xA0000 + offset, 0x0E)
+		expectDirtyComplete(expect, vga, "mode 13h panned write at " .. offset)
+	end
+	writeSeq(vga, 4, 0x06)
+	writeCrtc(vga, 0x14, 0x00)
+	writeCrtc(vga, 0x17, 0xE3)
+	writeSeq(vga, 2, 0x04)
+	vga:write8(0xA0000 + 80, 0x04)
+	pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 1, 320, 170, 0, 0, "mode X panned by two pixels")
+	vga:consumeDirtyRects()
+	vga:write8(0xA0000 + 160, 0x04)
+	expectDirtyComplete(expect, vga, "mode X panned write")
+end)
+
+T("line_compare_split_screen", function(expect)
+	const vga = fresh()
+	setModeD(vga)
+	writeCrtc(vga, 0x0C, 0x20) -- playfield at 2000h
+	writeCrtc(vga, 0x18, 0x3F) -- scanline 319 is the last of the playfield
+	writeCrtc(vga, 0x09, 0x80)
+	writeAttr(vga, 0x13, 2)
+	vga:write8(0xA0000, 0xFF)
+	vga:write8(0xA2000, 0x20)
+	local pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 320, 255, 255, 255, "playfield, panned")
+	expectPixel(expect, pixels, 1, 0, 320, 0, 0, 0, "playfield background")
+	expectPixel(expect, pixels, 0, 159, 320, 0, 0, 0, "last playfield row")
+	expectPixel(expect, pixels, 0, 160, 320, 255, 255, 255, "status bar starts at address 0")
+	expectPixel(expect, pixels, 6, 160, 320, 0, 0, 0, "status bar pans too")
+	writeAttr(vga, 0x10, 0x21)
+	pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 7, 160, 320, 255, 255, 255, "status bar held still")
+	expectPixel(expect, pixels, 0, 0, 320, 255, 255, 255, "playfield still panned")
+	vga:consumeDirtyRects()
+	for _, offset in { 1, 39 * 44 + 39, 40 * 44, 0x2000 + 159 * 44 + 40, 0x2000 + 160 * 44 } do
+		vga:write8(0xA0000 + offset, 0x3C)
+		expectDirtyComplete(expect, vga, "split write at " .. offset)
+	end
+	const label = "row below the split shows the row it is"
+	vga:write8(0xA0000 + 5 * 44 + 2, 0xFF)
+	expectPixel(expect, vga:snapshotRGBA(), 16, 165, 320, 255, 255, 255, label)
+end)
+
+T("cga_graphics_modes", function(expect)
+	const vga = fresh()
+	setCga(vga, false)
+	expect(vga:mode() == 0x04 and vga:modeInfo().kind == "cga", "mode 4")
+	expect(vga:width() == 320 and vga:height() == 200, "mode 4 geometry")
+	expect(not vga:isTextMode(), "mode 4 is not text")
+	vga:snapshotRGBA()
+	vga:consumeDirtyRects()
+	expect(#vga:consumeDirtyRects() == 0, "nothing changed")
+	vga.mem:write8(0xB8000, 0x1B) -- pixels 0 1 2 3
+	vga.mem:write8(0xBA000 + 80 + 79, 0x02) -- last pixel of line 3
+	const rects = vga:consumeDirtyRects()
+	expect(#rects == 1 and rects[1].y == 0 and rects[1].height == 4, "changed lines marked")
+	local pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 0, 0, 320, 0, 0, 0, "colour 0")
+	expectPixel(expect, pixels, 1, 0, 320, 0, 0, 170, "colour 1")
+	expectPixel(expect, pixels, 2, 0, 320, 0, 170, 0, "colour 2")
+	expectPixel(expect, pixels, 3, 0, 320, 0, 170, 170, "colour 3")
+	expectPixel(expect, pixels, 319, 3, 320, 0, 170, 0, "odd bank")
+	writeCrtc(vga, 0x0D, 40) -- one row pair down: words
+	expectPixel(expect, vga:snapshotRGBA(), 319, 1, 320, 0, 170, 0, "start address")
+
+	setCga(vga, true)
+	expect(vga:mode() == 0x06 and vga:width() == 640 and vga:height() == 200, "mode 6")
+	vga.mem:write8(0xB8000 + 80, 0x01)
+	pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 7, 2, 640, 0, 0, 170, "mode 6 pixel")
+	expectPixel(expect, pixels, 6, 2, 640, 0, 0, 0, "mode 6 background")
+end)
+
+T("text_geometry_follows_the_crtc", function(expect)
+	const vga = fresh()
+	vga:setMode(0x03)
+	vga:writeText(0, 0, "R", 0x0F)
+	writeCrtc(vga, 0x09, 0x47) -- 8-line font: 50 rows
+	expect(vga:width() == 640 and vga:height() == 400, "80x50 geometry")
+	expect(vga:modeInfo().label == "text 80x50", vga:modeInfo().label)
+	vga.mem:write16(0xB8000 + 49 * 160 + 158, 0x0F52)
+	local pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 2, 1, 640, 255, 255, 255, "8-line glyph")
+	expectPixel(expect, pixels, 79 * 8 + 2, 49 * 8 + 1, 640, 255, 255, 255, "last cell")
+	writeCrtc(vga, 0x12, 0x5D) -- 350 lines: 43 rows
+	expect(vga:height() == 344, "80x43 geometry")
+	writeCrtc(vga, 0x12, 0x8F)
+
+	writeCrtc(vga, 0x09, 0x4F)
+	writeCrtc(vga, 0x11, 0x0E)
+	writeCrtc(vga, 0x01, 0x27)
+	writeCrtc(vga, 0x13, 0x14)
+	expect(vga:mode() == 0x01 and vga:width() == 320 and vga:height() == 400, "40x25 geometry")
+	vga.mem:write16(0xB8000 + 80, 0x0F52)
+	pixels = vga:snapshotRGBA()
+	expectPixel(expect, pixels, 2, 18, 320, 255, 255, 255, "40-column second row")
+
+	writeGfx(vga, 6, 0x0A)
+	vga.mem:write16(0xB0000 + 80, 0x0F52)
+	vga.mem:write16(0xB8000 + 80, 0x0F20)
+	expect(vga:mode() == 0x07, "mono mode")
+	expectPixel(expect, vga:snapshotRGBA(), 2, 18, 320, 255, 255, 255, "mono text at B0000")
+end)
+
 T("mode13_linear_regression", function(expect)
 	const vga = fresh()
 	expect(vga:setMode(0x13), "mode 13 rejected")

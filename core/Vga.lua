@@ -31,13 +31,16 @@
 -- geometry from GC6/AR10 and the CRTC registers. INT 10h AX=0012 therefore
 -- reaches the planar renderer on its own.
 --
--- Text mode 3 also models CRTC cursor start/end/location, the cursor
--- enable/disable bit, the text attribute blink phase, and the hardware cursor
--- in snapshots. DISPI 4bpp modes are planar and limited to 64 KiB per plane
--- (800x600). Not implemented: sync timing, interlace/double-scan timing,
--- CGA/EGA 2bpp shift-register output, chain-2 memory, horizontal pel/byte
--- panning, split-screen line compare, the GC6 memory-map windows at
--- B0000/B8000, and the 256 KiB VGA memory map beyond the first 64 KiB.
+-- Text modes take their columns, rows, font height and row pitch from the CRTC
+-- (40x25, 80x25, 80x43, 80x50, mono mode 7 at B0000) and model the cursor
+-- registers, the attribute blink phase, and the hardware cursor in snapshots.
+-- The CGA modes 4, 5 and 6 are drawn from B8000, which stays plain RAM as in
+-- text mode. Graphics modes follow the pel panning, byte panning and line
+-- compare registers, so smooth scrolling and split screens work.
+--
+-- DISPI 4bpp modes are planar and limited to 64 KiB per plane (800x600). Not
+-- implemented: sync timing, chain-2 memory, 9-dot characters, panning and split
+-- screens in text and CGA modes, and planar graphics through B0000/B8000.
 
 const band, bor, bxor, lshift, rshift, bnot =
 	bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift, bit32.bnot
@@ -46,6 +49,7 @@ const APERTURE_BASE = 0xA0000
 const APERTURE_SIZE = 0x10000
 const PLANE_SIZE = 0x10000
 const TEXT_BASE = 0xB8000
+const MONO_TEXT_BASE = 0xB0000
 const TEXT_COLS = 80
 const TEXT_ROWS = 25
 const TEXT_WINDOW = 0x8000
@@ -124,7 +128,7 @@ const VBE_DISPI_8BIT_DAC = 0x20
 const VBE_DISPI_LFB_ENABLED = 0x40
 const VBE_DISPI_NOCLEARMEM = 0x80
 
-type ModeKind = "text" | "planar" | "linear" | "vbe"
+type ModeKind = "text" | "planar" | "linear" | "cga" | "vbe"
 
 export type ModeInfo = {
 	mode: number,
@@ -597,8 +601,9 @@ type RenderCache = {
 	blanked: buffer?, -- the target, while it is known to be all black
 	textTarget: buffer?, -- the target the cells below were drawn into
 	textColors: { number },
-	cells: buffer,
+	cells: buffer, -- one u32 per text cell
 	font: buffer,
+	cga: buffer, -- B8000-BFFFF as it was last checked for changes
 }
 
 const renderCaches: { [any]: RenderCache } = setmetatable({}, { __mode = "k" }) :: any
@@ -617,6 +622,7 @@ local function renderCache(vga: any): RenderCache
 		textColors = table.create(16, 0),
 		cells = buffer.create(TEXT_COLS * TEXT_ROWS * 4),
 		font = buffer.create(FONT_MAP_SIZE * 2),
+		cga = buffer.create(TEXT_WINDOW),
 	}
 	renderCaches[vga] = cache
 	return cache
@@ -751,6 +757,9 @@ export type Vga = typeof(setmetatable(
 		dispPitch: number,
 		dispUnit: number,
 		dispBytes: number,
+		dispPan: number, -- pixels the picture is shifted left
+		dispSplit: number, -- first row of the split screen, or heightPx
+		dispSplitPan: number, -- dispPan below the split
 		-- core/Cirrus.lua state when the machine has a CL-GD5446 (nil: stdvga)
 		cirrus: any?,
 	},
@@ -822,6 +831,9 @@ function Vga.new(mem: Memory): Vga
 	self.dispPitch = 0
 	self.dispUnit = 0
 	self.dispBytes = 0
+	self.dispPan = 0
+	self.dispSplit = 0
+	self.dispSplitPan = 0
 	self:resetPalette()
 	self:setMode(0x03)
 	return self
@@ -1388,6 +1400,9 @@ end
 -- so a change at the top and one at the bottom do not repaint what is between.
 function Vga.consumeDirtyRects(self: Vga): { DirtyRect }
 	self:syncLegacyMode()
+	if self.info.kind == "cga" and not self:isVbeEnabled() then
+		self:markCgaChanges()
+	end
 	const out: { DirtyRect } = {}
 	if self.dirty then
 		self.dirty = false
@@ -1467,6 +1482,66 @@ local function legacyLineStride(self: Vga, fallbackWidth: number): number
 	return math.max(1, math.ceil(fallbackWidth / 8))
 end
 
+local function setGeometry(self: Vga, info: ModeInfo)
+	const current = self.info
+	if
+		self.modeNumber == info.mode
+		and current.kind == info.kind
+		and current.width == info.width
+		and current.height == info.height
+		and current.rowBytes == info.rowBytes
+		and current.bitsPerPixel == info.bitsPerPixel
+	then
+		current.label = info.label -- 80x25 and 80x50 only differ here
+		return
+	end
+	self.info = info
+	self.modeNumber = info.mode
+	self.widthPx = info.width
+	self.heightPx = info.height
+	self.rgba = buffer.create(info.width * info.height * 4)
+	displayChanged(self)
+end
+
+-- Displayed scanlines (CRTC 12 with its overflow bits in 07).
+local function verticalLines(self: Vga): number
+	return band(self.crtc[0x12], 0xFF)
+		+ lshift(band(self.crtc[0x07], 0x02), 7)
+		+ lshift(band(self.crtc[0x07], 0x40), 3)
+		+ 1
+end
+
+-- Text geometry: CRTC 01 counts the columns and 09 gives the font height, so
+-- 43 and 50 lines are the 25-line mode with an 8-line font.
+local function syncTextMode(self: Vga)
+	const columns = band(self.crtc[0x01], 0xFF) + 1
+	const cellHeight = band(self.crtc[0x09], 0x1F) + 1
+	local lines = verticalLines(self)
+	if band(self.crtc[0x09], 0x80) ~= 0 then
+		lines //= 2
+	end
+	const rows = lines // cellHeight
+	const mono = band(self.gfx[6], 0x0C) == 0x08
+	-- In the middle of a mode set the registers of two modes mix; keep the
+	-- last text geometry, or the standard one, until they make sense again.
+	const valid = columns >= 40 and columns <= 160 and rows >= 1 and lines >= 200 and lines <= 1200
+	if not valid then
+		if self.info.kind ~= "text" then
+			setGeometry(self, table.clone(MODES[0x03] :: ModeInfo))
+		end
+		return
+	end
+	setGeometry(self, {
+		mode = if mono then 0x07 elseif columns == 40 then 0x01 else 0x03,
+		kind = "text",
+		width = columns * TEXT_CELL_WIDTH,
+		height = rows * cellHeight,
+		rowBytes = columns,
+		bitsPerPixel = 4,
+		label = string.format("text %dx%d", columns, rows),
+	})
+end
+
 -- A real VGA BIOS programs the controllers through the I/O ports; it does not
 -- call setMode. Infer the legacy mode from the register state so a guest mode
 -- set (notably INT 10h AX=0012) reaches the planar renderer. This is also the
@@ -1486,21 +1561,7 @@ function Vga.syncLegacyMode(self: Vga)
 	-- must not flip the host to a 640x480 planar frame.
 	const graphics = band(self.gfx[6], 0x01) ~= 0 and band(self.attr[0x10], 0x01) ~= 0
 	if not graphics then
-		const textInfo = MODES[0x03] :: ModeInfo
-		if
-			self.info.kind == "text"
-			and self.info.width == textInfo.width
-			and self.info.height == textInfo.height
-			and self.modeNumber == textInfo.mode
-		then
-			return
-		end
-		self.info = table.clone(textInfo)
-		self.modeNumber = textInfo.mode
-		self.widthPx = textInfo.width
-		self.heightPx = textInfo.height
-		self.rgba = buffer.create(textInfo.width * textInfo.height * 4)
-		displayChanged(self)
+		syncTextMode(self)
 		return
 	end
 
@@ -1514,12 +1575,15 @@ function Vga.syncLegacyMode(self: Vga)
 		-- horizontal display count is twice the visible pixel width.
 		width = math.floor(width / 2)
 	end
-	const verticalDisplay = (
-		band(self.crtc[0x12], 0xFF)
-		+ lshift(band(self.crtc[0x07], 0x02), 7)
-		+ lshift(band(self.crtc[0x07], 0x40), 3)
-	) + 1
-	const scanLines = band(self.crtc[0x09], 0x1F) + 1
+	const verticalDisplay = verticalLines(self)
+	-- CGA modes 4 to 6: the B8000 window, with the even lines at B8000 and the
+	-- odd ones at BA000 (CRTC 17 bit 0 clear: the row scan replaces address
+	-- bit 13). Every row scan is a line of its own then.
+	const cga = not chain4
+		and not shift256
+		and band(self.gfx[6], 0x0C) == 0x0C
+		and band(self.crtc[0x17], 0x01) == 0
+	const scanLines = if cga then 1 else band(self.crtc[0x09], 0x1F) + 1
 	local height = math.floor(verticalDisplay / scanLines)
 	if band(self.crtc[0x09], 0x80) ~= 0 then
 		-- Scan doubling repeats each source line twice.
@@ -1535,8 +1599,12 @@ function Vga.syncLegacyMode(self: Vga)
 	width = math.min(width, VBE_MAX_XRES)
 	height = math.min(height, VBE_MAX_YRES)
 
-	local kind: ModeKind = if chain4 then "linear" else "planar"
-	const bitsPerPixel = if chain4 or shift256 then 8 else 4
+	local kind: ModeKind = if chain4 then "linear" elseif cga then "cga" else "planar"
+	const bitsPerPixel = if chain4 or shift256
+		then 8
+		elseif not cga then 4
+		elseif band(self.gfx[5], 0x20) ~= 0 then 2
+		else 1
 	const lineStride = legacyLineStride(self, width)
 	const rowBytes = if chain4 then math.max(width, lineStride) else lineStride
 
@@ -1559,20 +1627,11 @@ function Vga.syncLegacyMode(self: Vga)
 		end
 	elseif kind == "linear" and width == 320 and height == 200 then
 		modeNumber = 0x13
+	elseif kind == "cga" and height == 200 then
+		modeNumber = if bitsPerPixel == 2 then 0x04 else 0x06
 	end
 
-	if
-		self.info.kind == kind
-		and self.info.width == width
-		and self.info.height == height
-		and self.info.rowBytes == rowBytes
-		and self.info.bitsPerPixel == bitsPerPixel
-		and self.modeNumber == modeNumber
-	then
-		return
-	end
-
-	self.info = {
+	setGeometry(self, {
 		mode = modeNumber,
 		kind = kind,
 		width = width,
@@ -1581,14 +1640,8 @@ function Vga.syncLegacyMode(self: Vga)
 		bitsPerPixel = bitsPerPixel,
 		label = if kind == "planar" and bitsPerPixel == 8
 			then string.format("%dx%d unchained", width, height)
-			elseif kind == "planar" then string.format("%dx%d planar", width, height)
-			else string.format("%dx%d linear", width, height),
-	}
-	self.modeNumber = modeNumber
-	self.widthPx = width
-	self.heightPx = height
-	self.rgba = buffer.create(width * height * 4)
-	displayChanged(self)
+			else string.format("%dx%d %s", width, height, kind),
+	})
 end
 
 -- ------------------------------------------------------------ memory aperture
@@ -1605,6 +1658,32 @@ const DECODE_ODD_EVEN = 5
 -- DISPI 4bpp is the ordinary four-plane layout behind A0000, as on Bochs/QEMU.
 local function isVbePacked(self: Vga): boolean
 	return self:isVbeEnabled() and self.vbeRegs[VBE_DISPI_INDEX_BPP] ~= 4
+end
+
+-- Pixels the picture is shifted left (attribute register 13), the first row of
+-- the split screen (heightPx without one) and the shift below it. The CRTC line
+-- compare counts scanlines; from the line after it the display restarts at
+-- address 0, unpanned if attribute register 10 bit 5 is set.
+local function panAndSplit(self: Vga): (number, number, number)
+	const height = self.heightPx
+	const kind = self.info.kind
+	if self:isVbeEnabled() or (kind ~= "planar" and kind ~= "linear") then
+		return 0, height, 0
+	end
+	local pan = band(self.attr[0x13], 0x07)
+	if self.info.bitsPerPixel == 8 then
+		pan = rshift(pan, 1) -- counts half pixels in the 256-colour modes
+	end
+	const cell = self.crtc[0x09]
+	const compare = band(self.crtc[0x18], 0xFF)
+		+ lshift(band(self.crtc[0x07], 0x10), 4)
+		+ lshift(band(cell, 0x40), 3)
+	local linesPerRow = band(cell, 0x1F) + 1
+	if band(cell, 0x80) ~= 0 then
+		linesPerRow *= 2
+	end
+	const split = math.min(height, (compare + 1) // linesPerRow)
+	return pan, split, if band(self.attr[0x10], 0x20) ~= 0 then 0 else pan
 end
 
 local function refreshDecode(self: Vga): number
@@ -1637,8 +1716,38 @@ local function refreshDecode(self: Vga): number
 			else 8
 	end
 	self.dispBytes = self.dispPitch * self.heightPx
+	self.dispPan, self.dispSplit, self.dispSplitPan = panAndSplit(self)
 	self.decode = decode
 	return decode
+end
+
+-- markPlaneByte for a panned picture or a split screen: one part of it, `rows`
+-- lines from line `top` that show the plane from address `start`.
+local function markPlanePart(
+	self: Vga,
+	offset: number,
+	start: number,
+	top: number,
+	rows: number,
+	pan: number
+)
+	const pitch = self.dispPitch
+	const unit = self.dispUnit
+	const width = self.widthPx
+	local relative = band(offset - start, 0xFFFF)
+	while relative < rows * pitch + pan do
+		const y = relative // pitch
+		const x = (relative - y * pitch) * unit - pan
+		if y < rows and x < width and x + unit > 0 then
+			markRow(self, top + y, math.max(x, 0), math.min(x + unit, width))
+		end
+		-- The bytes after the end of a line show on it when panned.
+		const after = pitch * unit + x
+		if y > 0 and after < width then
+			markRow(self, top + y - 1, after, math.min(after + unit, width))
+		end
+		relative += 0x10000
+	end
 end
 
 -- Dirty marking for one byte of a 64 KiB plane. The display address wraps at
@@ -1647,6 +1756,12 @@ local function markPlaneByte(self: Vga, offset: number)
 	const unit = self.dispUnit
 	if unit == 0 then
 		self:markAllDirty()
+		return
+	end
+	const split = self.dispSplit
+	if split < self.heightPx or self.dispPan ~= 0 then
+		markPlanePart(self, offset, self.dispStart, 0, split, self.dispPan)
+		markPlanePart(self, offset, 0, split, self.heightPx - split, self.dispSplitPan)
 		return
 	end
 	const limit = self.dispBytes
@@ -1732,7 +1847,8 @@ function Vga.displayStartBytes(self: Vga): number
 	elseif band(self.crtc[0x17], 0x40) ~= 0 then
 		shift = 0
 	end
-	return band(lshift(words, shift), 0xFFFF)
+	-- CRTC 08 bits 5-6 pan by whole bytes.
+	return band(lshift(words + band(rshift(self.crtc[0x08], 5), 3), shift), 0xFFFF)
 end
 
 -- Bytes of one plane (of the chain-4 buffer in linear modes) per scanline,
@@ -2088,7 +2204,17 @@ function Vga.writeCrtc(self: Vga, value: number)
 	end
 	self.crtc[index] = stored
 	-- The text cursor registers (0A, 0B, 0E, 0F) are picked up by renderText.
-	if index == 0x0C or index == 0x0D or index == 0x13 or index == 0x14 or index == 0x17 then
+	if
+		index == 0x07
+		or index == 0x08
+		or index == 0x09
+		or index == 0x0C
+		or index == 0x0D
+		or index == 0x13
+		or index == 0x14
+		or index == 0x17
+		or index == 0x18
+	then
 		displayChanged(self)
 	end
 	self:syncLegacyMode()
@@ -2145,8 +2271,10 @@ function Vga.out8(self: Vga, port: number, value: number)
 			self.attrFlipFlop = true
 			if index <= 0x14 and self.attr[index] ~= stored then
 				self.attr[index] = stored
-				self.paletteDirty = true
-				self:markAllDirty()
+				if index ~= 0x13 then
+					self.paletteDirty = true
+				end
+				displayChanged(self)
 				self:syncLegacyMode()
 			end
 		end
@@ -2257,17 +2385,24 @@ end
 -- full 640x480 conversion every frame would waste most of the frame budget.
 
 -- Unchained 256-colour (mode X): pixel x lives in plane x & 3 at byte x >> 2.
-local function blitUnchained(self: Vga, x0: number, y0: number, x1: number, y1: number)
+local function blitUnchained(
+	self: Vga,
+	x0: number,
+	y0: number,
+	x1: number,
+	y1: number,
+	base: number,
+	pan: number
+)
 	const palette = self:ensurePalette().palette
 	const target = self.rgba
 	const width = self.widthPx
 	const pitch = self:displayPitch()
-	const start = self:displayStartBytes()
 	const planes = self.planes
 	for y = y0, y1 - 1 do
-		const rowBase = start + y * pitch
+		const rowBase = base + y * pitch
 		local dest = (y * width + x0) * 4
-		for x = x0, x1 - 1 do
+		for x = x0 + pan, x1 + pan - 1 do
 			const index =
 				buffer.readu8(planes[band(x, 3) + 1], band(rowBase + rshift(x, 2), 0xFFFF))
 			buffer.writeu32(target, dest, buffer.readu32(palette, index * 4))
@@ -2279,25 +2414,35 @@ end
 -- Four planes, 4bpp. Works in whole plane bytes: PLANE_PIXELS turns the four
 -- bytes into eight packed 4-bit pixels, and cache.pairs turns each two of those
 -- into 8 RGBA bytes. f64 reads and writes only move those bytes.
-local function blitPlanar(self: Vga, x0: number, y0: number, x1: number, y1: number)
+local function blitPlanar(
+	self: Vga,
+	x0: number,
+	y0: number,
+	x1: number,
+	y1: number,
+	base: number,
+	pan: number
+)
 	const pairColors = self:ensurePalette().pairs
 	const target = self.rgba
 	const width = self.widthPx
 	const pitch = self:displayPitch()
-	const start = self:displayStartBytes()
 	const planeEnable = self.attr[0x12]
 	const plane0 = if band(planeEnable, 1) ~= 0 then self.planes[1] else NO_PLANE
 	const plane1 = if band(planeEnable, 2) ~= 0 then self.planes[2] else NO_PLANE
 	const plane2 = if band(planeEnable, 4) ~= 0 then self.planes[3] else NO_PLANE
 	const plane3 = if band(planeEnable, 8) ~= 0 then self.planes[4] else NO_PLANE
-	const firstByte = x0 // 8
-	const lastByte = (x1 - 1) // 8
+	const firstByte = (x0 + pan) // 8
+	const lastByte = (x1 + pan - 1) // 8
+	-- A panned line starts inside a byte: draw it aside, then copy what shows.
+	const aside = if pan ~= 0 then buffer.create((lastByte - firstByte + 1) * 32) else nil
+	const out = aside or target
 
 	local shown = -1
 	local a, b, c, d = 0, 0, 0, 0
 	for y = y0, y1 - 1 do
-		const rowBase = start + y * pitch
-		local dest = (y * width + firstByte * 8) * 4
+		const rowBase = base + y * pitch
+		local dest = if aside then 0 else (y * width + firstByte * 8) * 4
 		for byteX = firstByte, lastByte do
 			const offset = band(rowBase + byteX, 0xFFFF)
 			const pixels = buffer.readu32(PLANE_PIXELS, buffer.readu8(plane0, offset) * 4)
@@ -2311,26 +2456,89 @@ local function blitPlanar(self: Vga, x0: number, y0: number, x1: number, y1: num
 				c = buffer.readf64(pairColors, band(rshift(pixels, 16), 0xFF) * 8)
 				d = buffer.readf64(pairColors, rshift(pixels, 24) * 8)
 			end
-			buffer.writef64(target, dest, a)
-			buffer.writef64(target, dest + 8, b)
-			buffer.writef64(target, dest + 16, c)
-			buffer.writef64(target, dest + 24, d)
+			buffer.writef64(out, dest, a)
+			buffer.writef64(out, dest + 8, b)
+			buffer.writef64(out, dest + 16, c)
+			buffer.writef64(out, dest + 24, d)
 			dest += 32
+		end
+		if aside then
+			const from = (x0 + pan - firstByte * 8) * 4
+			buffer.copy(target, (y * width + x0) * 4, aside, from, (x1 - x0) * 4)
 		end
 	end
 end
 
-local function blitLinear(self: Vga, x0: number, y0: number, x1: number, y1: number)
+-- Offset in the B8000 window of a CGA line: 8 KiB for the even lines, then 8
+-- KiB for the odd ones.
+local function cgaLine(start: number, pitch: number, y: number): number
+	return band(start + rshift(y, 1) * pitch, 0x1FFF) + band(y, 1) * 0x2000
+end
+
+local function blitCga(self: Vga, x0: number, y0: number, x1: number, y1: number)
+	self:ensurePalette()
+	const target = self.rgba
+	const source: buffer = self.mem:copyTo(TEXT_BASE, TEXT_WINDOW)
+	const start = self:displayStartBytes()
+	const pitch = self:displayPitch()
+	const bpp = self.info.bitsPerPixel
+	const perByte = 8 // bpp
+	const mask = lshift(1, bpp) - 1
+	const colors = table.create(4, 0) :: { number }
+	for value = 0, mask do
+		colors[value + 1] = self.color16RGBA[band(value, self.attr[0x12]) + 1]
+	end
+	for y = y0, y1 - 1 do
+		const line = cgaLine(start, pitch, y)
+		local dest = (y * self.widthPx + x0) * 4
+		for x = x0, x1 - 1 do
+			const bits = buffer.readu8(source, line + x // perByte)
+			const value = band(rshift(bits, (perByte - 1 - x % perByte) * bpp), mask)
+			buffer.writeu32(target, dest, colors[value + 1])
+			dest += 4
+		end
+	end
+end
+
+-- Marks the CGA lines that changed since the last call. As with text, guest
+-- writes go to plain B8000 RAM, so comparing is the only way to see them.
+function Vga.markCgaChanges(self: Vga)
+	const cache = renderCache(self)
+	const shown = cache.cga
+	const now: buffer = self.mem:copyTo(TEXT_BASE, TEXT_WINDOW)
+	const start = self:displayStartBytes()
+	const pitch = self:displayPitch()
+	const bytes = self.widthPx * self.info.bitsPerPixel // 8
+	for y = 0, self.heightPx - 1 do
+		const line = cgaLine(start, pitch, y)
+		for offset = line, line + bytes - 4, 4 do
+			if buffer.readu32(now, offset) ~= buffer.readu32(shown, offset) then
+				markRow(self, y, 0, self.widthPx)
+				break
+			end
+		end
+	end
+	cache.cga = now
+end
+
+local function blitLinear(
+	self: Vga,
+	x0: number,
+	y0: number,
+	x1: number,
+	y1: number,
+	base: number,
+	pan: number
+)
 	const palette = self:ensurePalette().palette
 	const target = self.rgba
 	const source = self.chain4
 	const width = self.widthPx
-	const start = self:displayStartBytes()
 	const pitch = self:displayPitch()
 	for y = y0, y1 - 1 do
-		const rowBase = start + y * pitch
+		const rowBase = base + y * pitch
 		local dest = (y * width + x0) * 4
-		for x = x0, x1 - 1 do
+		for x = x0 + pan, x1 + pan - 1 do
 			const index = buffer.readu8(source, band(rowBase + x, 0xFFFF))
 			buffer.writeu32(target, dest, buffer.readu32(palette, index * 4))
 			dest += 4
@@ -2435,6 +2643,11 @@ function Vga.renderText(self: Vga)
 	const target = self.rgba
 	const stride = self.widthPx * 4
 	const colors = self.color16RGBA
+	const columns = self.widthPx // TEXT_CELL_WIDTH
+	const cellHeight = band(self.crtc[0x09], 0x1F) + 1
+	const rows = self.heightPx // cellHeight
+	const pitch = math.max(columns * 2, legacyLineStride(self, self.widthPx))
+	const base = if self.modeNumber == 0x07 then MONO_TEXT_BASE else TEXT_BASE
 	-- The colour text aperture is B8000-BFFFF (32 KiB); wrap the CRTC start
 	-- address inside that window instead of reading past it into option ROM.
 	const start = band(self:displayStartBytes(), 0x7FFF)
@@ -2446,7 +2659,7 @@ function Vga.renderText(self: Vga)
 	const cursorStartReg = self.crtc[0x0A] or 0
 	const cursorEndReg = self.crtc[0x0B] or 0
 	const cursorStart = band(cursorStartReg, 0x1F)
-	const cursorEnd = math.min(band(cursorEndReg, 0x1F), TEXT_CELL_HEIGHT - 1)
+	const cursorEnd = math.min(band(cursorEndReg, 0x1F), cellHeight - 1)
 	const cursorBlink = band(cursorEndReg, 0x20) ~= 0 or blinkEnabled
 	const startWord = band(rshift(start, 1), 0xFFFF)
 	const cursorWord = bor(lshift(self.crtc[0x0E] or 0, 8), self.crtc[0x0F] or 0)
@@ -2479,6 +2692,8 @@ function Vga.renderText(self: Vga)
 		mapA = 0
 		mapB = 0
 	end
+	-- The built-in glyphs are drawn double height, which a short font undoes.
+	const fontStep = if not planeFont and cellHeight <= 8 then 2 else 1
 
 	-- A different target, palette or font redraws every cell.
 	local redraw = cache.textTarget ~= target
@@ -2501,6 +2716,11 @@ function Vga.renderText(self: Vga)
 			redraw = true
 		end
 	end
+	const cellCount = rows * columns
+	if buffer.len(cache.cells) ~= cellCount * 4 then
+		cache.cells = buffer.create(cellCount * 4)
+		redraw = true
+	end
 	const cells = cache.cells
 	if redraw then
 		cache.textTarget = target
@@ -2508,18 +2728,19 @@ function Vga.renderText(self: Vga)
 		buffer.fill(cells, 0, 0xFF) -- no cell state has all bits set
 	end
 
-	const size = TEXT_COLS * TEXT_ROWS * 2
+	const size = pitch * rows
 	const wraps = start + size > TEXT_WINDOW
 	const text: buffer = if wraps
-		then self.mem:copyTo(TEXT_BASE, TEXT_WINDOW)
-		else self.mem:copyTo(TEXT_BASE + start, size)
+		then self.mem:copyTo(base, TEXT_WINDOW)
+		else self.mem:copyTo(base + start, size)
 	const textStart = if wraps then start else 0
-	for row = 0, TEXT_ROWS - 1 do
+	for row = 0, rows - 1 do
 		local firstCol, lastCol = -1, -1
-		for col = 0, TEXT_COLS - 1 do
-			const cell = row * TEXT_COLS + col
+		for col = 0, columns - 1 do
+			const cell = row * columns + col
 			-- The start address is even, so a cell never straddles the wrap.
-			const word = buffer.readu16(text, band(textStart + cell * 2, TEXT_WINDOW - 1))
+			const at = row * pitch + col * 2
+			const word = buffer.readu16(text, band(textStart + at, TEXT_WINDOW - 1))
 			const attribute = rshift(word, 8)
 			local background = rshift(attribute, 4)
 			local key = band(word, 0x0FFF)
@@ -2530,7 +2751,8 @@ function Vga.renderText(self: Vga)
 				end
 			end
 			key = bor(key, lshift(background, 12))
-			if cell == cursorCell then
+			const cursorHere = rshift(at, 1) == cursorCell
+			if cursorHere then
 				key = bor(key, cursorKey)
 			end
 			if key == buffer.readu32(cells, cell * 4) then
@@ -2547,11 +2769,11 @@ function Vga.renderText(self: Vga)
 			const glyphInk = if band(key, 0x10000) ~= 0 then paper else ink
 			const map = if band(attribute, 0x08) ~= 0 then mapA else mapB
 			const glyph = map + band(word, 0xFF) * 32
-			local dest = row * TEXT_CELL_HEIGHT * stride + col * TEXT_CELL_WIDTH * 4
-			for scan = 0, TEXT_CELL_HEIGHT - 1 do
-				const bits = buffer.readu8(font, glyph + scan)
+			local dest = row * cellHeight * stride + col * TEXT_CELL_WIDTH * 4
+			for scan = 0, cellHeight - 1 do
+				const bits = buffer.readu8(font, glyph + scan * fontStep)
 				local on, off = glyphInk, paper
-				if cell == cursorCell and scan >= cursorStart and scan <= cursorEnd then
+				if cursorHere and scan >= cursorStart and scan <= cursorEnd then
 					on = ink
 					off = ink
 				end
@@ -2565,9 +2787,9 @@ function Vga.renderText(self: Vga)
 		if firstCol >= 0 then
 			self:markDirtyRect(
 				firstCol * TEXT_CELL_WIDTH,
-				row * TEXT_CELL_HEIGHT,
+				row * cellHeight,
 				(lastCol - firstCol + 1) * TEXT_CELL_WIDTH,
-				TEXT_CELL_HEIGHT
+				cellHeight
 			)
 		end
 	end
@@ -2611,12 +2833,22 @@ function Vga.snapshotRegionRGBA(
 	renderCache(self).blanked = nil
 	if isVbePacked(self) then
 		blitPacked(self, x0, y0, x1, y1)
-	elseif not vbe and (self.info.kind == "linear" or self:isChain4()) then
-		blitLinear(self, x0, y0, x1, y1)
-	elseif not vbe and self.info.bitsPerPixel == 8 then
-		blitUnchained(self, x0, y0, x1, y1)
+	elseif not vbe and self.info.kind == "cga" then
+		blitCga(self, x0, y0, x1, y1)
 	else
-		blitPlanar(self, x0, y0, x1, y1)
+		const blit = if not vbe and (self.info.kind == "linear" or self:isChain4())
+			then blitLinear
+			elseif not vbe and self.info.bitsPerPixel == 8 then blitUnchained
+			else blitPlanar
+		const pan, split, splitPan = panAndSplit(self)
+		if y0 < split then
+			blit(self, x0, y0, x1, math.min(y1, split), self:displayStartBytes(), pan)
+		end
+		if y1 > split then
+			-- Below the split the picture restarts at address 0.
+			const base = -split * self:displayPitch()
+			blit(self, x0, math.max(y0, split), x1, y1, base, splitPan)
+		end
 	end
 	if vbe and self.cirrus then
 		self.cirrus:drawCursor(x0, y0, x1, y1)

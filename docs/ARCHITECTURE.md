@@ -62,8 +62,12 @@ PCI/ACPI behavior.
 
 ## Video
 
-- VGA text mode 3 and planar mode 12h first.
-- Linear mode 13h; SVGA/VBE later.
+- `core/Vga.lua` derives the mode from the registers: text of any size (font
+  height and columns from the CRTC), CGA modes 4 to 6, planar 16-colour, mode
+  13h, unchained mode X, and VBE. Pel panning and line compare apply to the
+  planar and 256-colour modes.
+- B0000-BFFFF is plain RAM. Text and CGA pictures are drawn from it, and changes
+  are found by comparing it with what was last shown.
 - Host: `EditableImage` via `VgaSink` with dirty rectangles.
 - Native 640x480/800x600 window, integer scaling where possible.
 
