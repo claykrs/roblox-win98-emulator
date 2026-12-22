@@ -1905,13 +1905,18 @@ function Ide.out8(self: Ide, port: number, value: number)
 		end
 		return
 	end
-	-- The remaining task-file registers live in the selected device. With no
-	-- device at that position the writes are lost on the floating bus: nothing
-	-- latches, no signature is disturbed, no command runs and no IRQ is
-	-- raised. Answering as a live controller that rejects commands makes
-	-- drivers probe phantom devices on empty channels.
+	-- With no device at the selected position, commands and data are lost on
+	-- the floating bus: nothing runs and no IRQ is raised. Answering as a live
+	-- controller that rejects commands makes drivers probe phantom devices on
+	-- empty channels. The registers in between are written to both devices of
+	-- the cable at once, so the other one, if there is one, still gets them:
+	-- Windows 98 sets up a read while the absent slave is selected and selects
+	-- the master last.
 	if not self.selected.present then
-		return
+		const other = if self.selected == self.master then self.slave else self.master
+		if not other.present or offset == 0 or offset == 7 then
+			return
+		end
 	end
 	if offset == 0 then
 		if self.transfer and self.transfer.write then

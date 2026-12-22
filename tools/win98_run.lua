@@ -18,6 +18,9 @@
 -- to a file when the run ends (the END line always prints both totals).
 -- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav, PATH.cd.wav and PATH.speaker.wav (gaps left out).
 -- Sound at another rate than the source's first goes to its own file, such as PATH.dsp-8000.wav.
+-- --hdd2 PATH: a second hard disk, alone on the secondary IDE channel. Like --hdd, it must be the image
+-- the checkpoint was taken on; added to one without it, it needs --reset-after-load 1 to be found.
+-- --hdd2-out PATH: write its contents to an image file when the run ends.
 -- --insert-floppy PATH: put another disk image (720 KB, 1.44 MB or DMF) in drive A: after loading.
 -- --protect-floppy 1: slide its write-protect tab. --eject-floppy 1: leave drive A: empty.
 -- --floppy-out PATH: write the disk in drive A: to an image file when the run ends.
@@ -239,6 +242,7 @@ local function build()
 			)
 		),
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
+		hdd2 = if opts.hdd2 then buffer.fromstring(fs.readFile(tostring(opts.hdd2))) else nil,
 		cdrom = readCd(opts.iso),
 		floppy = if bootImage then { image = bootImage } else nil,
 		audioSink = function(samples: buffer, format: any)
@@ -2646,6 +2650,10 @@ if opts.floppyOut then
 	assert(disk, "--floppy-out: no disk in drive A:")
 	fs.writeFile(tostring(opts.floppyOut), disk)
 	print(("FLOPPY: %d bytes"):format(#disk))
+end
+if opts.hdd2Out then
+	fs.writeFile(tostring(opts.hdd2Out), buffer.tostring(m.ide2.master.image))
+	print(("HDD2: written to %s"):format(tostring(opts.hdd2Out)))
 end
 const com1Text, lptText = table.concat(com1Out), table.concat(lptOut)
 if opts.midi then

@@ -574,6 +574,24 @@ function Machine.syncVgaMode(image: buffer): buffer
 	return out
 end
 
+-- 1 when INT 13h has to translate a disk's geometry (see Cmos.diskTranslation).
+-- Without that only the first 1024 cylinders (504 MB) are within its reach. A
+-- disk partitioned with 16 heads keeps them: its boot code counts on it.
+local function diskTranslation(image: buffer?): number
+	if not image or buffer.len(image) // (512 * 16 * 63) <= 1024 then
+		return 0
+	end
+	if buffer.readu16(image, 0x1FE) == 0xAA55 then
+		for entry = 0x1BE, 0x1EE, 16 do
+			const lastHead = buffer.readu8(image, entry + 5)
+			if buffer.readu32(image, entry + 12) ~= 0 and lastHead ~= 0 then
+				return if lastHead < 16 then 0 else 1
+			end
+		end
+	end
+	return 1
+end
+
 function Machine.new(deps: Deps, config: Config?): Machine
 	const cfg: Config = config or {}
 	local self = setmetatable({}, Machine) :: any
@@ -631,6 +649,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			memorySize = self.mem.size,
 			floppyType = floppyType,
 			hardDisks = hardDisks,
+			diskTranslation = diskTranslation(cfg.hdd) + 16 * diskTranslation(cfg.hdd2),
 		})
 		self.cmos = cmos
 		self.rtcState = cmos.rtc

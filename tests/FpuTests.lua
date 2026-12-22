@@ -919,6 +919,36 @@ T("fpu_bcd_roundtrip", function(expect)
 	expect(fpu:tagWord() == 0xFFFF, "BCD stack not empty")
 end)
 
+-- Windows 98 can enter MS-DOS mode with CR0.TS set. The BIOS answers #NM with a
+-- bare IRET, which would run the same x87 instruction forever.
+T("fpu_ts_left_set_in_real_mode", function(expect)
+	const HANDLER = 0x500
+	local function start(cr0: number, handler: number)
+		const m, fpu = newMachine()
+		putCode(m, { 0xD9, 0xE8, 0x9B, 0xD9, 0xE8, 0xF4 }) -- FLD1; WAIT; FLD1; HLT
+		m.mem:write16(0x1C, HANDLER)
+		m.mem:write16(0x1E, 0)
+		m.mem:write8(HANDLER, handler)
+		m.mem:write8(HANDLER + 1, 0xF4)
+		m.cpu.cr0 = cr0
+		const sp = m.cpu.r[5]
+		m:run(100)
+		return m.cpu, fpu, sp
+	end
+	const TS, MP, EM = 0x08, 0x02, 0x04
+	const cpu, fpu, sp = start(bor(TS, MP), 0xCF)
+	expect(cpu.halted and fpu.top == 6, "the program hangs, top=" .. fpu.top)
+	expect(cpu.intCounts[7] == 1 and band(cpu.cr0, TS) == 0, "TS is still set")
+	expect(cpu.r[5] == sp and cpu.cr[0] == cpu.cr0, "stack or CR0 copy")
+	-- A handler that does something is called as ever, and so is any with EM set.
+	const own, ownFpu, ownSp = start(TS, 0x90)
+	expect(own.halted and ownFpu.top == 0 and band(own.cr0, TS) ~= 0, "own handler not called")
+	expect(own.r[5] == ownSp - 6, "own handler's frame")
+	const none, noneFpu = start(bor(TS, EM), 0xCF)
+	expect(noneFpu.top == 0 and none.intCounts[7] > 1, "EM ran an x87 instruction")
+	expect(band(none.cr0, TS) ~= 0, "EM cleared TS")
+end)
+
 T("fpu_ts_lazy_switch", function(expect)
 	const m, fpu = newMachine()
 	putCode(m, {

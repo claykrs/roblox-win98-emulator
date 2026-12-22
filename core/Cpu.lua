@@ -5620,6 +5620,23 @@ function Cpu.interrupt(self: Cpu, n: number, errorCode: number?, software: boole
 	end
 	if lo ~= 0 or hi ~= 0 then
 		const returnIP = if software then self.ip else (self.faultIP or self.ip)
+		-- Windows 98 clears CR0.TS on its way to MS-DOS mode, but a kernel thread
+		-- that wakes up after that sets it again; the slower the PC, the likelier.
+		-- The BIOS's handler for #NM is a bare IRET, so the first x87 instruction
+		-- of a DOS program would fault forever. Clear TS and run it again instead.
+		if
+			n == 7
+			and not software
+			and band(self.cr0, bor(CR0_EM, CR0_TS)) == CR0_TS
+			and mem:read8(lshift(hi, 4) + lo) == 0xCF
+		then
+			self.cr0 = band(self.cr0, bnot(CR0_TS))
+			self.cr[0] = self.cr0
+			self.ip = returnIP
+			self.faultIP = nil
+			self.faultCS = nil
+			return
+		end
 		if self.traceEnabled and n == 8 then
 			const ssBase = C_baseOf(self, "ss")
 			const sp = C_getSP(self)

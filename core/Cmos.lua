@@ -68,6 +68,10 @@ export type Config = {
 	-- same layout QEMU writes. Win9x's ESDI_506 only claims a disk on a legacy
 	-- (non-PCI) controller when CMOS lists it.
 	hardDisks: { DiskGeometry? }?,
+	-- How the BIOS maps INT 13h's 1024 cylinders onto each ATA disk, two bits
+	-- per disk from the primary master up: 0 = as they are, 1 = LBA. QEMU leaves
+	-- it in CMOS 0x39 for SeaBIOS.
+	diskTranslation: number?,
 	-- Initial RTC date/time (default 2026-01-01 12:00). Win9x verifies
 	-- Authenticode signatures against this clock; its 1999-era Microsoft
 	-- certificates have long expired, so an era-appropriate date avoids the
@@ -575,6 +579,7 @@ function Cmos.new(config: Config?): Cmos
 	-- always-present floppy fallback from winning the first attempt.
 	self.ram[0x38] = 0x10
 	self.ram[0x3D] = 0x23
+	self.ram[0x39] = cfg.diskTranslation or 0
 	if cfg.rtcDate then
 		const d = cfg.rtcDate
 		Cmos.setDate(self, d.year, d.month, d.day, d.hour, d.minute)

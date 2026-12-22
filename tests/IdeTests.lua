@@ -881,6 +881,33 @@ T("piix3_pci_topology_and_bar_sizing", function(expect)
 	end
 end)
 
+-- SeaBIOS reads CMOS 0x39 to see which disks need more than INT 13h's 1024 cylinders.
+T("cmos_disk_translation", function(expect)
+	const LIMIT = 1024 * 16 * 63 * 512
+	const small, big = buffer.create(LIMIT), buffer.create(LIMIT + 16 * 63 * 512)
+	local function partitioned(lastHead: number, entry: number): buffer
+		const image = buffer.create(buffer.len(big))
+		buffer.writeu16(image, 0x1FE, 0xAA55)
+		buffer.writeu8(image, 0x1BE + entry * 16 + 5, lastHead)
+		buffer.writeu32(image, 0x1BE + entry * 16 + 12, 1000000)
+		return image
+	end
+	local function flags(hdd: buffer?, hdd2: buffer?): number
+		const m = Machine.new(
+			{ Memory = Memory, Cpu = Cpu, Cmos = Cmos, Ide = Ide },
+			{ memorySize = 16 * 1024 * 1024, hdd = hdd, hdd2 = hdd2 }
+		)
+		m.cpu.io.out8(0x70, 0x39)
+		return m.cpu.io.in8(0x71)
+	end
+	expect(flags(nil, nil) == 0, "no disks")
+	expect(flags(small, small) == 0, "1024 cylinders need no translation")
+	expect(flags(big, nil) == 0x01, "a blank big primary disk")
+	expect(flags(small, big) == 0x10, "a blank big secondary disk")
+	expect(flags(partitioned(15, 0), partitioned(31, 0)) == 0x10, "16 heads stay, 32 do not")
+	expect(flags(partitioned(15, 3), nil) == 0, "the partition in the last entry")
+end)
+
 T("ata_secondary_channel_and_irq15", function(expect)
 	const hdd = makeHdd()
 	const m = Machine.new({ Memory = Memory, Cpu = Cpu, Pic = Pic, Ide = Ide }, {
@@ -1674,6 +1701,33 @@ T("machine_secondary_channel_is_empty_bus", function(expect)
 	-- master answers the slave's status with 00h (BSY clear).
 	io.out8(0x1F6, 0xF0)
 	expect(io.in8(0x1F7) == 0x00, "primary slave status should read 00h")
+end)
+
+-- Both devices of a cable take every register write. Windows 98 sends the
+-- geometry of a disk with 32 heads as 1F6 = BFh, which selects the slave, and
+-- writes the next command's sector and count before it selects the master.
+T("ide_registers_written_with_the_absent_slave_selected", function(expect)
+	const ide = Ide.new({ hdd = makeHdd() })
+	ide:out8(0x1F6, 0xE0)
+	for offset = 2, 5 do
+		ide:out8(0x1F0 + offset, 7)
+	end
+	ide:out8(0x1F6, 0xBF)
+	ide:out8(0x1F2, 63)
+	ide:out8(0x1F7, 0x91)
+	expect(ide:in8(0x1F7) == 0 and not ide.irqPending, "the absent slave ran a command")
+	ide:out8(0x1F2, 1)
+	ide:out8(0x1F3, 63)
+	ide:out8(0x1F4, 0)
+	ide:out8(0x1F5, 0)
+	expect(ide:in8(0x1F3) == 0xFF, "the absent slave's registers float")
+	ide:out8(0x1F6, 0xE0)
+	ide:out8(0x1F7, 0x20)
+	expect(ide:in8(0x1F0) == 0xA0, "the master read another sector")
+	for _ = 2, 512 do
+		ide:in8(0x1F0)
+	end
+	expect(band(ide:in8(0x1F7), 0x08) == 0, "the master read more than one sector")
 end)
 
 T("ata_diagnostic_and_srst_report_code_01_and_signatures", function(expect)
