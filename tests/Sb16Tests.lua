@@ -204,11 +204,51 @@ T("sb16_autoinit_dma", function(expect)
 	writeCommand(sb, 0x1C)
 	expect(#frames == 1 and buffer.len(frames[1]) == 4, "autoinit first block")
 	expect(sb:takeIrq(), "autoinit first IRQ")
+	sb:in8(0x22E)
 	expect(sb.active, "autoinit stopped after first block")
 	expect(sb:pump() == 4, "autoinit second pump")
 	expect(#frames == 2 and buffer.len(frames[2]) == 4, "autoinit second block")
 	expect(buffer.readu8(frames[2], 0) == 0x20, "autoinit second data")
 	expect(sb:takeIrq(), "autoinit second IRQ")
+end)
+
+-- The card holds its interrupt line up until the acknowledge, and the PC's
+-- interrupt controller sees rising edges only. Windows 98 masks IRQ5 for good
+-- when an interrupt arrives that mixer register 82h knows nothing about.
+T("interrupt_line_stays_up_until_acknowledged", function(expect)
+	const dma = newDma()
+	const sb = Sb16.new({ dma = dma })
+	const function pending(): number
+		sb:out8(0x224, 0x82)
+		return band(sb:in8(0x225), 0x07)
+	end
+	resetDsp(sb)
+	programPlayback(dma, 0x0100, 3, 0x02, 0x59)
+	writeCommand(sb, 0x48, { 0x03, 0x00 })
+	writeCommand(sb, 0x1C)
+	expect(sb:takeIrq() and pending() == 0x01, "first block")
+	sb:pump()
+	sb:pump()
+	expect(not sb:takeIrq(), "no new edge before the acknowledge")
+	sb:in8(0x22E)
+	expect(not sb:takeIrq() and pending() == 0, "nothing left after it")
+	sb:pump()
+	expect(sb:takeIrq() and pending() == 0x01, "the next block interrupts again")
+	-- The 16-bit and MIDI interrupts share the line.
+	writeCommand(sb, 0xF3)
+	expect(not sb:takeIrq() and pending() == 0x03, "16-bit, line already up")
+	sb:in8(0x22E)
+	writeCommand(sb, 0xF2)
+	expect(not sb:takeIrq(), "the 16-bit one still holds it")
+	sb:in8(0x22E)
+	sb:in8(0x22F)
+	writeCommand(sb, 0xF2)
+	expect(sb:takeIrq(), "free again")
+	-- A new transfer does not take back an interrupt.
+	sb:in8(0x22E)
+	writeCommand(sb, 0xF2)
+	writeCommand(sb, 0x1C)
+	expect(sb:takeIrq(), "still there after a new command")
 end)
 
 T("sb16_rates_block_and_speaker", function(expect)
@@ -501,6 +541,7 @@ T("autoinit_blocks_are_paced_by_the_sample_rate", function(expect)
 	for _ = 1, 1165 do -- one second
 		sb:tick()
 		if sb:takeIrq() then
+			sb:in8(0x22E)
 			interrupts += 1
 		end
 	end

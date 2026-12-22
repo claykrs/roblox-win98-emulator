@@ -636,8 +636,17 @@ function Sb16.takeIrq(self: Sb16): boolean
 	return true
 end
 
+-- The three interrupt sources share one line, which stays up until the driver has
+-- acknowledged each of them. The 8259 only sees it rise: a block that ends while
+-- the interrupt of the one before still waits makes no new one.
+local function raiseLine(self: Sb16)
+	if not (self.irqStatus8 or self.irqStatus16 or self.irqStatusMpu) then
+		self.irqPending = true
+	end
+end
+
 local function raiseIrq(self: Sb16, sixteen: boolean)
-	self.irqPending = true
+	raiseLine(self)
 	if sixteen then
 		self.irqStatus16 = true
 	else
@@ -663,8 +672,8 @@ end
 
 local function queueMpu(self: Sb16, value: number)
 	table.insert(self.mpuQueue, value)
+	raiseLine(self)
 	self.irqStatusMpu = true
-	self.irqPending = true
 end
 
 -- The MPU-401 has only its reset and UART mode, like the one on the card.
@@ -682,8 +691,9 @@ local function mpuCommand(self: Sb16, command: number)
 end
 
 local function mpuRead(self: Sb16): number
-	self.irqStatusMpu = false
-	return table.remove(self.mpuQueue, 1) or 0xFF
+	const value = table.remove(self.mpuQueue, 1) or 0xFF
+	self.irqStatusMpu = #self.mpuQueue > 0
+	return value
 end
 
 -- Takes what the host's MIDI device has played, at the speed of the cable.
@@ -851,7 +861,6 @@ local function startTransfer(
 	self.remaining = blockSize
 	self.active = true
 	self.paused = false
-	self.irqPending = false
 	self.recording = recording == true
 	self.silent = false
 	self.adpcm = adpcm
