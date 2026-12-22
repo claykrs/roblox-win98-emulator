@@ -85,11 +85,18 @@ local function attrBits(index: number): number
 		else 0x00
 end
 
--- Input Status 1 on successive reads: active, horizontal blank, active, then
--- vertical retrace. There is no pixel clock here, so every read moves on. The
--- length is odd on purpose: a guest loop that reads the port two or four times
--- per pass (flip-flop reset, then a test) still sees every phase.
-const STATUS_PHASES = { 0x00, 0x01, 0x00, 0x09, 0x09 }
+-- Input Status 1 moves on with every read: display, horizontal blank, over and
+-- over, and once per frame of guest time (Vga.clock) the blank lines below the
+-- picture, then vertical retrace. A guest that comes late for a retrace gets it at
+-- once. The odd lengths are on purpose: a loop that reads the port two or four times
+-- per pass (flip-flop reset, then a test) still sees every phase. Wolfenstein 3D
+-- and Commander Keen look for up to 11 blank reads in a row before the retrace.
+const LINE_PHASES = { 0x00, 0x01, 0x00, 0x00, 0x01 }
+const LINE_READS = #LINE_PHASES
+const RETRACE_START = LINE_READS + 17
+const STATUS_READS = RETRACE_START + 5
+const FRAME_70 = 14318180 / 12 / 70 -- PIT counts; modes of 350 and 400 lines
+const FRAME_60 = 14318180 / 12 / 60
 
 -- Bochs/QEMU DISPI VBE interface. The LFB sits at the Bochs default physical
 -- address (also what SeaVGABIOS uses when the PCI BAR is zero) and is 4 MiB so
@@ -737,6 +744,8 @@ export type Vga = typeof(setmetatable(
 		dirtyX1: number,
 		dirtyY1: number,
 		statusReads: number,
+		clock: number, -- guest time in PIT counts, set by the machine
+		nextRetrace: number, -- the guest time from which a retrace is due
 		paletteDirty: boolean,
 		paletteRGBA: { number },
 		color16RGBA: { number },
@@ -811,6 +820,8 @@ function Vga.new(mem: Memory): Vga
 	self.dirtyX1 = 0
 	self.dirtyY1 = 0
 	self.statusReads = 0
+	self.clock = math.huge -- without a machine every retrace is due
+	self.nextRetrace = 0
 	self.paletteDirty = true
 	self.paletteRGBA = table.create(256, 0) :: { number }
 	self.color16RGBA = table.create(16, 0) :: { number }
@@ -1221,6 +1232,7 @@ function Vga.setMode(self: Vga, mode: number): boolean
 	self.dacMask = 0xFF
 	self.dacState = 0x00
 	self.statusReads = 0
+	self.nextRetrace = 0
 	self.crtcProtected = band(self.crtc[0x11], 0x80) ~= 0
 
 	for plane = 0, 3 do
@@ -2368,8 +2380,19 @@ function Vga.in8(self: Vga, port: number): number
 	elseif address == 0x3DA or address == 0x3BA then
 		-- Reading the status resets the attribute flip-flop to "address".
 		self.attrFlipFlop = true
-		self.statusReads = self.statusReads % #STATUS_PHASES + 1
-		return STATUS_PHASES[self.statusReads]
+		local reads = self.statusReads + 1
+		if reads == LINE_READS + 1 and self.clock < self.nextRetrace or reads > STATUS_READS then
+			reads = 1
+		elseif reads == RETRACE_START + 1 then
+			const frame = if self.misc >= 0xC0 then FRAME_60 else FRAME_70
+			const late = self.clock - self.nextRetrace
+			self.nextRetrace = if late < frame then self.nextRetrace + frame else self.clock + frame
+		end
+		self.statusReads = reads
+		return if reads <= LINE_READS
+			then LINE_PHASES[reads]
+			elseif reads <= RETRACE_START then 0x01
+			else 0x09
 	elseif address == 0x3CD then
 		-- ET3000/ET4000 segment select: absent on a plain VGA. A latched value
 		-- here made Windows 98 detect a Tseng Labs ET4000.

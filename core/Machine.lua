@@ -809,6 +809,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	self.int19Count = 0
 	self.timerDivisor = 1
 	self.clock = 0
+	if self.vga then
+		self.vga.clock = 0
+	end
 	self.idleSteps = 0
 	self.devPhase = 0
 	self.portTouched = false
@@ -1415,6 +1418,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	end
 	const ne2000 = self.ne2000
 	const sb16 = self.sb16
+	const vga = self.vga
 	const speaker = if self.speaker and self.speaker.sink then self.speaker else nil
 	const fdc = self.fdc
 	const cmos = self.cmos
@@ -1433,6 +1437,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			const ticks = timerPhase // timerDivisor
 			timerPhase -= ticks * timerDivisor
 			self.clock += ticks
+			if vga then
+				vga.clock = self.clock
+			end
 			if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
 				speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
 			end

@@ -1214,10 +1214,10 @@ end)
 
 T("input_status_1_phases", function(expect)
 	const vga = fresh()
-	-- Whatever number of times a loop reads the port per pass, every wait ends.
+	-- One cycle is 27 reads. Whatever number of times a loop reads the port per pass, every wait ends.
 	for stride = 1, 4 do
 		const seen = {}
-		for _ = 1, 12 do
+		for _ = 1, 27 do
 			local value = 0
 			for _ = 1, stride do
 				value = vga:in8(0x3DA)
@@ -1228,6 +1228,49 @@ T("input_status_1_phases", function(expect)
 		expect(seen[0x01], "horizontal blank without vertical, stride " .. stride)
 		expect(seen[0x09], "vertical retrace, stride " .. stride)
 	end
+end)
+
+T("input_status_1_blank_before_retrace", function(expect)
+	const vga = fresh()
+	-- Wolfenstein 3D and Commander Keen move the screen only once they have read
+	-- blank without retrace 5 and 11 times in a row.
+	local run, longest = 0, 0
+	for _ = 1, 200 do
+		run = if vga:in8(0x3DA) == 0x01 then run + 1 else 0
+		longest = math.max(longest, run)
+	end
+	expect(longest >= 12, ("longest blank is %d reads"):format(longest))
+end)
+
+T("input_status_1_retrace_rate", function(expect)
+	-- The clock is in PIT counts; one second passes in steps of `step`.
+	const function count(misc: number, step: number): number
+		const vga = fresh()
+		vga:out8(0x3C2, misc)
+		vga.clock = 0
+		repeat
+			const status = vga:in8(0x3DA)
+		until bit32.band(status, 0x08) ~= 0
+		local retraces = 0
+		local last = 0x08
+		while vga.clock < 1193182 do
+			vga.clock += step
+			for _ = 1, 40 do
+				const now = bit32.band(vga:in8(0x3DA), 0x08)
+				if now ~= 0 and last == 0 then
+					retraces += 1
+				end
+				last = now
+			end
+		end
+		return retraces
+	end
+	const text, graphics = count(0x67, 100), count(0xE3, 100)
+	expect(math.abs(text - 70) <= 1, ("400 lines: %d Hz"):format(text))
+	expect(math.abs(graphics - 60) <= 1, ("480 lines: %d Hz"):format(graphics))
+	-- A program that needs longer than a frame does not wait for the next one.
+	const slow = count(0x67, 1193182 / 30)
+	expect(slow >= 30, ("a 30 Hz program gets %d"):format(slow))
 end)
 
 T("dirty_rows_stay_separate", function(expect)
