@@ -5,6 +5,8 @@ const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rsh
 const Memory = require("../core/Memory")
 const Cpu = require("../core/Cpu")
 const Machine = require("../core/Machine")
+const Vga = require("../core/Vga")
+const Cirrus = require("../core/Cirrus")
 
 const TESTS = {}
 
@@ -241,6 +243,50 @@ T("vga_bios_takes_its_mode_from_the_standard_byte", function(expect)
 
 	buffer.writeu8(image, 2040, 1) -- no room for the code
 	expect(Machine.syncVgaMode(image) == image, "an image without padding was changed")
+end)
+
+-- SeaBIOS's code for INT 10h/4F07h on a Cirrus: ECX is the byte offset of the page,
+-- EDI the index port. Quake in 800x600 flips between three pages with it.
+T("cirrus_bios_display_start_over_256k", function(expect)
+	const image = vgaBiosImage()
+	const at = 0x500
+	buffer.writestring(
+		image,
+		at,
+		hexBytes(
+			"66 89 C8 66 C1 F8 02 66 C1 E0 08 66 83 C8 0D 66 89 FA EF 66 89 CE 66 C1 FE 0A 66 89 F0 66 C1 E0 08 66 83 C8 0C EF"
+				.. " B0 1D EE 66 89 FA 9C 66 83 C2 01 9D EC 66 89 CA 66 C1 FA 06 66 81 E2 80 00 00 00 66 83 E0 7F 66 09 D0"
+				.. " 66 89 FA 9C 66 83 C2 01 9D EE B0 1B 66 89 FA EE 66 89 FA 9C 66 83 C2 01 9D EC"
+				.. " 66 C1 F9 09 66 83 E1 0C 66 83 E6 01 66 09 F1 66 83 E0 F2 66 09 C8 EE F4"
+		)
+	)
+	const m = Machine.new(
+		{ Memory = Memory, Cpu = Cpu, Vga = Vga, Cirrus = Cirrus },
+		{ memorySize = 1024 * 1024, vgaRom = image, video = "cirrus" }
+	)
+	local sum = 0
+	for offset = 0, buffer.len(image) - 1 do
+		sum += m.mem:read8(0xC0000 + offset)
+	end
+	expect(sum % 256 == 0, "option ROM checksum")
+	const cpu = m.cpu
+	for _, start in { 0, 1000, 480000, 960000, 0x155554, 0x2AAAA8, 0x3FFFFC } do
+		cpu:loadSeg("cs", 0xC000)
+		cpu:loadSeg("ss", 0x1000)
+		cpu.sp = 0x800
+		cpu:wr32(1, start)
+		cpu:wr32(7, 0x3D4)
+		cpu.ip = at
+		cpu.halted = false
+		m:run(100)
+		const cr1b, cr1d = m.cirrus.cr[0x1B], m.cirrus.cr[0x1D]
+		const got = m.vga:readCrtc(0x0D)
+			+ m.vga:readCrtc(0x0C) * 0x100
+			+ bit32.band(cr1b, 1) * 0x10000
+			+ bit32.band(cr1b, 0x0C) * 0x8000
+			+ bit32.band(cr1d, 0x80) * 0x1000
+		expect(got * 4 == start, ("page at %X shown from %X"):format(start, got * 4))
+	end
 end)
 
 return TESTS

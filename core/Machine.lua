@@ -574,6 +574,33 @@ function Machine.syncVgaMode(image: buffer): buffer
 	return out
 end
 
+-- SeaBIOS's Cirrus code for the start of the displayed page (INT 10h/4F07h, ECX is
+-- its byte offset) takes start bits 16-19 from bits 8-11. A page more than 256 KB
+-- into the video memory, as in Quake at 800x600, came out garbled.
+const CIRRUS_START_19 = hex("66 89 CA 66 C1 FA 06 66 81 E2 80 00 00 00 66 83 E0 7F")
+const CIRRUS_START_16_18 = hex("66 C1 F9 09 66 83 E1 0C 66 83 E6 01 66 09 F1 66 83 E0 F2")
+--	shr si,8  mov cx,si  add cx,cx  and cx,0Ch  and si,1  or cx,si
+const CIRRUS_START_FIX = hex("C1 EE 08 89 F1 01 C9 83 E1 0C 83 E6 01 09 F1")
+
+-- The image with that corrected, or the image itself when it has no such code.
+function Machine.fixCirrusPageStart(image: buffer): buffer
+	const rom = buffer.tostring(image)
+	const high = string.find(rom, CIRRUS_START_19, 1, true)
+	const low = string.find(rom, CIRRUS_START_16_18, 1, true)
+	if not high or not low then
+		return image
+	end
+	const out = buffer.fromstring(rom)
+	buffer.writeu8(out, high - 1 + 6, 14)
+	buffer.writestring(out, low - 1, CIRRUS_START_FIX)
+	local sum = 0
+	for offset = 0, #rom - 2 do
+		sum += buffer.readu8(out, offset)
+	end
+	buffer.writeu8(out, #rom - 1, -sum % 256)
+	return out
+end
+
 -- 1 when INT 13h has to translate a disk's geometry (see Cmos.diskTranslation).
 -- Without that only the first 1024 cylinders (504 MB) are within its reach. A
 -- disk partitioned with 16 heads keeps them: its boot code counts on it.
@@ -606,7 +633,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		end
 		self.mem:loadRom(rom)
 	end
-	const vgaRom = if cfg.vgaRom then Machine.syncVgaMode(cfg.vgaRom) else nil
+	const vgaRom = if cfg.vgaRom
+		then Machine.fixCirrusPageStart(Machine.syncVgaMode(cfg.vgaRom))
+		else nil
 	if vgaRom then
 		self.mem:loadOptionRom(vgaRom, 0xC0000)
 	end
