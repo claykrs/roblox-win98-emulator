@@ -88,6 +88,8 @@ export type Config = {
 	network: NetworkConfig?,
 	-- See Sb16.Format for the second argument.
 	audioSink: ((samples: buffer, format: any) -> ())?,
+	-- What the guest can record; see Sb16.Microphone.
+	microphone: ((frames: number, rate: number) -> buffer?)?,
 }
 
 export type Machine = typeof(setmetatable(
@@ -556,11 +558,14 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	if deps.Ide then
 		-- The drives' analog audio runs through the sound card's mixer.
 		local cdSink = cfg.audioSink
-		if cdSink and deps.Sb16 then
+		if deps.Sb16 then
 			const sink = cdSink
 			cdSink = function(samples: buffer, format: any)
-				format.left, format.right = self.sb16:gains("cd")
-				sink(samples, format)
+				self.sb16:capture(samples, format)
+				if sink then
+					format.left, format.right = self.sb16:gains("cd")
+					sink(samples, format)
+				end
 			end
 		end
 		self.ide = deps.Ide.new({
@@ -637,6 +642,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			irq = 5,
 			fm = deps.Opl3 and deps.Opl3.new(),
 			sink = cfg.audioSink,
+			microphone = cfg.microphone,
 		})
 	end
 	if deps.Speaker and deps.Pit then

@@ -5,8 +5,9 @@
 -- chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
 -- samples with a Format saying where they come from and how loud the mixer sets
 -- them; Sb16.mixdown applies that, and adding the streams up is left to the
--- host. DMA moves in guest time, driven by the machine's
--- periodic tick. There is no microphone: recording returns silence.
+-- host. DMA moves in guest time, driven by the machine's periodic tick.
+-- Recording takes what the mixer's input switches select: the CD, the FM chip
+-- and a microphone the host may supply.
 
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
 
@@ -54,6 +55,10 @@ const TICK_SECONDS = TICK_COUNTS * COUNT_SECONDS
 const SLICE_SECONDS = 1 / 250
 -- FM is rendered at the latest after this many frames.
 const FM_FRAMES = 512
+-- A source is recorded this much later than it plays, because it arrives in
+-- blocks (a CD sector is 13 ms), and at most INPUT_LIMIT of it waits.
+const INPUT_DELAY = 0.02
+const INPUT_LIMIT = 0.1
 
 -- Samples are WAV-style: unsigned 8-bit or signed 16-bit little-endian,
 -- interleaved. The table is reused, so a sink must not keep it.
@@ -66,8 +71,17 @@ export type Format = {
 	right: number,
 }
 
+-- Sound on its way to the recording DMA: samples since `position` (in frames,
+-- from 0) are still to be recorded.
+type Input = { rate: number, left: { number }, right: { number }, position: number }
+
+-- The host's microphone: the next `frames` signed 16-bit mono samples at `rate`,
+-- or nil for silence.
+export type Microphone = (frames: number, rate: number) -> buffer?
+
 export type Config = {
 	fm: any?, -- an Opl3
+	microphone: Microphone?,
 	base: number?,
 	irq: number?,
 	dma: any?,
@@ -119,7 +133,9 @@ export type Sb16 = typeof(setmetatable(
 		signed: boolean,
 		frameBytes: number, -- bytes per sample frame of the current transfer
 		due: number, -- bytes the sample clock owes the current transfer
-		recording: boolean,
+		recording: boolean, -- the last transfer was a recording
+		inputs: { [string]: Input }, -- by source: "fm", "cd"
+		microphone: Microphone?,
 		silent: boolean, -- 80h: a block without DMA
 		testRegister: number,
 		aspRegs: { [number]: number }, -- the DSP's ASP register file (0Eh/0Fh)
@@ -134,6 +150,7 @@ export type Sb16 = typeof(setmetatable(
 		tick: (self: Sb16) -> number,
 		reset: (self: Sb16) -> (),
 		gains: (self: Sb16, source: string) -> (number, number),
+		capture: (self: Sb16, samples: buffer, format: any) -> (),
 	},
 	Sb16
 ))
@@ -175,6 +192,14 @@ const MASTER = 0x30
 const VOLUMES: { [string]: number } = { dsp = 0x32, fm = 0x34, cd = 0x36 }
 const OUTPUT_SWITCHES = 0x3C -- D2 CD left, D1 CD right
 const OUTPUT_GAIN = 0x41 -- D7-D6: x1, x2, x4, x8
+-- What goes to the left (3Dh) and the right (3Eh) recording channel: each has a
+-- switch for both sides of every source, and one for the microphone.
+const INPUT_SWITCHES = 0x3D
+const INPUT_LEFT: { [string]: number } = { fm = 0x40, cd = 0x04 }
+const INPUT_RIGHT: { [string]: number } = { fm = 0x20, cd = 0x02 }
+const INPUT_MICROPHONE = 0x01
+const INPUT_GAIN = 0x3F -- D7-D6, as OUTPUT_GAIN
+const MICROPHONE = 0x3A
 const MIXER_DEFAULTS: { [number]: number } = {
 	[0x30] = 0xF8,
 	[0x31] = 0xF8,
@@ -184,6 +209,7 @@ const MIXER_DEFAULTS: { [number]: number } = {
 	[0x35] = 0xF8,
 	[0x36] = 0xF8,
 	[0x37] = 0xF8,
+	[0x3A] = 0xF8,
 	[0x3C] = 0x1F,
 	[0x3D] = 0x15,
 	[0x3E] = 0x0B,
@@ -242,6 +268,120 @@ function Sb16.mixdown(samples: buffer, format: Format): buffer
 	return out
 end
 
+-- Takes 16-bit stereo sound that reaches the card's inputs. The machine calls
+-- this for the CD drives.
+function Sb16.capture(self: Sb16, samples: buffer, format: any)
+	if not self.recording then
+		return
+	end
+	const rate = format.rate
+	local input = self.inputs[format.source]
+	if not input then
+		const delay = math.ceil(rate * INPUT_DELAY)
+		input = {
+			rate = rate,
+			left = table.create(delay, 0),
+			right = table.create(delay, 0),
+			position = 0,
+		}
+		self.inputs[format.source] = input
+	end
+	const left, right = input.left, input.right
+	for offset = 0, buffer.len(samples) - 4, 4 do
+		table.insert(left, buffer.readi16(samples, offset))
+		table.insert(right, buffer.readi16(samples, offset + 2))
+	end
+	input.position = math.max(input.position, #left - math.ceil(rate * INPUT_LIMIT))
+	const done = math.floor(input.position)
+	if done >= FM_FRAMES then
+		input.left = table.move(left, done + 1, #left, 1, {})
+		input.right = table.move(right, done + 1, #right, 1, {})
+		input.position -= done
+	end
+end
+
+-- Adds the next `frames` frames of an input to `out`, resampled to `rate`.
+-- `gains` are left to left, right to left, left to right and right to right.
+local function addInput(
+	input: Input,
+	out: { number },
+	frames: number,
+	rate: number,
+	gains: { number }
+)
+	const left, right = input.left, input.right
+	const step = input.rate / rate
+	-- Averaging over the step keeps what the lower rate cannot carry mostly out.
+	const taps = math.max(1, math.round(step))
+	const ll, rl, lr, rr = gains[1] / taps, gains[2] / taps, gains[3] / taps, gains[4] / taps
+	for frame = 0, frames - 1 do
+		for tap = 0, taps - 1 do
+			const position = input.position + (frame + tap / taps) * step
+			const index = math.floor(position) + 1
+			const part = position - index + 1
+			const l0, r0 = left[index] or 0, right[index] or 0
+			const l = l0 + ((left[index + 1] or l0) - l0) * part
+			const r = r0 + ((right[index + 1] or r0) - r0) * part
+			out[frame * 2 + 1] += l * ll + r * rl
+			out[frame * 2 + 2] += l * lr + r * rr
+		end
+	end
+end
+
+-- The next `length` bytes of the recording as WAV samples. A mono recording is
+-- the left channel.
+local function record(self: Sb16, length: number): buffer
+	const wide = self.sixteen
+	const channels = self.format.channels
+	const rate = self.format.rate
+	const samples = buffer.create(length)
+	const frames = math.ceil(length / self.frameBytes)
+	const out = table.create(frames * 2, 0)
+	if rate > 0 then
+		const leftSwitches = mixerRegister(self, INPUT_SWITCHES)
+		const rightSwitches = mixerRegister(self, INPUT_SWITCHES + 1)
+		const function switched(switches: number, bit: number, gain: number): number
+			return if band(switches, bit) ~= 0 then gain else 0
+		end
+		const leftGain = 2 ^ rshift(mixerRegister(self, INPUT_GAIN), 6)
+		const rightGain = 2 ^ rshift(mixerRegister(self, INPUT_GAIN + 1), 6)
+		for source, input in self.inputs do
+			const left = volumeGain(self, VOLUMES[source])
+			const right = volumeGain(self, VOLUMES[source] + 1)
+			addInput(input, out, frames, rate, {
+				switched(leftSwitches, INPUT_LEFT[source], left * leftGain),
+				switched(leftSwitches, INPUT_RIGHT[source], right * leftGain),
+				switched(rightSwitches, INPUT_LEFT[source], left * rightGain),
+				switched(rightSwitches, INPUT_RIGHT[source], right * rightGain),
+			})
+			input.position += frames * input.rate / rate
+			if input.position >= #input.left then
+				self.inputs[source] = nil -- the source has stopped
+			end
+		end
+		const voice = if self.microphone then self.microphone(frames, rate) else nil
+		if voice then
+			const volume = volumeGain(self, MICROPHONE)
+			const left = switched(leftSwitches, INPUT_MICROPHONE, volume * leftGain)
+			const right = switched(rightSwitches, INPUT_MICROPHONE, volume * rightGain)
+			for frame = 0, math.min(frames, buffer.len(voice) // 2) - 1 do
+				const value = buffer.readi16(voice, frame * 2)
+				out[frame * 2 + 1] += value * left
+				out[frame * 2 + 2] += value * right
+			end
+		end
+	end
+	for index = 0, length // (if wide then 2 else 1) - 1 do
+		const value = out[if channels == 2 then index + 1 else index * 2 + 1]
+		if wide then
+			buffer.writei16(samples, index * 2, math.clamp(math.round(value), -32768, 32767))
+		else
+			buffer.writeu8(samples, index, math.clamp(math.round(value / 256) + 128, 0, 255))
+		end
+	end
+	return samples
+end
+
 local function emit(self: Sb16, samples: buffer, format: Format)
 	format.left, format.right = self:gains(format.source)
 	self.sink(samples, format)
@@ -266,6 +406,7 @@ function Sb16.new(config: Config?): Sb16
 	self.mixerRegs = {}
 	self.mixerAddress = 0
 	self.fm = cfg.fm
+	self.microphone = cfg.microphone
 	self.audible = cfg.sink ~= nil
 	self.fmFrames = 0
 	self.tickCounts = 0
@@ -309,6 +450,7 @@ function Sb16.resetDsp(self: Sb16)
 	self.frameBytes = 1
 	self.due = 0
 	self.recording = false
+	self.inputs = {}
 	self.silent = false
 	self.lastDac = 0
 	if self.dma then
@@ -493,7 +635,7 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	end
 end
 
--- To WAV signedness (8-bit unsigned, 16-bit signed), in place.
+-- Between the DSP's signedness and WAV's (8-bit unsigned, 16-bit signed), in place.
 local function toWav(self: Sb16, samples: buffer)
 	if self.sixteen == self.signed then
 		return
@@ -521,15 +663,12 @@ function Sb16.pump(self: Sb16, limit: number?): number
 		end
 		-- When nothing moves, DREQ stays up until the driver unmasks the channel.
 		if self.recording then
-			const quiet = buffer.create(wanted)
-			if self.sixteen and not self.signed then
-				for index = 1, wanted - 1, 2 do
-					buffer.writeu8(quiet, index, 0x80)
-				end
-			elseif not self.sixteen and not self.signed then
-				buffer.fill(quiet, 0, 0x80)
+			if dma:isMasked(channel) then
+				return 0
 			end
-			count = dma:write(channel, quiet)
+			const samples = record(self, wanted)
+			toWav(self, samples) -- its own inverse
+			count = dma:write(channel, samples)
 			if count == 0 then
 				return 0
 			end
@@ -566,11 +705,13 @@ local function flushFm(self: Sb16)
 	const frames = math.floor(self.fmFrames)
 	if frames > 0 then
 		self.fmFrames -= frames
-		if not self.audible then
+		if not self.audible and not self.recording then
 			return
 		end
 		self.fmFormat.rate = self.fm.SAMPLE_RATE
-		emit(self, self.fm:render(frames), self.fmFormat)
+		const samples = self.fm:render(frames)
+		self:capture(samples, self.fmFormat)
+		emit(self, samples, self.fmFormat)
 	end
 end
 

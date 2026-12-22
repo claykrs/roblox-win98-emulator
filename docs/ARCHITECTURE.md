@@ -87,7 +87,9 @@ PCI/ACPI behavior.
 
 - `Sb16`: DSP 4.05, mixer, 8-bit DMA 1 and 16-bit DMA 5, IRQ5. DMA moves in
   guest time, so the DMA count is the play position and a block's interrupt
-  comes when it has played. No microphone: recording returns silence.
+  comes when it has played. Recording mixes the CD, the FM chip and the
+  microphone (`config.microphone(frames, rate)`, optional) as the mixer's input
+  switches and volumes say; CD and FM are recorded 20 ms after they play.
 - `Opl3`: YMF262 FM synthesizer at 220h-223h, 228h and 388h-38Bh, rendered at
   49716 Hz only while a note sounds and the host listens.
 - `Ide`: CD audio (play, pause, stop, position, per-channel volume) in guest

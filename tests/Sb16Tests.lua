@@ -448,7 +448,7 @@ T("silence_block_interrupts_after_its_length", function(expect)
 	expect(sb:takeIrq() and not sb.active and #frames == 0, "80h did not end")
 end)
 
-T("recording_returns_silence", function(expect)
+T("recording_without_a_source_is_silent", function(expect)
 	const dma, memory = newDma()
 	const frames, sink = collectSink()
 	const sb = Sb16.new({ dma = dma, sink = sink })
@@ -508,6 +508,156 @@ T("mixer_volumes_set_the_gain_of_each_source", function(expect)
 	near("fm", 1, 0)
 	mixer(sb, 0x41, 0x80) -- output gain x4 on the left
 	near("fm", 4, 0)
+end)
+
+-- Records `blocks` blocks of 441 frames (16-bit stereo, 44.1 kHz) while a source
+-- plays one block of `left`/`right` per 10 ms, and returns the last frame.
+local function recordLevels(sb, dma, memory, source, left, right)
+	const played = buffer.create(441 * 4)
+	for frame = 0, 440 do
+		buffer.writei16(played, frame * 4, left)
+		buffer.writei16(played, frame * 4 + 2, right)
+	end
+	dma:out8(0xD8, 0)
+	dma:out8(0xC4, 0)
+	dma:out8(0xC4, 0)
+	dma:out8(0xC6, 0xFF)
+	dma:out8(0xC6, 0x0F) -- 4096 words
+	dma:out8(0x8B, 0x02)
+	dma:out8(0xD6, 0x55) -- auto-init write to memory, channel 5
+	dma:out8(0xD4, 0x01)
+	writeCommand(sb, 0x42, { 0xAC, 0x44 })
+	writeCommand(sb, 0xBE, { 0x30, 0xFF, 0x0F })
+	local moved = 0
+	for tick = 0, 200 do
+		if tick % 11 == 0 then -- 9.4 ms: never late
+			sb:capture(played, { source = source, rate = 44100 })
+		end
+		moved += sb:tick()
+	end
+	const last = (moved - 4) % 8192
+	return buffer.readi16(memory, 0x020000 + last), buffer.readi16(memory, 0x020000 + last + 2)
+end
+
+T("recording_takes_the_cd_through_the_input_switches", function(expect)
+	const dma, memory = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	local left, right = recordLevels(sb, dma, memory, "cd", 8000, -4000)
+	expect(left == 8000 and right == -4000, ("CD recorded as %d %d"):format(left, right))
+	mixer(sb, 0x36, 21 * 8) -- CD left -20 dB
+	mixer(sb, 0x3D, 0x06) -- both CD channels to the left
+	mixer(sb, 0x3E, 0x00) -- nothing to the right
+	mixer(sb, 0x3F, 0x40) -- left input gain x2
+	left, right = recordLevels(sb, dma, memory, "cd", 8000, -4000)
+	expect(left == -6400 and right == 0, ("switched CD recorded as %d %d"):format(left, right))
+	left, right = recordLevels(sb, dma, memory, "fm", 8000, -4000)
+	expect(left == 0 and right == 0, "MIDI recorded with its switches off")
+	mixer(sb, 0x3D, 0x40)
+	mixer(sb, 0x3E, 0x20)
+	left, right = recordLevels(sb, dma, memory, "fm", 8000, -4000)
+	expect(left == 16000 and right == -4000, ("MIDI recorded as %d %d"):format(left, right))
+end)
+
+T("a_recorded_tone_keeps_its_pitch_without_gaps", function(expect)
+	const dma, memory = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	programPlayback(dma, 0x0000, 0xFFFF, 0x01, 0x55)
+	writeCommand(sb, 0x42, { 0x2B, 0x11 }) -- 11025 Hz
+	writeCommand(sb, 0xCE, { 0x00, 0xFF, 0x1F }) -- 8-bit unsigned mono
+	-- One second of a 441 Hz tone in CD sectors of 588 frames.
+	local phase, due, moved = 0, 0, 0
+	for _ = 1, 1165 do
+		due += 1024 / 1193182 * 75
+		if due >= 1 then
+			due -= 1
+			const sector = buffer.create(588 * 4)
+			for frame = 0, 587 do
+				const value = math.round(12800 * math.sin(phase * 2 * math.pi / 100))
+				buffer.writei16(sector, frame * 4, value)
+				phase += 1
+			end
+			sb:capture(sector, { source = "cd", rate = 44100 })
+		end
+		moved += sb:tick()
+	end
+	expect(moved > 10900 and moved <= 11026, "bytes in a second: " .. moved)
+	-- 25 samples a period: compare each sample with the one a period later.
+	local worst, loudest = 0, 0
+	for index = 500, moved - 26 do
+		const value = buffer.readu8(memory, 0x010000 + index)
+		worst = math.max(worst, math.abs(value - buffer.readu8(memory, 0x010000 + index + 25)))
+		loudest = math.max(loudest, math.abs(value - 128))
+	end
+	expect(worst <= 1, "the tone breaks by " .. worst)
+	expect(loudest >= 48 and loudest <= 51, "level: " .. loudest)
+end)
+
+T("fm_is_recorded_even_when_the_host_does_not_listen", function(expect)
+	const dma, memory = newDma()
+	const fm = fakeFm()
+	fm.active = true
+	function fm:render(frames)
+		const samples = buffer.create(frames * 4)
+		for index = 0, frames * 2 - 1 do
+			buffer.writei16(samples, index * 2, 0x1000)
+		end
+		return samples
+	end
+	const sb = Sb16.new({ dma = dma, fm = fm })
+	resetDsp(sb)
+	mixer(sb, 0x3D, 0x40)
+	programPlayback(dma, 0x0100, 799, 0x01, 0x45)
+	writeCommand(sb, 0x42, { 0x1F, 0x40 }) -- 8000 Hz
+	writeCommand(sb, 0xC8, { 0x00, 0x1F, 0x03 }) -- 0.1 s unsigned mono
+	for _ = 1, 130 do
+		sb:tick()
+	end
+	expect(sb:takeIrq(), "recording never finished")
+	expect(buffer.readu8(memory, 0x010100 + 40) == 0x80, "FM recorded before it played")
+	for index = 300, 799 do
+		expect(buffer.readu8(memory, 0x010100 + index) == 0x90, "gap at sample " .. index)
+	end
+end)
+
+T("recording_asks_the_host_for_the_microphone", function(expect)
+	const dma, memory = newDma()
+	local asked, askedRate = 0, 0
+	const sb = Sb16.new({
+		dma = dma,
+		microphone = function(frames, rate)
+			asked += frames
+			askedRate = rate
+			const samples = buffer.create(frames * 2)
+			for frame = 0, frames - 1 do
+				buffer.writei16(samples, frame * 2, 0x2000)
+			end
+			return samples
+		end,
+	})
+	resetDsp(sb)
+	writeCommand(sb, 0x42, { 0x1F, 0x40 }) -- 8000 Hz
+	writeCommand(sb, 0xC8, { 0x10, 0x4F, 0x00 }) -- signed mono, 80 samples
+	for _ = 1, 50 do
+		sb:tick()
+	end
+	expect(asked == 0, "a masked channel used up the microphone's sound")
+	programPlayback(dma, 0x0100, 79, 0x01, 0x45)
+	for _ = 1, 50 do
+		sb:tick()
+	end
+	expect(sb:takeIrq() and not sb.active, "recording never finished")
+	expect(asked == 80 and askedRate == 8000, ("asked for %d at %d"):format(asked, askedRate))
+	expect(buffer.readu8(memory, 0x010100) == 0x20, "first sample")
+	expect(buffer.readu8(memory, 0x01014F) == 0x20, "last sample")
+	mixer(sb, 0x3D, 0x14) -- microphone off
+	programPlayback(dma, 0x0100, 79, 0x01, 0x45)
+	writeCommand(sb, 0xC8, { 0x10, 0x4F, 0x00 })
+	for _ = 1, 50 do
+		sb:tick()
+	end
+	expect(buffer.readu8(memory, 0x01014F) == 0, "microphone switched off")
 end)
 
 T("the_sink_gets_the_volume_with_the_samples", function(expect)

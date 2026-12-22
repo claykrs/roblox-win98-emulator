@@ -18,6 +18,7 @@
 -- to a file when the run ends (the END line always prints both totals).
 -- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav, PATH.cd.wav and PATH.speaker.wav (gaps left out).
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
+-- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
@@ -121,6 +122,25 @@ local function readCd(path: string): any
 	end)
 end
 
+-- --mic: the host side of the microphone jack.
+local microphone: Sb16.Microphone? = nil
+if opts.mic then
+	local wav = fs.readFile(tostring(opts.mic))
+	local _, header = string.find(wav, "data", 1, true)
+	local sound = buffer.fromstring(string.sub(wav, assert(header, "--mic: not a WAV") + 5))
+	local soundRate = string.unpack("<I4", wav, 25) :: number
+	local count = buffer.len(sound) // 2
+	local position = 0
+	microphone = function(frames: number, rate: number): buffer?
+		local out = buffer.create(frames * 2)
+		for frame = 0, frames - 1 do
+			buffer.writei16(out, frame * 2, buffer.readi16(sound, position // 1 * 2))
+			position = (position + soundRate / rate) % count
+		end
+		return out
+	end
+end
+
 local function build()
 	local bootImage = if fs.isFile(opts.boot)
 		then buffer.fromstring(fs.readFile(opts.boot))
@@ -173,6 +193,7 @@ local function build()
 				table.insert(part, buffer.tostring(Sb16.mixdown(samples, format)))
 			end
 		end,
+		microphone = microphone,
 		serial = {
 			writeByte = function(_, value: number)
 				table.insert(com1Out, string.char(value))
