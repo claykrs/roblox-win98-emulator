@@ -56,6 +56,17 @@ const EA16 = {
 
 type Op = () -> ()
 type Page = { map: buffer, ops: { [number]: Op }, count: number }
+type SegLoad = {
+	addr: number, -- of the descriptor
+	raw0: number,
+	raw4: number,
+	base: number,
+	limit: number,
+	access: number,
+	flags: number,
+	low: number, -- lowest and highest valid offset
+	high: number,
+}
 type Shift = (cpu: any, op: number, v: number, cnt: number, w: any) -> number
 
 export type Fast = {
@@ -1770,6 +1781,9 @@ function Fast.new(
 		end
 	end
 
+	-- Selector -> what loading it last produced, one table per segment register.
+	const loadCache: { { [number]: SegLoad } } = { {}, {}, {}, {}, {}, {} }
+
 	-- Load a data segment register (record `at`, not CS). False when the selector
 	-- raised a fault that the guest now handles: the instruction is over. The
 	-- caller of an SS load starts the interrupt shadow (see stackLoaded).
@@ -1791,6 +1805,40 @@ function Fast.new(
 			end
 			return true
 		end
+		-- 16-bit code reloads the same few selectors all the time. What a
+		-- selector loads depends only on its descriptor, so while those 8 bytes
+		-- are the ones seen last time the parsed copy is still right.
+		const inLdt = band(selector, 4) ~= 0
+		const last = bor(selector, 7)
+		const addr = (if inLdt then cpu.ldtrBase else cpu.gdtr.base) + last - 7
+		const slot = band(rshift(addr, 9), 0x1FF8)
+		const loads = loadCache[at / 24 + 1]
+		const c = loads[selector]
+		if
+			c
+			and c.addr == addr
+			and last <= (if inLdt then cpu.ldtrLimit else cpu.gdtr.limit)
+			and r32(rtS, slot) == rshift(addr + 7, 12)
+		then
+			const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
+			if r32(MEM, phys) == c.raw0 and r32(MEM, phys + 4) == c.raw4 then
+				cpu[name] = selector
+				cpu.segSel[name] = selector
+				cpu.segBase[name] = c.base
+				cpu.segLimit[name] = c.limit
+				cpu.segAccess[name] = c.access
+				cpu.segFlags[name] = c.flags
+				cpu.segGen += 1
+				seenSeg = cpu.segGen
+				wf64(S, at, c.base)
+				wf64(S, at + 8, c.low)
+				wf64(S, at + 16, c.high)
+				if at == SEG_SS then
+					sp32 = band(c.flags, 0x40) ~= 0
+				end
+				return true
+			end
+		end
 		settle()
 		if not cpu:loadSeg(name, selector) then
 			refresh()
@@ -1802,6 +1850,27 @@ function Fast.new(
 			sp32 = band(cpu.segFlags.ss, 0x40) ~= 0
 		end
 		checkTlb()
+		if band(selector, 0xFFFC) ~= 0 then
+			-- Descriptors are read as supervisor whatever the CPL.
+			const current = RT
+			RT = rtS
+			remember(addr, false)
+			RT = current
+			if r32(rtS, slot) == rshift(addr + 7, 12) then
+				const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
+				loads[selector] = {
+					addr = addr,
+					raw0 = r32(MEM, phys),
+					raw4 = r32(MEM, phys + 4),
+					base = cpu.segBase[name],
+					limit = cpu.segLimit[name],
+					access = cpu.segAccess[name],
+					flags = cpu.segFlags[name],
+					low = rf64(S, at + 8),
+					high = rf64(S, at + 16),
+				}
+			end
+		end
 		return true
 	end
 	-- MOV SS, POP SS and LSS hold off interrupts for one instruction.

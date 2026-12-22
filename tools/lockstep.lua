@@ -6,7 +6,7 @@
 -- segments after every chunk and all of RAM every 256 chunks. On a difference it
 -- reloads, replays to the last equal chunk and finds the exact instruction.
 --
--- Usage: lune run tools/lockstep.lua SNAP [steps] [chunk] [hdd image]
+-- Usage: lune run tools/lockstep.lua SNAP [steps] [chunk] [hdd image] [cirrus]
 --   SNAP is a tools/win98_run.lua checkpoint.
 
 local fs = require("@lune/fs")
@@ -17,6 +17,7 @@ local modules = {
 	Memory = require("../core/Memory"),
 	Cpu = require("../core/Cpu"),
 	Vga = require("../core/Vga"),
+	Cirrus = require("../core/Cirrus"),
 	Pic = require("../core/Pic"),
 	Pit = require("../core/Pit"),
 	Cmos = require("../core/Cmos"),
@@ -38,11 +39,14 @@ local snap = process.args[1]
 local total = tonumber(process.args[2] or "5000000") :: number
 local chunk = tonumber(process.args[3] or "997") :: number
 local hddPath = process.args[4] or "media/win98-hdd-xms.img"
+local video = process.args[5]
 
 local function file(path: string): buffer
 	return buffer.fromstring(fs.readFile(path))
 end
-local rom, vgaRom = file("roms/bios-256k.bin"), file("roms/vgabios-stdvga.bin")
+local rom, vgaRom =
+	file("roms/bios-256k.bin"),
+	file(if video == "cirrus" then "roms/vgabios-cirrus.bin" else "roms/vgabios-stdvga.bin")
 local iso, floppy = file("media/win98se-ide.iso"), file("media/win98-boot.img")
 local state = fs.readFile(snap)
 
@@ -51,6 +55,7 @@ local function build(slow: boolean)
 		memorySize = 32 * 1024 * 1024,
 		cpu = { cpuLevel = "486" },
 		rom = rom,
+		video = video,
 		vgaRom = vgaRom,
 		hdd = file(hddPath),
 		cdrom = iso,

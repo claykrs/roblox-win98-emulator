@@ -18,6 +18,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | Workload | Before | After |
 | --- | --- | --- |
 | Busy Windows 98 kernel code (`win98_run --load cold.snap.100000m --bench 20000000 --bench-run 1`) | 0.79 M instructions/s | 5.1 M/s |
+| 16-bit protected-mode code (CAB unpacking during a driver install, `--bench 20000000 --bench-run 1`) | 1.9 M steps/s | 4.1 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
 | Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s |
@@ -39,7 +40,9 @@ The hot spots, largest first, and what replaced them:
 5. **REP MOVS/STOS one element per step** -> one `buffer.copy` / fill per page.
 6. **VGA planar rendering and text redraw** -> whole-byte lookup tables,
    per-scanline dirty tracking, text redraws only changed cells.
-7. **Interpreter fallbacks** -> real-mode BIOS code, interrupt shadows,
+7. **Segment loads in protected mode** -> the parsed descriptor is kept per
+   selector and reused while its 8 bytes in the GDT/LDT are unchanged.
+8. **Interpreter fallbacks** -> real-mode BIOS code, interrupt shadows,
    POPF/STI, I/O, segment loads, far transfers, bit ops, multiply/divide all
    run from the cache; under 1% of a Windows boot still goes to the interpreter.
 

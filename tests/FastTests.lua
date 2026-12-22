@@ -520,4 +520,30 @@ return {
 			slowMax = 1,
 		}),
 	},
+	{
+		-- The cache keeps parsed descriptors: a load after the guest edits one must see the edit.
+		name = "cache: MOV ES reloads an edited descriptor and a null selector",
+		run = program({
+			protected = true,
+			setup = function(m)
+				m.cpu.gdtr = { base = 0x800, limit = 0x1F }
+				m.mem:write32(0x818, 0x0000FFFF)
+				m.mem:write32(0x81C, 0x00409303) -- base 0x30000
+				buffer.fill(m.mem.buf, 0x30000, 0, 0x1000)
+			end,
+			code = {
+				[0x00] = "B9 08 00 00 00 66 B8 18 00 8E C0", -- ecx = 8; loop: es = 18h
+				[0x0B] = "26 8B 1D 00 00 00 00 26 01 0D 04 00 00 00", -- es:[4] += ecx
+				[0x19] = "66 81 05 1A 08 00 00 00 01 8E C0", -- base += 100h; es = 18h
+				[0x24] = "26 89 0D 08 00 00 00 31 DB 8E C3 49 75 D3 F4", -- es:[8] = ecx; es = 0
+			},
+			check = function(expect, m)
+				for k = 0, 7 do
+					expect(m.mem:read32(0x30004 + k * 0x100) == 8 - k, "first load, pass " .. k)
+					expect(m.mem:read32(0x30108 + k * 0x100) == 8 - k, "after the edit, pass " .. k)
+				end
+			end,
+			slowMax = 1,
+		}),
+	},
 }
