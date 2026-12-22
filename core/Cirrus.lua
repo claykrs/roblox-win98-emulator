@@ -230,8 +230,26 @@ function Cirrus.install(vga: any)
 	vga.write16 = function(v: any, addr: number, value: number)
 		v.cirrus:memWrite16(addr, value)
 	end
+	vga.direct = function(v: any, addr: number, length: number, write: boolean): (number, buffer)
+		const c = v.cirrus
+		if addr < 0xB0000 and not c:extendedEnabled() then
+			return base.direct(v, addr, length, write)
+		end
+		return c:directLinearOffset(addr, length) or -1, v.vbeFramebuffer
+	end
+	vga.noteWrite = function(v: any, offset: number, length: number, at: buffer)
+		if at == v.vbeFramebuffer then
+			v.cirrus:noteVramWrite(offset, length)
+		else
+			base.noteWrite(v, offset, length, at)
+		end
+	end
 	vga.read32 = function(v: any, addr: number): number
 		const c = v.cirrus
+		const offset = c:directLinearOffset(addr, 4)
+		if offset then
+			return buffer.readu32(v.vbeFramebuffer, offset)
+		end
 		return bor(c:memRead16(addr), lshift(c:memRead16(addr + 2), 16))
 	end
 	vga.write32 = function(v: any, addr: number, value: number)

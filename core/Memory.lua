@@ -49,6 +49,13 @@ export type Aperture = {
 	write8: (self: any, addr: number, value: number) -> (),
 	read16: (self: any, addr: number) -> number,
 	write16: (self: any, addr: number, value: number) -> (),
+	read32: (self: any, addr: number) -> number,
+	write32: (self: any, addr: number, value: number) -> (),
+	-- Which buffer holds [addr, addr+length) and where, or -1 when the card
+	-- has to see each access. noteWrite and noteRead report what was done there.
+	direct: (self: any, addr: number, length: number, write: boolean) -> (number, buffer),
+	noteWrite: (self: any, offset: number, length: number, at: buffer) -> (),
+	noteRead: (self: any, offset: number, length: number, at: buffer) -> (),
 }
 
 export type Memory = typeof(setmetatable(
@@ -235,6 +242,14 @@ function Memory:isRam(addr: number, length: number): boolean
 	return true
 end
 
+-- True when [addr, addr+length) lies in one window of the video card.
+function Memory:isAperture(addr: number, length: number): boolean
+	const last = addr + length - 1
+	return (addr >= APERTURE_START and last <= APERTURE_END)
+		or (addr >= VBE_LFB_START and last < VBE_LFB_END)
+		or (addr >= self.highStart and last < self.highEnd)
+end
+
 function Memory:read8(addr: number): number
 	addr = band(addr, 0xFFFFFFFF)
 	if not self.a20 then
@@ -330,6 +345,10 @@ function Memory:read32(addr: number): number
 	end
 	if self:isRam(addr, 4) then
 		return buffer.readu32(self.buf, addr)
+	end
+	const aperture = self.aperture
+	if aperture and self:isAperture(addr, 4) then
+		return aperture:read32(addr)
 	end
 	return bor(self:read16(addr), lshift(self:read16(addr + 2), 16))
 end
@@ -461,6 +480,11 @@ function Memory:write32(addr: number, value: number)
 		if self.codeHook then
 			self.codeHook(addr, 4)
 		end
+		return
+	end
+	const aperture = self.aperture
+	if aperture and self:isAperture(addr, 4) then
+		aperture:write32(addr, value)
 		return
 	end
 	self:write16(addr, band(value, 0xFFFF))

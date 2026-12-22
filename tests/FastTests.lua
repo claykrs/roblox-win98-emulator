@@ -13,6 +13,8 @@ local Machine = require("../core/Machine")
 local Pic = require("../core/Pic")
 local Pit = require("../core/Pit")
 local Ide = require("../core/Ide")
+local Vga = require("../core/Vga")
+local Cirrus = require("../core/Cirrus")
 
 local CODE, SIZE = 0x10000, 0x400
 local RAM = 0x200000
@@ -87,11 +89,12 @@ local function hex(text)
 	return out
 end
 
-local function build(slow, deps, hdd)
+local function build(slow, deps, hdd, video)
 	local m = Machine.new(deps or { Memory = Memory, Cpu = Cpu }, {
 		memorySize = RAM,
 		cpu = { cpuLevel = "486" },
 		hdd = hdd,
+		video = video,
 	})
 	if slow then
 		local step = m.cpu.executeStep
@@ -157,6 +160,21 @@ end
 
 -- Replay a failed round one instruction at a time and name the first one that
 -- differs (memory included).
+-- The first 256 KiB of video memory, the VGA latches and what the screen has to
+-- redraw.
+local function screen(m): string
+	local rows = {}
+	for _, rect in m.vga:consumeDirtyRects() do
+		rows[#rows + 1] = ("%d,%d %dx%d"):format(rect.x, rect.y, rect.width, rect.height)
+	end
+	for plane = 0, 3 do
+		rows[#rows + 1] = tostring(m.vga.latches[plane])
+	end
+	return buffer.readstring(m.vga.vbeFramebuffer, 0, 0x40000)
+		.. buffer.tostring(m.vga.chain4)
+		.. table.concat(rows, " ")
+end
+
 local function explain(fast, slow, before, reseed): string
 	for _, m in { fast, slow } do
 		buffer.copy(m.mem.buf, 0, before)
@@ -304,7 +322,8 @@ local function seed(m, code, regs, protected, flags, paging)
 end
 
 -- `mode` adds paging, with data pages that are absent, read-only, ring 0's,
--- swapped with their neighbour or already accessed, and runs the stream there.
+-- swapped with their neighbour, already accessed or video memory, and runs the
+-- stream there.
 local function fuzz(protected, rounds, seedValue, float, mode)
 	return function(expect)
 		local state = seedValue
@@ -313,8 +332,22 @@ local function fuzz(protected, rounds, seedValue, float, mode)
 			state = state * 48271 % 2147483647
 			return state // 7 % n
 		end
-		local deps = if float then { Memory = Memory, Cpu = Cpu, Fpu = Fpu } else nil
+		local deps = {
+			Memory = Memory,
+			Cpu = Cpu,
+			Fpu = if float then Fpu else nil,
+			Vga = if mode then Vga else nil,
+		}
 		local fast, slow = build(false, deps), build(true, deps)
+		-- V86 code gets the mode 13h window, the rest the linear framebuffer.
+		local videoBase = if mode == "v86" then 0xA0000 else Vga.FRAMEBUFFER_BASE
+		for _, m in if mode then { fast, slow } else {} do
+			if mode == "v86" then
+				m.vga:setMode(0x13)
+			else
+				m.vga:setVbeMode(640, 480, 8, true)
+			end
+		end
 		local plain = if float then PLAIN_FPU else PLAIN
 		local escaped = if float then ESCAPED_FPU else ESCAPED
 		local code = buffer.create(SIZE)
@@ -371,6 +404,9 @@ local function fuzz(protected, rounds, seedValue, float, mode)
 							elseif kind == 2 then bit32.bxor(page, 1) * 4096 + 7
 							elseif kind == 3 then page * 4096 + 0x67
 							elseif kind == 4 then page * 4096 + 3
+							elseif kind == 5 and page >= 0x20 then videoBase
+								+ (page - 0x20) % 16 * 4096
+								+ 7
 							else nil
 					end
 				end
@@ -410,6 +446,9 @@ local function fuzz(protected, rounds, seedValue, float, mode)
 			if same and buffer.tostring(fast.mem.buf) ~= buffer.tostring(slow.mem.buf) then
 				same, where = false, "memory"
 			end
+			if same and mode and screen(fast) ~= screen(slow) then
+				same, where = false, "video memory"
+			end
 			expect(same, ("round %d: %s"):format(round, where))
 			if not same then
 				expect(false, explain(fast, slow, before, reseed))
@@ -431,6 +470,8 @@ local function program(spec)
 			Fpu = if spec.float then Fpu else nil,
 			Pic = if spec.irq then Pic else nil,
 			Ide = if spec.disk then Ide else nil,
+			Vga = if spec.video then Vga else nil,
+			Cirrus = if spec.video == "cirrus" then Cirrus else nil,
 		}
 		local code = buffer.create(SIZE)
 		buffer.fill(code, 0, 0xF4)
@@ -444,7 +485,7 @@ local function program(spec)
 		for _, chunk in { 1, 2, 3, 4, 5, 6, 7, 400 } do
 			local machines = {}
 			for i, slow in { false, true } do
-				local m = build(slow, deps, if spec.disk then spec.disk() else nil)
+				local m = build(slow, deps, if spec.disk then spec.disk() else nil, spec.video)
 				seed(m, code, regs, spec.protected, spec.flags or 2)
 				if spec.setup then
 					spec.setup(m)
@@ -551,6 +592,40 @@ local function paged(m, pages)
 	m.cpu.cr3 = 0x60000
 	m.cpu.cr0 = 0x80000011
 end
+
+-- Pages 40h to 4Fh are the start of the linear framebuffer, in 640x480 with 256
+-- colours.
+local function videoPages(m)
+	local base = Vga.FRAMEBUFFER_BASE
+	if m.cirrus then
+		m.cpu.io.out32(0xCF8, 0x80001010)
+		m.cpu.io.out32(0xCFC, 0xFC000000)
+		base = m.cirrusBar0
+	else
+		m.vga:setVbeMode(640, 480, 8, true)
+	end
+	local pages = {}
+	for n = 0, 15 do
+		pages[0x40 + n] = base + n * 4096 + 7
+	end
+	paged(m, pages)
+	m.vga:consumeDirtyRects()
+end
+local VIDEO_CODE = {
+	-- 1200h bytes from 20000h to an address where dwords cross a page
+	[0x00] = "BE 00 00 02 00 BF EE 0F 04 00 B9 80 04 00 00 F3 A5",
+	-- fill 301h bytes, 100h words and 100h dwords
+	[0x11] = "B8 AB AB AB AB BF 00 21 04 00 B9 01 03 00 00 F3 AA",
+	[0x22] = "B8 78 56 34 12 B9 00 01 00 00 F3 66 AB B9 00 01 00 00 F3 AB",
+	-- scroll: 800h bytes down inside video memory, then a copy onto its own tail
+	[0x36] = "BE 80 12 04 00 BF 00 10 04 00 B9 00 02 00 00 F3 A5",
+	[0x47] = "BE 00 10 04 00 BF 02 10 04 00 B9 40 00 00 00 F3 A5",
+	-- read back, single stores and loads of each size, and one across pages
+	[0x58] = "BE EE 0F 04 00 BF 00 40 02 00 B9 04 00 00 00 F3 A5",
+	[0x69] = "A2 01 30 04 00 66 A3 03 30 04 00 A3 07 30 04 00",
+	[0x79] = "8A 1D 01 30 04 00 66 8B 15 03 30 04 00 8B 2D 07 30 04 00",
+	[0x8C] = "A3 FE 3F 04 00 8B 3D FE 3F 04 00 88 1D 32 7F 04 00 F4",
+}
 
 -- One instruction faults on page 22h (read-only, also for ring 0) or 23h (absent).
 -- `flags` is what the handler finds in its frame, `cr2` the address.
@@ -1269,6 +1344,164 @@ return {
 				expect((m.cpu.intCounts[13] or 0) == 1, "#GP")
 			end,
 			slowMax = 2,
+		}),
+	},
+	{
+		-- What Windows does on a process switch: the page directory (here a page table)
+		-- is rewritten with mostly the same entries.
+		name = "cache: page table slots rewritten in place",
+		run = program({
+			protected = true,
+			setup = function(m)
+				paged(m, { [0x31] = 0, [0x32] = 0x32000 })
+				for n = 0, 7 do
+					m.mem:write32(0x20000 + n * 4, 0x30007 + n * 0x1000)
+				end
+				m.mem:write32(0x20008, 0x34007) -- page 32h appears, page 33h moves
+				m.mem:write32(0x2000C, 0x35007)
+				m.mem:write32(0x33000, 0x3333)
+				m.mem:write32(0x34000, 0x4444)
+				m.mem:write32(0x35000, 0x5555)
+			end,
+			code = {
+				[0x00] = "8B 1D 00 30 03 00", -- mov ebx, [33000h]
+				[0x06] = "BA 02 00 00 00", -- mov edx, 2: the second time nothing changes
+				[0x0B] = "BE 00 00 02 00 BF C0 10 06 00 B9 08 00 00 00 F3 A5", -- 8 slots from 30h on
+				[0x1C] = "4A 75 EC", -- dec edx; jnz 0B
+				[0x1F] = "8B 2D 00 20 03 00 8B 35 00 30 03 00 F4", -- mov ebp,[32000h]; mov esi,[33000h]
+			},
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x3333, "the page before")
+				expect(buffer.readu32(m.cpu.regs, 20) == 0x4444, "a page that was absent")
+				expect(buffer.readu32(m.cpu.regs, 24) == 0x5555, "a page that moved")
+			end,
+			slowMax = 2, -- the first instruction and HLT
+		}),
+	},
+	{
+		name = "cache: string moves to and from video memory, Bochs VGA",
+		run = program({
+			protected = true,
+			video = "bochs",
+			setup = function(m)
+				videoPages(m)
+				for n = 0, 0x3FF do
+					m.mem:write32(0x20000 + n * 4, n * 0x01030507 % 0x100000000)
+				end
+			end,
+			code = VIDEO_CODE,
+			check = function(expect, fast, slow)
+				expect(screen(fast) == screen(slow), "video memory and dirty rectangles")
+				local vram = fast.vga.vbeFramebuffer
+				expect(buffer.readu32(vram, 0xFF2) == 0x01030507, "first dwords copied")
+				expect(buffer.readu32(vram, 0x2101) == 0xABABABAB, "filled")
+				expect(fast.mem:read32(0x24004) == 0x01030507, "read back")
+			end,
+			slowMax = 2, -- the first instruction and HLT
+		}),
+	},
+	{
+		name = "cache: string moves to and from video memory, Cirrus",
+		run = program({
+			protected = true,
+			video = "cirrus",
+			setup = function(m)
+				videoPages(m)
+				for n = 0, 0x3FF do
+					m.mem:write32(0x20000 + n * 4, n * 0x01030507 % 0x100000000)
+				end
+			end,
+			code = VIDEO_CODE,
+			check = function(expect, fast, slow)
+				expect(screen(fast) == screen(slow), "video memory and dirty rectangles")
+				expect(buffer.readu32(fast.vga.vbeFramebuffer, 0xFF2) == 0x01030507, "copied")
+			end,
+			slowMax = 2, -- the first instruction and HLT
+		}),
+	},
+	{
+		name = "cache: string moves to and from video memory, Cirrus expanding bits to pixels",
+		run = program({
+			protected = true,
+			video = "cirrus",
+			setup = function(m)
+				videoPages(m)
+				for n = 0, 0x3FF do
+					m.mem:write32(0x20000 + n * 4, n * 0x01030507 % 0x100000000)
+				end
+				for index, value in { [0x0B] = 0x04, [0x05] = 0x04, [0x01] = 0x5A } do
+					m.vga:out8(0x3CE, index)
+					m.vga:out8(0x3CF, value)
+				end
+			end,
+			code = VIDEO_CODE,
+			check = function(expect, fast, slow)
+				expect(screen(fast) == screen(slow), "video memory and dirty rectangles")
+				expect(buffer.readu8(fast.vga.vbeFramebuffer, 0x3002) == 0x5A, "a pixel")
+			end,
+			slowMax = 2, -- the first instruction and HLT
+		}),
+	},
+	{
+		name = "cache: mode 13h in real mode, all planes",
+		run = program({
+			video = "bochs",
+			setup = function(m)
+				m.mem.a20 = true
+				m.vga:setMode(0x13)
+				m.vga:consumeDirtyRects()
+				m.cpu.es = 0xA000
+				for n = 0, 0xFFF do
+					m.mem:write8(REAL_DS + n, n * 7 % 251)
+				end
+			end,
+			code = {
+				[0x00] = "BE 00 00 BF 3D 01 B9 00 04 FC F3 66 A5", -- 1000h bytes to line 0, column 317
+				[0x0D] = "B0 5A BF F0 FF B9 0A 00 F3 AA", -- the end of the window
+				[0x17] = "1E 06 1F BE 40 01 BF 00 00 B9 20 03 F3 A5", -- scroll five lines up
+				[0x25] = "BE 08 00 BF 00 00 B9 10 00 F3 A5", -- and a few bytes to the left
+				[0x30] = "1F 26 A2 01 20 26 A3 03 20 26 66 A3 07 20", -- stores of each size
+				[0x3E] = "26 8A 1E 02 20 26 8B 16 05 20 26 66 8B 2E 09 20", -- and loads
+				[0x4E] = "06 1F 1E 07 BE 00 10 B9 08 00 BF 00 30 F3 66 A5",
+				[0x5E] = "BE 01 00 BF 00 00 B9 13 00 F3 A4 F4", -- closer than the latches are wide
+			},
+			check = function(expect, fast, slow)
+				expect(screen(fast) == screen(slow), "video memory, latches and dirty rectangles")
+				expect(buffer.readu8(fast.vga.chain4, 0xFFF9) == 0x5A, "filled")
+			end,
+			slowMax = 2, -- the first instruction and HLT
+		}),
+	},
+	{
+		name = "cache: mode 13h in real mode, two planes",
+		run = program({
+			video = "bochs",
+			setup = function(m)
+				m.mem.a20 = true
+				m.vga:setMode(0x13)
+				m.vga:consumeDirtyRects()
+				m.cpu.es = 0xA000
+				for n = 0, 0xFFF do
+					m.mem:write8(REAL_DS + n, n * 7 % 251)
+				end
+				m.vga:out8(0x3C4, 2)
+				m.vga:out8(0x3C5, 5)
+			end,
+			code = {
+				[0x00] = "BE 00 00 BF 3D 01 B9 00 04 FC F3 66 A5", -- 1000h bytes to line 0, column 317
+				[0x0D] = "B0 5A BF F0 FF B9 0A 00 F3 AA", -- the end of the window
+				[0x17] = "1E 06 1F BE 40 01 BF 00 00 B9 20 03 F3 A5", -- scroll five lines up
+				[0x25] = "BE 08 00 BF 00 00 B9 10 00 F3 A5", -- and a few bytes to the left
+				[0x30] = "1F 26 A2 01 20 26 A3 03 20 26 66 A3 07 20", -- stores of each size
+				[0x3E] = "26 8A 1E 02 20 26 8B 16 05 20 26 66 8B 2E 09 20", -- and loads
+				[0x4E] = "06 1F 1E 07 BE 00 10 B9 08 00 BF 00 30 F3 66 A5",
+				[0x5E] = "BE 01 00 BF 00 00 B9 13 00 F3 A4 F4", -- closer than the latches are wide
+			},
+			check = function(expect, fast, slow)
+				expect(screen(fast) == screen(slow), "video memory, latches and dirty rectangles")
+				expect(buffer.readu8(fast.vga.chain4, 0xFFF9) == 0, "plane 1 is masked")
+			end,
+			slowMax = 2, -- the first instruction and HLT
 		}),
 	},
 }

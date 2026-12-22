@@ -407,6 +407,85 @@ function Fast.new(
 		return if r32(t, slot) == rshift(lin, 12) then r32(t, slot + 4) + band(lin, 0xFFF) else -1
 	end
 
+	-- Physical address of `lin` when the access cannot fault: paging is off, or
+	-- the CPU's TLB holds the 4 KiB page with the rights for it. Else -1.
+	local function translated(lin: number, write: boolean): number
+		if not mem.a20 or mem.protectStart ~= nil then
+			return -1
+		end
+		-- Debug tools patch these per instance and must see every access.
+		if write then
+			if
+				rawget(mem, "write8") ~= nil
+				or rawget(mem, "write16") ~= nil
+				or rawget(mem, "write32") ~= nil
+			then
+				return -1
+			end
+		elseif rawget(mem, "read8") ~= nil or rawget(mem, "read32") ~= nil then
+			return -1
+		end
+		if band(cpu.cr0, 0x80000000) == 0 then
+			return lin
+		end
+		const tlb = cpu.tlb
+		const entry = if tlb then tlb[rshift(lin, 12)] else nil
+		if
+			entry == nil
+			or rshift(entry, 25) ~= cpu.tlbEpoch
+			or band(entry, 0x800000) ~= 0 -- 4 MiB page
+			or (WT == wtU and band(entry, 0x400000) == 0) -- supervisor page
+			or (write and band(entry, 1) == 0) -- clean
+			or (write and band(entry, 0x200000) == 0 and (WT == wtU or band(cpu.cr0, 0x10000) ~= 0))
+		then
+			return -1
+		end
+		return lshift(band(entry, 0x1FFFFE), 11) + band(lin, 0xFFF)
+	end
+
+	-- Where [lin, lin+size) of one page lies in the video card's memory and in
+	-- which buffer, or -1 when it does not or the card has to see each access.
+	local function videoAt(lin: number, size: number, write: boolean): (number, buffer)
+		const phys = translated(lin, write)
+		const aperture: any = mem.aperture
+		if
+			phys < 0
+			or (phys < mem.size and (phys < 0xA0000 or phys >= 0xB0000))
+			or aperture == nil
+			or not mem:isAperture(phys, size)
+		then
+			return -1, MEM
+		end
+		return aperture:direct(phys, size, write)
+	end
+
+	-- How many bytes from `off` on lie in one page and inside the segment, and
+	-- their linear address.
+	local function reach(seg: number, off: number, top: number): (number, number)
+		const last = math.min(rf64(S, seg + 16), top)
+		if off > last or off < rf64(S, seg + 8) then
+			return 0, 0
+		end
+		const lin = rf64(S, seg) + off
+		return math.min(0x1000 - band(lin, 0xFFF), last - off + 1), lin
+	end
+	-- `reach` for video memory, with the offset in the buffer that holds it.
+	local function videoSpan(
+		seg: number,
+		off: number,
+		top: number,
+		write: boolean
+	): (number, number, buffer)
+		const room, lin = reach(seg, off, top)
+		if room > 0 then
+			const at, video = videoAt(band(lin, M32), room, write)
+			if at >= 0 then
+				return room, at, video
+			end
+		end
+		return 0, -1, MEM
+	end
+
 	local function rdSlow(seg: number, off: number, size: number): number
 		const phys = refill(seg, off, size, false)
 		if phys >= 0 then
@@ -414,6 +493,14 @@ function Fast.new(
 				then r32(MEM, phys)
 				elseif size == 2 then r16(MEM, phys)
 				else r8(MEM, phys)
+		end
+		const room, at, video = videoSpan(seg, off, M32, false)
+		if room >= size then
+			mem.aperture:noteRead(at, size, video)
+			return if size == 4
+				then r32(video, at)
+				elseif size == 2 then r16(video, at)
+				else r8(video, at)
 		end
 		settle()
 		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
@@ -432,6 +519,30 @@ function Fast.new(
 	local dropCode: (phys: number, size: number) -> ()
 	local miss: () -> ()
 
+	-- Windows rewrites its page directory slot by slot on every process switch. A
+	-- slot that was not present, or keeps its value, has nothing cached, so such
+	-- a store is a plain one. Returns false when the CPU has to look at it.
+	local function tableStore(lin: number, v: number): boolean
+		const phys = translated(lin, true)
+		const base = band(phys, 0xFFFFF000)
+		if phys < 0 or band(phys, 3) ~= 0 or not cpu.pfTrack[base] then
+			return false
+		end
+		if base >= 0xA0000 and base < 0x100000 then
+			return false
+		end
+		const old = r32(MEM, phys)
+		if old == v then
+			return true
+		end
+		if band(old, 1) ~= 0 or cpu:releasePageFrame(base) then
+			return false
+		end
+		w32(MEM, phys, v)
+		dropCode(phys, 4)
+		return true
+	end
+
 	local function wrSlow(seg: number, off: number, v: number, size: number)
 		local phys = -1
 		if off + size - 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
@@ -439,6 +550,8 @@ function Fast.new(
 			const slot = band(rshift(at, 9), 0x1FF8)
 			if r32(CT, slot) == rshift(at + size - 1, 12) then
 				phys = r32(CT, slot + 4) + band(at, 0xFFF)
+			elseif size == 4 and tableStore(band(at, M32), v) then
+				return
 			else
 				phys = refill(seg, off, size, true)
 			end
@@ -454,6 +567,18 @@ function Fast.new(
 			if r8(marks, rshift(phys, 4)) + r8(marks, rshift(phys + size - 1, 4)) ~= 0 then
 				dropCode(phys, size)
 			end
+			return
+		end
+		const room, to, video = videoSpan(seg, off, M32, true)
+		if room >= size then
+			if size == 4 then
+				w32(video, to, v)
+			elseif size == 2 then
+				w16(video, to, v)
+			else
+				w8(video, to, v)
+			end
+			mem.aperture:noteWrite(to, size, video)
 			return
 		end
 		settle()
@@ -4089,20 +4214,15 @@ function Fast.new(
 			end
 		end
 	end
-	-- How many bytes from `off` on lie in one page that hits TLB `t`, inside the
-	-- segment, and their physical address (0, -1 when the first one does not).
+	-- `reach` when the page hits TLB `t`, with the physical address (0, -1 when it
+	-- does not).
 	local function span(t: buffer, seg: number, off: number, top: number): (number, number)
-		const last = math.min(rf64(S, seg + 16), top)
-		if off > last or off < rf64(S, seg + 8) then
-			return 0, -1
-		end
-		const lin = rf64(S, seg) + off
+		const room, lin = reach(seg, off, top)
 		const slot = band(rshift(lin, 9), 0x1FF8)
-		if r32(t, slot) ~= rshift(lin, 12) then
+		if room == 0 or r32(t, slot) ~= rshift(lin, 12) then
 			return 0, -1
 		end
-		const at = band(lin, 0xFFF)
-		return math.min(0x1000 - at, last - off + 1), r32(t, slot + 4) + at
+		return room, r32(t, slot + 4) + band(lin, 0xFFF)
 	end
 	local function bulk(kind: number, sz: number, sg: number, wide: boolean): boolean
 		const cx = if wide then r32(R, 4) else r16(R, 4)
@@ -4112,25 +4232,42 @@ function Fast.new(
 		const top = if wide then M32 else 0xFFFF
 		const si = if wide then r32(R, 24) else r16(R, 24)
 		const di = if wide then r32(R, 28) else r16(R, 28)
+		local from, to = MEM, MEM
 		local room, dst = span(WT, 0, di, top)
+		if room == 0 then
+			room, dst, to = videoSpan(0, di, top, true)
+			if room == 0 then
+				return false
+			end
+		end
 		local src = 0
 		if kind == 0 then
-			const sourceRoom, sourcePhys = span(RT, sg, si, top)
+			local sourceRoom
+			sourceRoom, src = span(RT, sg, si, top)
+			if sourceRoom == 0 then
+				sourceRoom, src, from = videoSpan(sg, si, top, false)
+				if sourceRoom == 0 then
+					return false
+				end
+			end
 			room = math.min(room, sourceRoom)
-			src = sourcePhys
 		end
 		const count = math.min(cx, room // sz)
-		if count < 2 or dst < 0 or src < 0 then
+		if count < 2 then
 			return false
 		end
 		const bytes = count * sz
 		if kind == 0 then
 			-- A forward copy onto its own tail repeats the pattern, which
 			-- buffer.copy (a memmove) would not.
-			if src < dst and src + bytes > dst then
+			const near = if from == MEM then 0 else 4 -- the card's latches hold 4 bytes
+			if from == to and src < dst + near and src + bytes + near > dst then
 				return false
 			end
-			buffer.copy(MEM, dst, MEM, src, bytes)
+			if from ~= MEM then
+				mem.aperture:noteRead(src, bytes, from)
+			end
+			buffer.copy(to, dst, from, src, bytes)
 			if wide then
 				w32(R, 24, band(si + bytes, M32))
 			else
@@ -4139,16 +4276,19 @@ function Fast.new(
 		else
 			const al, value = r8(R, 0), r32(R, 0)
 			if sz == 1 or value == al * 0x1010101 then
-				buffer.fill(MEM, dst, al, bytes)
+				buffer.fill(to, dst, al, bytes)
 			elseif sz == 2 then
 				for at = dst, dst + bytes - 2, 2 do
-					w16(MEM, at, band(value, 0xFFFF))
+					w16(to, at, band(value, 0xFFFF))
 				end
 			else
 				for at = dst, dst + bytes - 4, 4 do
-					w32(MEM, at, value)
+					w32(to, at, value)
 				end
 			end
+		end
+		if to ~= MEM then
+			mem.aperture:noteWrite(dst, bytes, to)
 		end
 		if wide then
 			w32(R, 28, band(di + bytes, M32))

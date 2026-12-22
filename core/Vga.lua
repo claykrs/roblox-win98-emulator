@@ -2052,6 +2052,61 @@ local function packedOffset(self: Vga, addr: number, length: number): number
 	return -1
 end
 
+-- For core/Fast.lua, which copies whole runs: see Aperture in core/Memory.lua.
+function Vga.direct(self: Vga, addr: number, length: number, write: boolean): (number, buffer)
+	if addr < VBE_FRAMEBUFFER_BASE then
+		const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+		const offset = band(addr, 0xFFFF)
+		if decode == DECODE_LINEAR and offset + length <= APERTURE_SIZE then
+			const masked = write and self:isChain4() and band(self.seq[2], 0x0F) ~= 0x0F
+			return if masked then -1 else offset, self.chain4
+		end
+	end
+	return packedOffset(self, addr, length), self.vbeFramebuffer
+end
+
+function Vga.noteWrite(self: Vga, offset: number, length: number, at: buffer)
+	if at ~= self.chain4 then
+		markPackedWrite(self, offset, length)
+		return
+	end
+	const pitch = self.dispPitch
+	const relative = offset - self.dispStart
+	if
+		self.dispUnit == 1
+		and self.dispSplit >= self.heightPx
+		and self.dispPan == 0
+		and self.dispBytes <= 0x10000
+		and relative >= 0
+	then
+		-- One scanline at a time.
+		local from = relative
+		const stop = math.min(relative + length, self.dispBytes)
+		while from < stop do
+			const y = from // pitch
+			const x = from - y * pitch
+			const run = math.min(pitch - x, stop - from)
+			if x < self.widthPx then
+				markRow(self, y, x, math.min(x + run, self.widthPx))
+			end
+			from += run
+		end
+		return
+	end
+	for byte = offset, offset + length - 1 do
+		markPlaneByte(self, byte)
+	end
+end
+
+function Vga.noteRead(self: Vga, offset: number, length: number, at: buffer)
+	if at == self.chain4 then
+		const last = band(offset + length - 1, 0xFFFC)
+		for plane = 0, 3 do
+			self.latches[plane] = buffer.readu8(at, last + plane)
+		end
+	end
+end
+
 function Vga.read16(self: Vga, addr: number): number
 	const offset = packedOffset(self, addr, 2)
 	if offset >= 0 then
