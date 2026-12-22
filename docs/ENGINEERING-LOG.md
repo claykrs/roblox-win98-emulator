@@ -682,3 +682,14 @@ branch with natural lowercase messages.
 - **Studio Play, Cirrus disk:** boots to the desktop at about 2.8 M steps/s (2.4 before), and the Start key opens the menu.
 - **Checkpoints from before this** load: their page-table entries have no epoch and stay tracked until the next walk.
 - **What is left:** a far return in the last 15 bytes of a segment, HLT, CR0 writes and hardware interrupts still go through the interpreter, by estimate 4% of the time on that desktop. The rest is mostly plain instructions.
+
+## Update (2026-12-22, the rest of the 8254)
+- **BCD counting** was accepted and ignored. Counts are now written and read in BCD when the control word asks for it, and 0 stands for 10000.
+- **A new count without a control word restarted the running period.** The chip finishes the period first, or half of it in mode 3, so a DOS program that sweeps the PC speaker's pitch no longer cuts half waves short, and one that reprograms the system timer loses no time.
+- **The low byte of a count was in use before the high byte arrived**: a period that ended between the two `OUT`s ran with half of each count.
+- **A control word did not stop its channel**: the old count ran on and could raise IRQ0. Now the channel waits for a count, and in mode 0 the first of two bytes stops it.
+- **Read-back's null count flag** (status bit 6) is set until a written count is in use. Reads and writes keep their own byte order, and a second latch before the first is read changes nothing.
+- **Short speaker pulses:** the count at which a one-shot pulse ends was credited with sound for the whole batch before it, so pulse-width sound depended on how many steps the machine ran at a time.
+- **Windows relies on this:** when a DOS program asks for a 1 kHz timer, Windows rewrites channel 0's count in mode 2 without a control word. The first short period now starts when the old one ends, which moves the phase of timer-paced sound by a few milliseconds; the rate is the same. Of the seven Sound Blaster programs, the four that play by DMA (ADPCM included) sound byte for byte the same.
+- **Checked in Windows 98:** a test program on channel 2 finds only decimal digits in 20,000 BCD reads, and sees the null count flag (`F4`, then `B4` once the old period is over) both in MS-DOS mode and in an MS-DOS Prompt. A cold boot reaches the desktop, `tools/lockstep.lua` is identical on both checkpoints tried, and the speed is the same.
+- **Mode X in a window** (untried until now): Windows shows a still picture and its own message, "You cannot run this graphics application in a window", and suspends the program. Alt+Enter brings it back full-screen with the same picture; that switch, like the one of a mode 4 program, takes some tens of millions of steps, so a screenshot right after the key still shows the window.

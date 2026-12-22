@@ -76,10 +76,11 @@ end
 function Speaker.advance(self: Speaker, counts: number, pit: any, enabled: boolean)
 	const channel = pit.channels[3]
 	const mode: number = channel.mode
-	const period: number = if channel.reload == 0 then 0x10000 else channel.reload
-	const periodic = (mode == 2 or mode == 3) and pit.gate2
+	local period: number = pit:period(2)
+	const periodic = (mode == 2 or mode == 3) and pit.gate2 and not channel.waiting
+	local newCount: number | false = periodic and channel.next
 	-- The count at which a periodic output goes low.
-	const split = if mode == 3 then period // 2 else 1
+	local split = if mode == 3 then period // 2 else 1
 	local counter: number = channel.counter
 	local output: boolean = pit:output(2)
 	local pending = channel.done == false and (pit.gate2 or mode == 1)
@@ -93,17 +94,24 @@ function Speaker.advance(self: Speaker, counts: number, pit: any, enabled: boole
 		end
 		counts -= run
 		counter -= run
-		if counter <= 0 then
+		self.counts += run
+		if output and enabled then
+			self.driven += run
+		end
+		if newCount and (counter <= 0 or mode == 3 and counter == split) then
+			-- A new count starts with the next half of the wave.
+			const ended = counter <= 0
+			period = if newCount > 0 then newCount elseif channel.bcd then 10000 else 0x10000
+			split = if mode == 3 then period // 2 else 1
+			counter = if ended then period else math.max(1, split)
+			newCount = false
+		elseif counter <= 0 then
 			if periodic then
 				counter = period
 			elseif pending then
 				pending = false
 				output = true
 			end
-		end
-		self.counts += run
-		if output and enabled then
-			self.driven += run
 		end
 		if self.counts == SAMPLE_COUNTS then
 			const level = self.driven / SAMPLE_COUNTS * DRIVE

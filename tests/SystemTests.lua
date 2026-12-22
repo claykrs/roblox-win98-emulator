@@ -335,11 +335,116 @@ T("pit_mode_3_counts_down_by_two_twice_per_period", function(expect)
 	expect(count() == 1000 and not pit.irqPending, "second half")
 	expect(not pit:advance(499) and count() == 2, "end of the period")
 	expect(pit:advance(1) and count() == 1000, "IRQ and reload")
+	pit:out8(0x43, 0x36)
 	pit:out8(0x40, 0)
 	pit:out8(0x40, 0) -- the BIOS default, 65536
 	expect(count() == 0, "65536 reads as 0")
 	pit:advance(3)
 	expect(count() == 0xFFFA, "65536 less 6")
+end)
+
+-- What a guest reads after latching a channel's count.
+local function pitCount(pit, index)
+	pit:out8(0x43, index * 64)
+	const low = pit:in8(0x40 + index)
+	return low + pit:in8(0x40 + index) * 256
+end
+
+local function pitWrite(pit, index, count)
+	pit:out8(0x40 + index, band(count, 0xFF))
+	pit:out8(0x40 + index, count // 256)
+end
+
+local function nullCount(pit, index)
+	pit:out8(0x43, 0xE0 + 2 ^ (index + 1)) -- read-back, status only
+	return band(pit:in8(0x40 + index), 0x40) ~= 0
+end
+
+T("pit_counts_in_bcd", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0x35) -- channel 0, mode 2, BCD
+	pitWrite(pit, 0, 0x1000)
+	expect(pitCount(pit, 0) == 0x1000, "count as written")
+	pit:advance(1)
+	expect(pitCount(pit, 0) == 0x0999, ("borrow: %04X"):format(pitCount(pit, 0)))
+	expect(pit:stepsToIrq0() == 999, "steps to IRQ0")
+	expect(not pit:advance(998) and pit:advance(1), "period of 1000")
+	pit:out8(0x43, 0x35)
+	pitWrite(pit, 0, 0)
+	expect(pitCount(pit, 0) == 0, "10000 reads as 0")
+	expect(not pit:advance(9999) and pit:advance(1), "0 stands for 10000")
+	pit:out8(0x43, 0x37) -- mode 3 by two
+	pitWrite(pit, 0, 0x0100)
+	pit:advance(10)
+	expect(pitCount(pit, 0) == 0x0080, "mode 3")
+	pit:out8(0x43, 0x31) -- mode 0 runs on from 9999
+	pitWrite(pit, 0, 0x0005)
+	expect(pit:advance(5), "terminal count")
+	pit:advance(1)
+	expect(pitCount(pit, 0) == 0x9999, ("after 0: %04X"):format(pitCount(pit, 0)))
+end)
+
+T("pit_new_count_waits_for_the_period", function(expect)
+	for _, batch in { 1, 7, 1000 } do
+		const pit = Pit.new()
+		-- Counts until the next IRQ0, in steps of at most `batch`.
+		local function untilIrq()
+			local counts = 0
+			while true do
+				const steps = math.min(batch, pit:stepsToIrq0())
+				counts += steps
+				if pit:advance(steps) then
+					return counts
+				end
+			end
+		end
+		pit:out8(0x43, 0x34) -- mode 2: after the whole period
+		pitWrite(pit, 0, 1000)
+		pit:advance(300)
+		pitWrite(pit, 0, 200)
+		expect(nullCount(pit, 0), "null count while the old count runs")
+		expect(untilIrq() == 700, "mode 2 cut the period short")
+		expect(not nullCount(pit, 0), "null count after the reload")
+		expect(untilIrq() == 200, "mode 2 kept the old count")
+		pit:out8(0x43, 0x36) -- mode 3: after half of it
+		pitWrite(pit, 0, 1000)
+		pit:advance(300)
+		pitWrite(pit, 0, 200)
+		expect(untilIrq() == 200 + 100, "mode 3, first half")
+		pit:advance(150)
+		pitWrite(pit, 0, 600)
+		expect(untilIrq() == 50, "mode 3, second half")
+		expect(untilIrq() == 600, "mode 3 kept the old count")
+	end
+end)
+
+T("pit_wrap_between_the_two_bytes_keeps_the_old_count", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0x34)
+	pitWrite(pit, 0, 0x0400)
+	pit:out8(0x40, 0x02) -- half of 0x0102
+	pit:in8(0x40) -- reads and writes keep their own byte order
+	expect(pit:advance(0x0400) and pit:stepsToIrq0() == 0x0400, "loaded half a count")
+	pit:out8(0x40, 0x01)
+	expect(pit:advance(0x0400) and pit:stepsToIrq0() == 0x0102, "whole count lost")
+end)
+
+T("pit_control_word_stops_the_channel", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0x34)
+	expect(nullCount(pit, 0) and not pit:advance(200000), "IRQ without a count")
+	pit:out8(0x40, 0x10)
+	expect(not pit:advance(200000), "IRQ after one byte of two")
+	pit:out8(0x40, 0)
+	expect(not nullCount(pit, 0) and pit:advance(16), "count did not start it")
+	-- In mode 0 the first byte stops a running count.
+	pit:out8(0x43, 0x30)
+	pitWrite(pit, 0, 100)
+	pit:advance(90)
+	pit:out8(0x40, 50)
+	expect(not pit:advance(1000), "mode 0 ran on after the first byte")
+	pit:out8(0x40, 0)
+	expect(not pit:advance(49) and pit:advance(1), "mode 0 after the second")
 end)
 
 T("pit_readback_latches_status_then_count", function(expect)

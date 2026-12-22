@@ -129,15 +129,58 @@ T("speaker_split_advances_sound_the_same", function(expect)
 		pit:out8(0x43, 0xB6)
 		pit:out8(0x42, 0x01)
 		pit:out8(0x42, 0x03)
-		for _ = 1, 65520 // step do
+		for i = 1, 65520 // step do
+			if (i - 1) * step == 5040 then -- in a high half, without a control word
+				pit:out8(0x42, 0x00)
+				pit:out8(0x42, 0x02)
+			end
 			speaker:advance(step, pit, true)
 			pit:advance(step)
 		end
 		return table.concat(heard)
 	end
-	const whole = render(65520)
+	const whole = render(5040)
 	expect(#whole > 4000, "no sound")
 	expect(render(16) == whole and render(7) == whole, "depends on the batch size")
+end)
+
+T("speaker_one_shot_sounds_the_same_in_any_batch", function(expect)
+	for _, batch in { 1, 5, 23 } do
+		const speaker = Speaker.new(function() end)
+		const pit = Pit.new()
+		pit:out8(0x43, 0x90) -- LSB only, mode 0
+		pit:out8(0x42, 12) -- low for 12 counts, then high
+		local left = 23
+		while left > 0 do
+			const counts = math.min(batch, left)
+			speaker:advance(counts, pit, true)
+			pit:advance(counts)
+			left -= counts
+		end
+		expect(speaker.driven == 11, ("batch %d drove %d"):format(batch, speaker.driven))
+	end
+end)
+
+T("speaker_pitch_change_keeps_whole_half_waves", function(expect)
+	-- A sweep rewrites the count mid-wave: no half wave is shorter than the
+	-- shortest programmed one.
+	local shortest, run, last = math.huge, 0, true
+	const pit = Pit.new()
+	pit:out8(0x43, 0xB6)
+	for step = 0, 40000 do
+		if step % 700 == 0 then
+			const count = 1000 + step // 100
+			pit:out8(0x42, band(count, 0xFF))
+			pit:out8(0x42, count // 256)
+		end
+		const output = pit:output(2)
+		if output ~= last then
+			shortest, run, last = math.min(shortest, run), 0, output
+		end
+		run += 1
+		pit:advance(1)
+	end
+	expect(shortest >= 500 and shortest < 700, "shortest half " .. shortest)
 end)
 
 T("speaker_reset_silences_it", function(expect)
@@ -165,6 +208,24 @@ T("pit_mode_3_output_is_high_for_the_first_half", function(expect)
 	expect(not bit5(), "low half too short")
 	m.pit:advance(1)
 	expect(bit5(), "second period")
+end)
+
+T("pit_gate_does_not_start_a_channel_without_a_count", function(expect)
+	for _, control in { 0xB2, 0xBA } do -- modes 1 and 5
+		const m = fresh()
+		const pit = m.pit
+		program(m, 0xB6, 100)
+		pit:setGate2(false)
+		pit:out8(0x43, control)
+		pit:setGate2(true)
+		pit:advance(50)
+		expect(pit.channels[3].waiting and pit:output(2), "started with the old count")
+		pit:setGate2(false)
+		pit:out8(0x42, 40)
+		pit:out8(0x42, 0)
+		pit:setGate2(true)
+		expect(not pit.channels[3].waiting and pit.channels[3].counter == 40, "not started")
+	end
 end)
 
 T("pit_channel_2_gate", function(expect)
