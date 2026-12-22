@@ -88,6 +88,12 @@ const ST1_NW = 0x02
 const ST1_OR = 0x10 -- overrun: DMA did not serve the request
 const CMD_MT = 0x80 -- multi-track bit of READ, WRITE and VERIFY
 const SPECIFY_ND = 0x01 -- non-DMA mode
+-- With a clock (the machine calls advance) commands take time, in PIT counts of
+-- 1/1193182 s. A real 1.44 MB drive passes a sector in 11 ms and steps in 3 ms;
+-- this one is four times as fast. Without any delay the interrupt comes before
+-- Windows 98's floppy driver starts waiting for it, and the driver gives up.
+const SECTOR_COUNTS = 3300
+const SEEK_COUNTS = 900
 const MAX_SENSE = 4 -- the four drives' pending interrupts
 
 export type DirtyCallback = (drive: number, lba: number, count: number) -> ()
@@ -101,6 +107,7 @@ export type Config = {
 	dirty1: DirtyCallback?,
 	dma: any?,
 	irq: number?,
+	clocked: boolean?, -- the owner calls advance(); otherwise commands end at once
 }
 
 export type Drive = {
@@ -156,6 +163,9 @@ export type Fdc = typeof(setmetatable(
 		dataPos: number,
 		dataLength: number,
 		irqPending: boolean,
+		clocked: boolean,
+		busyCounts: number, -- time left of the command being executed
+		seekSense: SenseEntry?, -- what a seek in progress will report
 		irq: number,
 		dma: any?,
 		dirty: boolean,
@@ -172,6 +182,7 @@ export type Fdc = typeof(setmetatable(
 		reset: (self: Fdc) -> (),
 		in8: (self: Fdc, port: number) -> number,
 		out8: (self: Fdc, port: number, value: number) -> (),
+		advance: (self: Fdc, counts: number) -> (),
 		takeIrq: (self: Fdc) -> boolean,
 		driveDirty: (self: Fdc, index: number) -> boolean,
 		clearDriveDirty: (self: Fdc, index: number) -> (),
@@ -213,6 +224,7 @@ function Fdc.new(config: Config?): Fdc
 	self.tdr = 0
 	self.dsr = 0
 	self.irq = cfg.irq or Fdc.IRQ
+	self.clocked = cfg.clocked == true
 	self.dma = cfg.dma
 	self.dirty = false
 	self.lock = false
@@ -251,6 +263,7 @@ local function clearPending(self: Fdc)
 	self.dataPos = 0
 	self.dataLength = 0
 	self.pending = nil
+	self.busyCounts = 0
 end
 
 local function toCommand(self: Fdc)
@@ -260,6 +273,7 @@ end
 
 function Fdc.reset(self: Fdc)
 	self.phase = "command"
+	self.seekSense = nil
 	self.irqPending = false
 	self.senseQueue = {}
 	self.lastStatus = { 0, 0, 0 }
@@ -303,6 +317,10 @@ local function msrValue(self: Fdc): number
 		return 0xF0
 	elseif self.phase == "write" then
 		return 0xB0
+	elseif self.phase == "busy" then
+		return 0x10
+	elseif self.seekSense then
+		return bor(0x80, lshift(1, band(self.seekSense.st0, 0x03)))
 	end
 	return if self.command ~= 0 then 0x90 else 0x80
 end
@@ -355,12 +373,61 @@ local function raiseIrq(self: Fdc)
 	self.irqPending = true
 end
 
-local function finishResult(self: Fdc, results: { number }, irq: boolean)
+-- `sectors` is how many sectors pass under the head before the results are in.
+local function finishResult(self: Fdc, results: { number }, irq: boolean, sectors: number?)
 	self.results = results
 	self.resultIndex = 0
+	if self.clocked and sectors then
+		self.phase = "busy"
+		self.busyCounts = sectors * SECTOR_COUNTS
+		return
+	end
 	self.phase = "result"
 	if irq then
 		raiseIrq(self)
+	end
+end
+
+local function finishSeek(self: Fdc)
+	const sense = self.seekSense
+	if sense then
+		self.seekSense = nil
+		queueSense(self, sense.st0, sense.pcn)
+		raiseIrq(self)
+	end
+end
+
+-- Moves the head. The controller takes commands again at once; the end of the
+-- seek is reported by SENSE INTERRUPT.
+local function startSeek(self: Fdc, drive: Drive, st0: number, track: number)
+	finishSeek(self)
+	const steps = math.abs(track - drive.track)
+	drive.track = track
+	drive.sector = 1
+	drive.mediaChanged = false
+	toCommand(self)
+	self.seekSense = { st0 = st0, pcn = track }
+	if self.clocked then
+		self.busyCounts = (steps + 1) * SEEK_COUNTS
+	else
+		finishSeek(self)
+	end
+end
+
+function Fdc.advance(self: Fdc, counts: number)
+	if self.busyCounts <= 0 then
+		return
+	end
+	self.busyCounts -= counts
+	if self.busyCounts > 0 then
+		return
+	end
+	self.busyCounts = 0
+	if self.phase == "busy" then
+		self.phase = "result"
+		raiseIrq(self)
+	else
+		finishSeek(self)
 	end
 end
 
@@ -377,7 +444,7 @@ local function failTransfer(self: Fdc, drive: Drive, st1: number)
 	}, true)
 end
 
-local function successTransfer(self: Fdc, drive: Drive)
+local function successTransfer(self: Fdc, drive: Drive, sectors: number?)
 	self.lastStatus = { 0, 0, 0 }
 	finishResult(self, {
 		bor(band(drive.index, 0x03), if drive.head == 1 then 0x04 else 0),
@@ -387,7 +454,7 @@ local function successTransfer(self: Fdc, drive: Drive)
 		drive.head,
 		drive.sector,
 		2,
-	}, true)
+	}, true, sectors)
 end
 
 local function chsToLba(track: number, head: number, sector: number): number
@@ -518,7 +585,7 @@ local function successAfter(
 	drive.track = track
 	drive.head = lastHead
 	drive.sector = r
-	successTransfer(self, drive)
+	successTransfer(self, drive, count)
 	self.results[4] = c
 	self.results[5] = h
 end
@@ -800,25 +867,15 @@ local function executeCommand(self: Fdc)
 	elseif op == CMD_RECALIBRATE then
 		const driveIndex = band(self.params[1], 0x03)
 		const drive = driveAt(self, driveIndex)
-		drive.track = 0
 		drive.head = 0
-		drive.sector = 1
-		drive.mediaChanged = false
-		queueSense(self, bor(0x20, band(driveIndex, 0x03)), 0)
-		raiseIrq(self)
-		toCommand(self)
+		startSeek(self, drive, bor(0x20, driveIndex), 0)
 	elseif op == CMD_SEEK then
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
 		const track = band(self.params[2], 0xFF)
 		const drive = driveAt(self, driveIndex)
-		drive.track = track
 		drive.head = head
-		drive.sector = 1
-		drive.mediaChanged = false
-		queueSense(self, bor(0x20, band(driveIndex, 0x03), if head == 1 then 0x04 else 0), track)
-		raiseIrq(self)
-		toCommand(self)
+		startSeek(self, drive, bor(0x20, driveIndex, if head == 1 then 0x04 else 0), track)
 	elseif op == CMD_READ_ID then
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
@@ -828,15 +885,18 @@ local function executeCommand(self: Fdc)
 			return
 		end
 		drive.head = head
+		-- Each READ ID sees the next header pass under the head.
+		const id = drive.sector
+		drive.sector = id % Fdc.SECTORS + 1
 		finishResult(self, {
 			bor(band(driveIndex, 0x03), if head == 1 then 0x04 else 0),
 			0,
 			0,
 			drive.track,
 			head,
-			drive.sector,
+			id,
 			2,
-		}, true)
+		}, true, 1)
 	elseif op == CMD_READ or op == CMD_READ_DELETED or op == CMD_READ_TRACK then
 		startReadWrite(self, false)
 	elseif op == CMD_WRITE or op == CMD_WRITE_DELETED then
@@ -916,6 +976,7 @@ local function softReset(self: Fdc)
 	clearPending(self)
 	self.phase = "command"
 	self.senseQueue = {}
+	self.seekSense = nil
 	if not self.lock then
 		self.config = 0
 		self.precomp = 0
@@ -942,6 +1003,8 @@ function Fdc.out8(self: Fdc, port: number, value: number)
 		self.drives[2].motor = band(value, DOR_MOTOR_B) ~= 0
 		if band(value, DOR_RESET) == 0 then
 			self.phase = "command"
+			self.busyCounts = 0
+			self.seekSense = nil
 			self.irqPending = false
 		elseif wasReset then
 			softReset(self)

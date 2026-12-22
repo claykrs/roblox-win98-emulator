@@ -27,6 +27,7 @@ local modules = {
 	Fpu = require("../core/Fpu"),
 	Dma = require("../core/Dma"),
 	Sb16 = require("../core/Sb16"),
+	Opl3 = require("../core/Opl3"),
 	Fdc = require("../core/Fdc"),
 	Ne2000 = require("../core/Ne2000"),
 	Isp = require("../core/Isp"),

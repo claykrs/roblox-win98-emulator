@@ -63,6 +63,7 @@ const m = Rvpc.Machine.new({
 	Fpu = Rvpc.Fpu,
 	Dma = Rvpc.Dma,
 	Sb16 = Rvpc.Sb16,
+	Opl3 = Rvpc.Opl3,
 	Fdc = Rvpc.Fdc,
 	Ne2000 = Rvpc.Ne2000,
 	Isp = Rvpc.Isp,

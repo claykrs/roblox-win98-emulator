@@ -80,6 +80,16 @@ PCI/ACPI behavior.
 - The virtual ISP can host HTTP, IRC, BBS, mail and a retro web without leaving
   Roblox.
 
+## Sound
+
+- `Sb16`: DSP 4.05, mixer, 8-bit DMA 1 and 16-bit DMA 5, IRQ5. DMA moves in
+  guest time, so the DMA count is the play position and a block's interrupt
+  comes when it has played. No microphone: recording returns silence.
+- `Opl3`: YMF262 FM synthesizer at 220h-223h, 228h and 388h-38Bh, rendered at
+  49716 Hz only while a note sounds and the host listens.
+- `config.audioSink(samples, format)` gets both as WAV samples; `format` gives
+  the source ("dsp" or "fm"), rate, channels and bits (`Sb16.Format`).
+
 ## Host interface
 
 `Machine.new(deps, config)` receives:
@@ -87,7 +97,7 @@ PCI/ACPI behavior.
 - `Memory`, `Cpu`, `Vga`, `Pic`, `Pit`, `Cmos`, `FwCfg`, `Ide`, `Ne2000`,
   `Uart`, `Lpt`
 - `config.serial`, `config.printer`, `config.disk`, `config.network`,
-  `config.audio`, `config.logger`, `config.rom`, `config.vgaRom`
+  `config.audioSink`, `config.logger`, `config.rom`, `config.vgaRom`
 
 Core never requires Roblox or Lune. The same machine runs under the Lune
 harness and the Roblox client.

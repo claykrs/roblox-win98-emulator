@@ -440,4 +440,46 @@ T("controller_reset_leaves_the_disk_change_line", function(expect)
 	expect(rd(fdc, 7) == 0x00, "reset reported a disk change")
 end)
 
+T("clocked_commands_take_time", function(expect)
+	const dma, memory = newDma()
+	const fdc = Fdc.new({ floppy = makeImage(), dma = dma, clocked = true })
+	resetController(fdc)
+
+	send(fdc, 0x0F, 0x00, 0x02) -- seek to track 2
+	expect(rd(fdc, 4) == 0x81 and not fdc:takeIrq(), "the seek ended at once")
+	fdc:advance(1000)
+	expect(not fdc:takeIrq(), "the seek ended early")
+	fdc:advance(3000)
+	expect(fdc:takeIrq() and rd(fdc, 4) == 0x80, "the seek never ended")
+	send(fdc, 0x08)
+	const sense = result(fdc, 2)
+	expect(sense[1] == 0x20 and sense[2] == 2, "seek status")
+
+	-- Windows 98 reads two headers back to back; each interrupt must come after
+	-- the driver had time to wait for it.
+	for id = 1, 2 do
+		send(fdc, 0x4A, 0x00)
+		expect(rd(fdc, 4) == 0x10 and not fdc:takeIrq(), "READ ID ended at once")
+		fdc:advance(4000)
+		expect(fdc:takeIrq() and rd(fdc, 4) == 0xD0, "READ ID never ended")
+		const header = result(fdc, 7)
+		expect(header[4] == 2 and header[6] == id, "header " .. id)
+	end
+
+	programChannel(dma, 0x2000, 1024, 0x46)
+	send(fdc, 0xE6, 0x00, 0x00, 0x00, 0x01, 0x02, 0x12, 0x1B, 0xFF)
+	fdc:advance(4000)
+	expect(not fdc:takeIrq(), "two sectors read in the time of one")
+	fdc:advance(4000)
+	expect(fdc:takeIrq() and memory:read8(0x2201) == 10, "the read never ended")
+	result(fdc, 7)
+
+	send(fdc, 0x4A, 0x00)
+	wr(fdc, 2, 0x00) -- a reset drops the command
+	wr(fdc, 2, 0x0C)
+	fdc:takeIrq()
+	fdc:advance(4000)
+	expect(not fdc:takeIrq() and rd(fdc, 4) == 0x80, "a dropped command still ended")
+end)
+
 return TESTS

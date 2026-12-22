@@ -37,6 +37,7 @@ local Kbc = require("../core/Kbc")
 local Fpu = require("../core/Fpu")
 local Dma = require("../core/Dma")
 local Sb16 = require("../core/Sb16")
+local Opl3 = require("../core/Opl3")
 local Fdc = require("../core/Fdc")
 local Ne2000 = require("../core/Ne2000")
 local Isp = require("../core/Isp")
@@ -124,6 +125,7 @@ local function build()
 		Fpu = Fpu,
 		Dma = Dma,
 		Sb16 = Sb16,
+		Opl3 = Opl3,
 		Fdc = Fdc,
 		Ne2000 = Ne2000,
 		Isp = Isp,
@@ -318,7 +320,8 @@ if opts.load then
 	end
 	if opts.insertFloppy then
 		const drive = m.fdc.drives[1]
-		drive.image = buffer.fromstring(fs.readFile(tostring(opts.insertFloppy)))
+		-- Into the existing buffer, so that a checkpoint saves it.
+		buffer.writestring(drive.image, 0, fs.readFile(tostring(opts.insertFloppy)))
 		drive.mediaChanged = true
 	end
 	-- --reset-after-load 1: press the reset button on the loaded state (disks keep their contents).

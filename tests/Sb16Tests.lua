@@ -3,6 +3,7 @@
 
 const band, rshift = bit32.band, bit32.rshift
 const Dma = require("../core/Dma")
+const Opl3 = require("../core/Opl3")
 const Sb16 = require("../core/Sb16")
 
 const TESTS = {}
@@ -120,6 +121,26 @@ T("fm_ports_reach_the_opl3", function(expect)
 		expect(sb:in8(port) == 0xC0 + offset, ("read of %Xh"):format(port))
 	end
 	expect(Sb16.new():in8(0x388) == 0xFF, "no FM chip reads open bus")
+end)
+
+T("adlib_detection_within_one_tick", function(expect)
+	const sb = Sb16.new({ fm = Opl3.new() })
+	local function fmWrite(register, value)
+		sb:out8(0x388, register)
+		sb:out8(0x389, value)
+	end
+	sb.tickCounts = 500
+	fmWrite(4, 0x60)
+	fmWrite(4, 0x80)
+	expect(sb:in8(0x388) == 0, "status before")
+	fmWrite(2, 0xFF)
+	fmWrite(4, 0x21)
+	sb.tickCounts += 80 -- 67 us
+	expect(sb:in8(0x388) == 0, "timer 1 early")
+	sb.tickCounts += 40
+	expect(sb:in8(0x388) == 0xC0, "timer 1 did not expire")
+	sb:tick()
+	expect(sb.fmCounts == 0, "the tick did not catch up")
 end)
 
 T("fm_renders_in_guest_time_and_before_register_writes", function(expect)

@@ -44,7 +44,9 @@ local function paramCount(command: number): number
 end
 
 -- The machine calls tick() once per this many PIT input clocks.
-const TICK_SECONDS = 1024 / 1193182
+const COUNT_SECONDS = 1 / 1193182
+const TICK_COUNTS = 1024
+const TICK_SECONDS = TICK_COUNTS * COUNT_SECONDS
 
 -- DMA is moved in slices of this length, short enough for the DMA counters to
 -- serve as a play position.
@@ -85,6 +87,9 @@ export type Sb16 = typeof(setmetatable(
 		format: Format,
 		fmFormat: Format,
 		fm: any?,
+		audible: boolean, -- the host listens; without it FM is not rendered
+		tickCounts: number, -- PIT counts since the last tick, kept by the machine
+		fmCounts: number, -- how many of them the FM timers have seen
 		fmFrames: number, -- FM frames due but not rendered yet
 		resetHeld: boolean,
 		readQueue: { number },
@@ -176,7 +181,10 @@ function Sb16.new(config: Config?): Sb16
 	self.mixerRegs = {}
 	self.mixerAddress = 0
 	self.fm = cfg.fm
+	self.audible = cfg.sink ~= nil
 	self.fmFrames = 0
+	self.tickCounts = 0
+	self.fmCounts = 0
 	self.format = { source = "dsp", rate = 0, channels = 1, bits = 8 }
 	self.fmFormat = { source = "fm", rate = 0, channels = 2, bits = 16 }
 	self.lastCommand = 0
@@ -467,6 +475,9 @@ local function flushFm(self: Sb16)
 	const frames = math.floor(self.fmFrames)
 	if frames > 0 then
 		self.fmFrames -= frames
+		if not self.audible then
+			return
+		end
 		self.fmFormat.rate = self.fm.SAMPLE_RATE
 		self.sink(self.fm:render(frames), self.fmFormat)
 	end
@@ -475,7 +486,8 @@ end
 function Sb16.tick(self: Sb16): number
 	const fm = self.fm
 	if fm then
-		fm:advance(TICK_SECONDS)
+		fm:advance((TICK_COUNTS - self.fmCounts) * COUNT_SECONDS)
+		self.fmCounts = 0
 		if fm:isActive() then
 			self.fmFrames += TICK_SECONDS * fm.SAMPLE_RATE
 			if self.fmFrames >= FM_FRAMES then
@@ -565,10 +577,21 @@ local function fmOffset(self: Sb16, port: number): number?
 	return nil
 end
 
+-- Brings the FM timers up to now: AdLib detection starts an 80 us timer and
+-- looks for its flag well within one tick.
+local function syncFm(self: Sb16)
+	self.fm:advance((self.tickCounts - self.fmCounts) * COUNT_SECONDS)
+	self.fmCounts = self.tickCounts
+end
+
 function Sb16.in8(self: Sb16, port: number): number
 	const offset = fmOffset(self, port)
 	if offset then
-		return if self.fm then self.fm:in8(offset) else 0xFF
+		if not self.fm then
+			return 0xFF
+		end
+		syncFm(self)
+		return self.fm:in8(offset)
 	end
 	if port == self.base + 4 then
 		return self.mixerAddress
@@ -595,6 +618,7 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 	const offset = fmOffset(self, port)
 	if offset then
 		if self.fm then
+			syncFm(self)
 			flushFm(self)
 			self.fm:out8(offset, value)
 		end

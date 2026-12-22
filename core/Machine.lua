@@ -614,6 +614,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			dirty = cfg.floppy and cfg.floppy.dirty,
 			dirty1 = cfg.floppy1 and cfg.floppy1.dirty,
 			dma = self.dma,
+			clocked = true,
 		})
 	end
 	if deps.Sb16 then
@@ -1145,6 +1146,11 @@ function Machine.reset(self: Machine)
 	end
 	if self.sb16 then
 		self.sb16:resetDsp()
+		self.sb16.tickCounts = 0
+		self.sb16.fmCounts = 0
+		if self.sb16.fm then
+			self.sb16.fm:reset()
+		end
 	end
 	if self.uart then
 		self.uart:reset()
@@ -1193,6 +1199,7 @@ local function advanceSb16(self: Machine, sb16: any, ticks: number)
 		self.sb16Clock -= SB16_TICK
 		sb16:tick()
 	end
+	sb16.tickCounts = self.sb16Clock
 end
 
 function Machine.run(self: Machine, maxSteps: number?): number
@@ -1257,6 +1264,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 						if cmos:advance(ticks) and pic then
 							pic:raise(8)
 						end
+					end
+					if fdc and fdc.busyCounts > 0 then
+						fdc:advance(ticks)
 					end
 					if sb16 then
 						advanceSb16(self, sb16, ticks)
@@ -1417,6 +1427,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			end
 			if cmos and cmos:advance(ticks) and pic then
 				pic:raise(8)
+			end
+			if fdc then
+				fdc:advance(ticks)
 			end
 			if sb16 then
 				advanceSb16(self, sb16, ticks)
