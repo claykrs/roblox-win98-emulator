@@ -629,3 +629,11 @@ branch with natural lowercase messages.
 - **Result:** 340 M steps from reset take 77 s instead of 86 s; drivers and system files load at 3.8 instead of 3.2 M steps/s; MS-DOS mode is unchanged within 2%.
 - **Checked:** `tools/lockstep.lua` is identical over 15 M steps on each of four checkpoints. New tests in `tests/FastTests.lua` read and write sectors aligned and across a page in the middle of a word, fault in the middle of a `REP INSW`, and remap a code page.
 - **What is left** in that phase: protected-mode far calls, returns and interrupts, about 6% of the time, and the device pass every 32 steps, up to 10%.
+
+## Update (2026-12-22, MIDI port and OpenGL)
+- **MPU-401 at 330h:** the Sound Blaster had no MIDI port, and what the DSP's own MIDI commands sent was dropped. `core/Sb16.lua` now has both: the MPU-401 with reset and UART mode, its interrupt on the card's line and in bit 2 of mixer register 82h, and DSP commands 30h-38h, with input and time stamps. The host plugs in a device through `midi = { writeByte, readByte }` in the machine's config; input arrives at the 3125 bytes/s of a MIDI cable.
+- `win98_run --midi PATH` writes what the guest sent as a standard MIDI file.
+- **Checked in Windows 98:** the sound driver lists "SB16 MIDI Out [330]". With that selected, Media Player's output holds every note and program change of the test file in the right order, notes 476 to 480 ticks long instead of 480 (0.5 s).
+- **Disks installed before this** have the card without the port, and a cold boot alone does not add it. In Device Manager, Sound Blaster 16, Resources: clear "Use automatic settings" and choose "Basic configuration 6" (220h, 330h, 388h, IRQ 5, DMA 1 and 5). No restart is needed.
+- **Not checked:** whether a new Windows installation finds the port by itself; MIDI input is covered by unit tests only.
+- **OpenGL:** the 3D Pipes, 3D Maze and 3D Flying Objects screen savers run and look right. They needed no change.

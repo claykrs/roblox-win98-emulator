@@ -90,6 +90,8 @@ export type Config = {
 	audioSink: ((samples: buffer, format: any) -> ())?,
 	-- What the guest can record; see Sb16.Microphone.
 	microphone: ((frames: number, rate: number) -> buffer?)?,
+	-- What is plugged into the Sound Blaster's MIDI port; see Sb16.Midi.
+	midi: any?,
 }
 
 export type Machine = typeof(setmetatable(
@@ -643,6 +645,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			fm = deps.Opl3 and deps.Opl3.new(),
 			sink = cfg.audioSink,
 			microphone = cfg.microphone,
+			midi = cfg.midi,
 		})
 	end
 	if deps.Speaker and deps.Pit then
@@ -739,7 +742,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if
 				self.sb16
-				and ((port >= 0x220 and port <= 0x22F) or (port >= 0x388 and port <= 0x38B))
+				and (
+					(port >= 0x220 and port <= 0x22F)
+					or (port >= 0x388 and port <= 0x38B)
+					or port == 0x330
+					or port == 0x331
+				)
 			then
 				return self.sb16:in8(port)
 			end
@@ -927,7 +935,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if
 				self.sb16
-				and ((port >= 0x220 and port <= 0x22F) or (port >= 0x388 and port <= 0x38B))
+				and (
+					(port >= 0x220 and port <= 0x22F)
+					or (port >= 0x388 and port <= 0x38B)
+					or port == 0x330
+					or port == 0x331
+				)
 			then
 				self.sb16:out8(port, value)
 				return

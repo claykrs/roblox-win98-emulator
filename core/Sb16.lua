@@ -2,8 +2,9 @@
 -- Sb16.lua -- practical ISA Sound Blaster 16 subset.
 --
 -- DSP commands, mixer registers, 8- and 16-bit PCM and ADPCM DMA playback, the
--- direct DAC and ADC, and the OPL3 FM chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
--- samples with a Format saying where they come from and how loud the mixer sets
+-- direct DAC and ADC, the OPL3 FM chip (core/Opl3.lua, injected) and the MIDI
+-- port (an MPU-401 in UART mode at 330h, and the DSP's own MIDI commands). The
+-- sink receives what the guest plays as WAV samples with a Format saying where they come from and how loud the mixer sets
 -- them; Sb16.mixdown applies that, and adding the streams up is left to the
 -- host. DMA moves in guest time, driven by the machine's periodic tick.
 -- Recording takes what the mixer's input switches select: the CD, the FM chip
@@ -12,6 +13,7 @@
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
 
 const DEFAULT_BASE = 0x220
+const MPU_BASE = 0x330 -- data; status and commands are one up
 const DEFAULT_IRQ = 5
 const DEFAULT_DMA = 1
 const DEFAULT_DMA16 = 5
@@ -99,6 +101,9 @@ const DAC_BLOCK = 512
 const DAC_TICKS = math.ceil(0.1 / TICK_SECONDS)
 -- Direct ADC (20h) reads further apart than this do not belong together.
 const ADC_LIMIT = 0.1 / COUNT_SECONDS
+-- A MIDI cable carries 3125 bytes per second.
+const MIDI_BYTES = 3125 * TICK_SECONDS
+const MPU_ACK = 0xFE
 -- A source is recorded this much later than it plays, because it arrives in
 -- blocks (a CD sector is 13 ms), and at most INPUT_LIMIT of it waits.
 const INPUT_DELAY = 0.02
@@ -123,7 +128,14 @@ type Input = { rate: number, left: { number }, right: { number }, position: numb
 -- or nil for silence.
 export type Microphone = (frames: number, rate: number) -> buffer?
 
+-- What is plugged into the MIDI port, a synthesizer or a keyboard, byte by byte.
+export type Midi = {
+	writeByte: ((self: any, value: number) -> ())?,
+	readByte: ((self: any) -> number?)?, -- nil: nothing was played
+}
+
 export type Config = {
+	midi: Midi?,
 	fm: any?, -- an Opl3
 	microphone: Microphone?,
 	base: number?,
@@ -195,7 +207,14 @@ export type Sb16 = typeof(setmetatable(
 		lastAdc: number,
 		identification: number, -- E2h: the running value, and the calls so far
 		identifications: number,
+		midi: Midi?,
+		midiDue: number, -- bytes the cable could have brought by now
 		midiUart: boolean, -- 34h-37h: every byte is MIDI until a reset
+		midiInput: number?, -- the command (30h-37h) that has the DSP receive MIDI
+		midiClock: number, -- clock when it began, for time stamps
+		mpuUart: boolean, -- 3Fh: the MPU-401 passes bytes on
+		mpuQueue: { number }, -- bytes to read at 330h
+		irqStatusMpu: boolean, -- mixer 82h bit 2, cleared by reading 330h
 		testRegister: number,
 		aspRegs: { [number]: number }, -- the DSP's ASP register file (0Eh/0Fh)
 		lastCommand: number,
@@ -466,6 +485,12 @@ function Sb16.new(config: Config?): Sb16
 	self.mixerAddress = 0
 	self.fm = cfg.fm
 	self.microphone = cfg.microphone
+	self.midi = cfg.midi
+	self.midiDue = 0
+	self.midiClock = 0
+	self.mpuUart = false
+	self.mpuQueue = {}
+	self.irqStatusMpu = false
 	self.audible = cfg.sink ~= nil
 	self.fmFrames = 0
 	self.tickCounts = 0
@@ -494,6 +519,9 @@ end
 function Sb16.reset(self: Sb16)
 	resetMixer(self)
 	self:resetDsp()
+	self.mpuUart = false
+	self.mpuQueue = {}
+	self.irqStatusMpu = false
 end
 
 function Sb16.resetDsp(self: Sb16)
@@ -533,6 +561,7 @@ function Sb16.resetDsp(self: Sb16)
 	self.identification = IDENTIFICATION_SEED
 	self.identifications = 0
 	self.midiUart = false
+	self.midiInput = nil
 	if self.dma then
 		self.dma:request(self.dmaChannel, false)
 		if self.dma16Channel then
@@ -568,10 +597,77 @@ local function transferChannel(self: Sb16): number
 	return self.dmaChannel
 end
 
+local function sendMidi(self: Sb16, value: number)
+	const midi = self.midi
+	if midi and midi.writeByte then
+		midi:writeByte(value)
+	end
+end
+
+local function queueMpu(self: Sb16, value: number)
+	table.insert(self.mpuQueue, value)
+	self.irqStatusMpu = true
+	self.irqPending = true
+end
+
+-- The MPU-401 has only its reset and UART mode, like the one on the card.
+local function mpuCommand(self: Sb16, command: number)
+	const acknowledged = not self.mpuUart -- in UART mode not even the reset is
+	if command == 0xFF then
+		self.mpuUart = false
+		self.mpuQueue = {}
+	elseif command == 0x3F then
+		self.mpuUart = true
+	end
+	if acknowledged then
+		queueMpu(self, MPU_ACK)
+	end
+end
+
+local function mpuRead(self: Sb16): number
+	self.irqStatusMpu = false
+	return table.remove(self.mpuQueue, 1) or 0xFF
+end
+
+-- Takes what the host's MIDI device has played, at the speed of the cable.
+local function receiveMidi(self: Sb16)
+	const midi, input = self.midi, self.midiInput
+	if not midi or not midi.readByte or not (self.mpuUart or input) then
+		return
+	end
+	self.midiDue += MIDI_BYTES
+	while self.midiDue >= 1 do
+		self.midiDue -= 1
+		const value = midi:readByte()
+		if not value then
+			self.midiDue = 0
+			return
+		end
+		if self.mpuUart then
+			queueMpu(self, value)
+		end
+		if input then
+			-- Bit 1: with the time in milliseconds before it; bit 0: with an
+			-- interrupt.
+			if band(input, 2) ~= 0 then
+				const time = (self.clock - self.midiClock) * COUNT_SECONDS * 1000 // 1
+				queueByte(self, time)
+				queueByte(self, rshift(time, 8))
+				queueByte(self, rshift(time, 16))
+			end
+			queueByte(self, value)
+			if band(input, 1) ~= 0 then
+				raiseIrq(self, false)
+			end
+		end
+	end
+end
+
 local function dspWrite(self: Sb16, value: number)
 	value = band(value, 0xFF)
 	if self.midiUart then
-		return -- to the MIDI port, where nothing is connected
+		sendMidi(self, value)
+		return
 	end
 	if self.pendingNeeded > 0 then
 		self.pendingParams[#self.pendingParams + 1] = value
@@ -762,8 +858,13 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		startTransfer(self, math.max(1, self.blockSize), command ~= 0x99, false, nil, true)
 	elseif command == 0x20 then
 		queueByte(self, readAdc(self))
-	elseif command >= 0x34 and command <= 0x37 then
-		self.midiUart = true
+	elseif command >= 0x30 and command <= 0x37 then
+		-- 30h-33h only receive, and the same command again ends it.
+		self.midiUart = command >= 0x34
+		self.midiInput = if self.midiInput == command then nil else command
+		self.midiClock = self.clock
+	elseif command == 0x38 then
+		sendMidi(self, params[1])
 	elseif command == 0x45 or command == 0x47 then
 		self.autoinit = true -- goes on after all
 	elseif command == 0x80 then
@@ -931,6 +1032,7 @@ end
 
 function Sb16.tick(self: Sb16): number
 	self.clock += TICK_COUNTS
+	receiveMidi(self)
 	if self.dacTicks > 0 then
 		advanceDac(self, TICK_COUNTS)
 		self.dacCounts -= TICK_COUNTS
@@ -988,7 +1090,12 @@ local function mixerRead(self: Sb16): number
 		return bor(lshift(1, self.dmaChannel), high)
 	elseif self.mixerAddress == 0x82 then
 		-- Bit 5 marks a CT1745 (SB16) mixer.
-		return bor(0x20, if self.irqStatus8 then 0x01 else 0, if self.irqStatus16 then 0x02 else 0)
+		return bor(
+			0x20,
+			if self.irqStatus8 then 0x01 else 0,
+			if self.irqStatus16 then 0x02 else 0,
+			if self.irqStatusMpu then 0x04 else 0
+		)
 	end
 	const volume = PRO_VOLUMES[self.mixerAddress]
 	if volume then
@@ -1065,7 +1172,12 @@ function Sb16.in8(self: Sb16, port: number): number
 		syncFm(self)
 		return self.fm:in8(offset)
 	end
-	if port == self.base + 4 then
+	if port == MPU_BASE then
+		return mpuRead(self)
+	elseif port == MPU_BASE + 1 then
+		-- Bit 7 clear: a byte waits. Bit 6 clear: ready for one.
+		return if #self.mpuQueue > 0 then 0x3F else 0xBF
+	elseif port == self.base + 4 then
 		return self.mixerAddress
 	elseif port == self.base + 5 then
 		return mixerRead(self)
@@ -1110,6 +1222,7 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 			self.pendingNeeded = 0
 			self.active = false
 			self.midiUart = false
+			self.midiInput = nil
 			if self.dma then
 				self.dma:request(transferChannel(self), false)
 			end
@@ -1118,6 +1231,12 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 		end
 	elseif port == self.base + 0x0C then
 		dspWrite(self, value)
+	elseif port == MPU_BASE then
+		if self.mpuUart then
+			sendMidi(self, value)
+		end
+	elseif port == MPU_BASE + 1 then
+		mpuCommand(self, value)
 	end
 end
 

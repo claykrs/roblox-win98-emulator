@@ -858,4 +858,105 @@ T("the_sink_gets_the_volume_with_the_samples", function(expect)
 	expect(buffer.readi16(clipped, 2) == -32768, "clips low")
 end)
 
+-- A MIDI device: what it was sent, and what it is about to play.
+local function newMidi()
+	const midi = { sent = {}, played = {} }
+	function midi.writeByte(self, value)
+		table.insert(self.sent, value)
+	end
+	function midi.readByte(self)
+		return table.remove(self.played, 1)
+	end
+	return midi
+end
+
+T("mpu401_resets_and_sends_in_uart_mode", function(expect)
+	const midi = newMidi()
+	const sb = Sb16.new({ midi = midi })
+	expect(sb:in8(0x331) == 0xBF, "idle status: nothing to read, ready to write")
+	sb:out8(0x330, 0x90)
+	expect(#midi.sent == 0, "data before UART mode is dropped")
+	sb:out8(0x331, 0xFF)
+	expect(sb:takeIrq(), "the answer interrupts")
+	sb:out8(0x224, 0x82)
+	expect(sb:in8(0x225) == 0x24, "mixer 82h names the MPU-401")
+	expect(sb:in8(0x331) == 0x3F, "an answer waits")
+	expect(sb:in8(0x330) == 0xFE, "reset is acknowledged")
+	expect(sb:in8(0x225) == 0x20 and sb:in8(0x331) == 0xBF, "reading takes it")
+	sb:out8(0x331, 0x3F)
+	expect(sb:in8(0x330) == 0xFE, "UART mode is acknowledged")
+	for _, value in { 0x90, 60, 100 } do
+		sb:out8(0x330, value)
+	end
+	expect(table.concat(midi.sent, " ") == "144 60 100", "note reaches the device")
+	resetDsp(sb)
+	sb:out8(0x330, 0xF8)
+	expect(#midi.sent == 4, "a DSP reset leaves the MPU-401 alone")
+	sb:out8(0x331, 0xFF)
+	expect(sb:in8(0x331) == 0xBF, "a reset out of UART mode is not acknowledged")
+	sb:out8(0x330, 0x90)
+	expect(#midi.sent == 4, "but ends UART mode")
+	expect(Sb16.new():in8(0x330) == 0xFF, "nothing to read")
+end)
+
+T("mpu401_receives_at_the_speed_of_the_cable", function(expect)
+	const midi = newMidi()
+	const sb = Sb16.new({ midi = midi })
+	for value = 1, 100 do
+		midi.played[value] = value
+	end
+	sb:tick()
+	expect(#midi.played == 100, "nobody listens")
+	sb:out8(0x331, 0x3F)
+	sb:in8(0x330)
+	sb:takeIrq()
+	for _ = 1, 10 do
+		sb:tick() -- 8.6 ms: 26 bytes
+	end
+	expect(#midi.played == 74, "3125 bytes per second")
+	expect(sb:takeIrq(), "MIDI input interrupts")
+	expect(sb:in8(0x330) == 1 and sb:in8(0x330) == 2, "bytes in order")
+	const old = Sb16.new({ midi = midi })
+	old:out8(0x331, 0x3F)
+	old:reset()
+	old:out8(0x330, 0x90)
+	expect(#midi.sent == 0 and old:in8(0x331) == 0xBF, "a bus reset ends UART mode")
+end)
+
+T("dsp_midi_commands_reach_the_port", function(expect)
+	const midi = newMidi()
+	const sb = Sb16.new({ midi = midi })
+	resetDsp(sb)
+	sb:in8(0x22A)
+	writeCommand(sb, 0x38, { 0xC0 })
+	writeCommand(sb, 0x38, { 5 })
+	expect(table.concat(midi.sent, " ") == "192 5", "38h sends one byte")
+	writeCommand(sb, 0x31)
+	midi.played = { 0x90 }
+	sb:tick()
+	expect(sb:takeIrq() and sb:in8(0x22E) == 0x80, "31h receives with an interrupt")
+	expect(sb:in8(0x22A) == 0x90, "the byte")
+	writeCommand(sb, 0x31)
+	midi.played = { 0x91 }
+	sb:tick()
+	expect(#midi.played == 1, "31h again ends it")
+	writeCommand(sb, 0x36)
+	midi.played = {}
+	for _ = 1, 400 do
+		sb:tick()
+	end
+	midi.played = { 0x92 }
+	sb:tick()
+	-- 401 ticks of 1024 counts are 344.1 ms.
+	expect(sb:in8(0x22A) == 344 - 256 and sb:in8(0x22A) == 1, "36h puts the time before it")
+	expect(sb:in8(0x22A) == 0 and sb:in8(0x22A) == 0x92, "time stamp and byte")
+	expect(not sb:takeIrq(), "36h is polled")
+	writeCommand(sb, 0x38)
+	expect(midi.sent[3] == 0x38, "UART mode sends commands as MIDI")
+	resetDsp(sb)
+	sb:in8(0x22A)
+	writeCommand(sb, 0xE1)
+	expect(sb:in8(0x22A) == 4, "until a DSP reset")
+end)
+
 return TESTS

@@ -20,6 +20,7 @@
 -- Sound at another rate than the source's first goes to its own file, such as PATH.dsp-8000.wav.
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
+-- --midi PATH: write what the guest sent to the MIDI port (MPU-401, 330h) to a standard MIDI file.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
@@ -81,6 +82,8 @@ end
 local audioBytes = 0
 -- --wav: the samples per source, with the sample rate of its first block.
 local wavParts: { [string]: { any } } = {}
+-- --midi: what the guest sent out of the Sound Blaster's MIDI port, as { PIT count, byte }.
+local midiOut: { { number } } = {}
 -- Bytes the guest sent out of COM1 and LPT1 since the run started.
 local com1Out: { string } = {}
 local lptOut: { string } = {}
@@ -123,6 +126,53 @@ local function readCd(path: string): any
 	end)
 end
 
+-- What was sent as a standard MIDI file, 960 ticks per second.
+local function midiFile(bytes: { { number } }): string
+	const lengths = { [0x8] = 2, [0x9] = 2, [0xA] = 2, [0xB] = 2, [0xC] = 1, [0xD] = 1, [0xE] = 2 }
+	local track: { string } = {}
+	local message: { number } = {}
+	local last: number? = nil
+	local function varLength(value: number): string
+		local out = string.char(value % 128)
+		while value >= 128 do
+			value //= 128
+			out = string.char(128 + value % 128) .. out
+		end
+		return out
+	end
+	local function event(count: number, data: string)
+		local now = count * 960 // 1193182
+		table.insert(track, varLength(now - (last or now)) .. data)
+		last = now
+	end
+	for _, entry in bytes do
+		local count, value = entry[1], entry[2]
+		if value >= 0xF8 then
+			continue -- clock and active sensing have no place in a file
+		elseif value >= 0x80 and value ~= 0xF7 then
+			message = { value }
+			continue
+		end
+		if #message == 0 then
+			continue
+		end
+		table.insert(message, value)
+		if message[1] == 0xF0 then
+			if value == 0xF7 then
+				local rest = string.char(table.unpack(message, 2))
+				event(count, "\240" .. varLength(#rest) .. rest)
+				message = {}
+			end
+		elseif #message - 1 == lengths[message[1] // 16] then
+			event(count, string.char(table.unpack(message)))
+			message = { message[1] } -- running status
+		end
+	end
+	table.insert(track, "\0\255\47\0")
+	local data = table.concat(track)
+	return "MThd" .. string.pack(">I4I2I2I2", 6, 0, 1, 480) .. "MTrk" .. string.pack(">s4", data)
+end
+
 -- --mic: the host side of the microphone jack.
 local microphone: Sb16.Microphone? = nil
 if opts.mic then
@@ -146,7 +196,8 @@ local function build()
 	local bootImage = if fs.isFile(opts.boot)
 		then buffer.fromstring(fs.readFile(opts.boot))
 		else nil
-	local m = Machine.new({
+	local m: any
+	m = Machine.new({
 		Memory = Memory,
 		Cpu = Cpu,
 		Vga = Vga,
@@ -200,6 +251,11 @@ local function build()
 			end
 		end,
 		microphone = microphone,
+		midi = {
+			writeByte = function(_, value: number)
+				table.insert(midiOut, { m.sb16.clock + m.sb16.tickCounts, value })
+			end,
+		},
 		serial = {
 			writeByte = function(_, value: number)
 				table.insert(com1Out, string.char(value))
@@ -2526,6 +2582,10 @@ if opts.endText then
 	print(m:outputText())
 end
 const com1Text, lptText = table.concat(com1Out), table.concat(lptOut)
+if opts.midi then
+	fs.writeFile(tostring(opts.midi), midiFile(midiOut))
+	print(("MIDI: %d bytes"):format(#midiOut))
+end
 if opts.com1Log then
 	fs.writeFile(tostring(opts.com1Log), com1Text)
 end
