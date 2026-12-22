@@ -288,11 +288,14 @@ function Fast.new(
 		if lk ~= 0 then
 			syncFlags()
 		end
+		cpu.tsc += n - 1 - retired -- now: a triple fault starts it again at 0
+		retired = n - 1
 		cpu.ip = ip
 		cpu.opIP = ip
 		cpu.opCS = cpu.cs
 		cpu.opSP = r32(R, SP_OFF)
-		cpu.opActive = false
+		cpu.opFlags = cpu.flags
+		cpu.opActive = true -- a fault while a fault is delivered rewinds to here
 		cpu.aborting = false
 	end
 
@@ -2029,6 +2032,8 @@ function Fast.new(
 	end
 
 	-- Remember what segment register `at` holds, if the descriptor still says so.
+	-- Only a look: a descriptor whose page the CPU has not walked to stays
+	-- unread, or that page would get an Accessed bit the guest did not cause.
 	local function keep(at: number)
 		const name = SEG_NAMES[at / 24 + 1]
 		const selector = cpu[name]
@@ -2039,8 +2044,21 @@ function Fast.new(
 			or cpu.segGen ~= seenSeg
 			or band(cpu.cr0, 1) == 0
 			or band(cpu.flags, 0x20000) ~= 0
-			or known(loads, selector)
 		then
+			return
+		end
+		const addr = band(
+			(if band(selector, 4) ~= 0 then cpu.ldtrBase else cpu.gdtr.base)
+				+ band(selector, 0xFFF8),
+			M32
+		)
+		if band(cpu.cr0, 0x80000000) ~= 0 then
+			const entry = if cpu.tlb then cpu.tlb[rshift(addr, 12)] else nil
+			if entry == nil or entry == 0 or rshift(entry, 25) ~= cpu.tlbEpoch then
+				return
+			end
+		end
+		if known(loads, selector) then
 			return
 		end
 		const access, flags = cpu.segAccess[name], cpu.segFlags[name]
@@ -2051,8 +2069,6 @@ function Fast.new(
 		then
 			return
 		end
-		const addr = (if band(selector, 4) ~= 0 then cpu.ldtrBase else cpu.gdtr.base)
-			+ band(selector, 0xFFF8)
 		const phys = ring0(addr, false)
 		if phys < 0 or band(addr, 0xFFF) > 0xFF8 then
 			return
@@ -2210,6 +2226,17 @@ function Fast.new(
 			end
 		end
 	end
+	-- A far pointer that leaves its segment faults before any of it is read.
+	local function checkPointer(seg: number, off: number, wide: boolean)
+		const size = if wide then 6 else 4
+		if off + size - 1 > rf64(S, seg + 16) or off < rf64(S, seg + 8) then
+			settle()
+			cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
+			if cpu.segGen ~= seenSeg then
+				loadSegs()
+			end
+		end
+	end
 	local function farPointer(at: number): Builder
 		return function(start: number): Op?
 			modrm()
@@ -2222,6 +2249,7 @@ function Fast.new(
 			const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
 			return function()
 				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				checkPointer(sg, off, wide)
 				const v = if wide then rd32(sg, off) else rd16(sg, off)
 				-- The register is written last, so a bad selector can restart.
 				if setSeg(at, rd16(sg, off + (if wide then 4 else 2))) then
@@ -2971,10 +2999,6 @@ function Fast.new(
 				end
 				v = if width == 32 then rd32(sg, off) else rd16(sg, off)
 			end
-			if lk ~= 0 then
-				syncFlags()
-			end
-			cpu.flags = band(cpu.flags, 0xFFFFFFFE) + band(rshift(v, index), 1)
 			if kind ~= 0 then
 				const bitMask = lshift(1, index)
 				const new = if kind == 1
@@ -2993,14 +3017,18 @@ function Fast.new(
 					wr16(sg, off, new)
 				end
 			end
+			-- Last, so a store that faults restarts with the old flags.
+			if lk ~= 0 then
+				syncFlags()
+			end
+			cpu.flags = band(cpu.flags, 0xFFFFFFFE) + band(rshift(v, index), 1)
 			ip += len
 		end
 	end
 	B0F[0xA3], B0F[0xAB], B0F[0xB3], B0F[0xBB], B0F[0xBA] =
 		bitTest, bitTest, bitTest, bitTest, bitTest
 
-	-- SHLD/SHRD. CF and OF are set before the store and SF/ZF/PF after it, as
-	-- in the interpreter.
+	-- SHLD/SHRD. The flags follow the store, which may fault and restart.
 	local function doubleShift(start: number, op: number): Op?
 		modrm()
 		const imm = if band(op, 1) == 0 then next8() else -1
@@ -3045,9 +3073,6 @@ function Fast.new(
 				res = band(bor(rshift(v, by), lshift(other, width - by)), mask)
 				cf = band(rshift(v, by - 1), 1)
 			end
-			cpu.flags = band(cpu.flags, 0xFFFFF7FE)
-				+ cf
-				+ (if band(bxor(v, res), sign) ~= 0 then 0x800 else 0)
 			if isReg then
 				if width == 32 then
 					w32(R, reg, res)
@@ -3059,7 +3084,10 @@ function Fast.new(
 			else
 				wr16(sg, off, res)
 			end
-			local f = band(cpu.flags, 0xFFFFFF3B)
+			local f = band(cpu.flags, 0xFFFFF73A) + cf
+			if band(bxor(v, res), sign) ~= 0 then
+				f += 0x800
+			end
 			if res == 0 then
 				f += 64
 			elseif res >= sign then
@@ -3228,6 +3256,7 @@ function Fast.new(
 		if (kind == 3 or kind == 5) and not isReg then
 			return function()
 				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				checkPointer(sg, off, wide)
 				const target = if wide then rd32(sg, off) else rd16(sg, off)
 				const selector = rd16(sg, off + (if wide then 4 else 2))
 				farTransfer(selector, target, kind == 3, wide, len)
@@ -4148,10 +4177,16 @@ function Fast.new(
 		return function()
 			const down = band(cpu.flags, 0x400) ~= 0
 			const step = if down then -sz else sz
+			if compares and lk ~= 0 then
+				syncFlags()
+			end
 			while true do
 				const cx = if wide then r32(R, 4) else r16(R, 4)
 				if cx == 0 then
 					break
+				end
+				if compares then
+					lk = 0 -- a fault finds the flags the instruction started with
 				end
 				if not (bulky and not down and bulk(kind, sz, sg, wide)) then
 					element(kind, sz, sg, wide, step)

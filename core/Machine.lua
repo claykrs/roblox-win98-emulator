@@ -1335,6 +1335,7 @@ function Machine.deliverInterrupt(self: Machine): boolean
 	self.pic:acknowledge()
 	self.cpu.halted = false
 	self.irqCount += 1
+	self.cpu.opActive = false -- between instructions: nothing to rewind
 	self.cpu:interrupt(vector, nil, false)
 	return true
 end

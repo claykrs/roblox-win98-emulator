@@ -4412,8 +4412,8 @@ H[0xFF] = function(cpu: any)
 		cpu.ip = target
 	elseif reg == 5 then
 		const addr = C_linear(cpu, e.seg :: string, e.off :: number, width + 2)
-		const cs = C_read16(cpu, addr + width)
 		const ip = if width == 4 then C_read32(cpu, addr) else C_read16(cpu, addr)
+		const cs = C_read16(cpu, addr + width)
 		cpu:farCall(cs, ip, false)
 	elseif reg == 6 then
 		if width == 4 then

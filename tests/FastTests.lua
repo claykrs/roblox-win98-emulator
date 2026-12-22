@@ -16,6 +16,7 @@ local Ide = require("../core/Ide")
 
 local CODE, SIZE = 0x10000, 0x400
 local RAM = 0x200000
+local PAGED_CODE = CODE + 0xE00 -- runs into the next page
 
 -- Opcodes worth drawing: everything Fast decodes plus a few it hands over.
 local PLAIN, ESCAPED = {}, {}
@@ -78,6 +79,14 @@ add(PLAIN_FPU, 0x88, 0x8B)
 add(PLAIN_FPU, 0xB8, 0xBF)
 table.insert(ESCAPED_FPU, 0xC7)
 
+local function hex(text)
+	local out = {}
+	for byte in text:gmatch("%x%x") do
+		out[#out + 1] = tonumber(byte, 16)
+	end
+	return out
+end
+
 local function build(slow, deps, hdd)
 	local m = Machine.new(deps or { Memory = Memory, Cpu = Cpu }, {
 		memorySize = RAM,
@@ -103,6 +112,14 @@ local function dump(m)
 			c.cs,
 			c.ss,
 			tostring(c.halted)
+		),
+		("ds=%04X es=%04X fs=%04X gs=%04X cr2=%08X faults=%d"):format(
+			c.ds,
+			c.es,
+			c.fs,
+			c.gs,
+			c.cr[2] or 0,
+			c.pageFaults
 		),
 	}
 	for i = 0, 7 do
@@ -170,12 +187,89 @@ local function explain(fast, slow, before, reseed): string
 	return "only differs in longer runs"
 end
 
+-- Map the page in CR2 to itself, writable, and restart the instruction.
+local HANDLER = "50 53 0F20D3 C1EB0C 81FBFF010000 771B 89D8 C1E00C 0C07 3689049D00300000"
+	.. "0F20D8 0F22D8 5B 58 83C404 CF F4"
+-- Every other fault goes on one byte further, which keeps the stream alive.
+local SKIP, SKIP_CODE = "FF0424 CF", "83C404 FF0424 CF"
+-- The LDT of a 16-bit Windows program: code, data, stack, a short segment, one
+-- that is not present and one that is read-only and not accessed yet.
+local LDT = {
+	{ 0x0000FFFF, 0x0000FB01 },
+	{ 0x0000FFFF, 0x0000F302 },
+	{ 0x0000FFFF, 0x0000F303 },
+	{ 0x80002FFE, 0x0000F302 },
+	{ 0x0000FFFF, 0x00007302 },
+	{ 0x0000FFFF, 0x0000F002 },
+}
+local WIN16_SELECTORS = { 0x07, 0x0F, 0x17, 0x1F, 0x27, 0x2F, 0x1B, 0x23, 0 }
+-- Paging for a seeded machine. `mode` is "ring 0", "ring 3", "win16" or "v86" and `pages`
+-- gives the page table entries that are not a plain identity mapping.
+local function pageIn(m, mode, pages)
+	local mem, cpu = m.mem, m.cpu
+	mem.a20 = true
+	mem:write32(0x818, 0x0000007F) -- ring 3 code and data, 512 KiB each
+	mem:write32(0x81C, 0x00C0FB00)
+	mem:write32(0x820, 0x0000007F)
+	mem:write32(0x824, 0x00C0F300)
+	cpu.gdtr = { base = 0x800, limit = 0x27 }
+	cpu.tr, cpu.trBase, cpu.trLimit, cpu.tr32 = 0x28, 0x1800, 0x67, true
+	mem:write32(0x1804, 0x70000)
+	mem:write32(0x1808, 0x10)
+	for n = 0, 31 do
+		local coded = n == 8 or (n >= 10 and n <= 13) or n == 17
+		mem:write16(0x1000 + n * 8, if n == 14 then 0x620 elseif coded then 0x680 else 0x690)
+	end
+	for at, text in { [0x620] = HANDLER, [0x680] = SKIP_CODE, [0x690] = SKIP } do
+		for i, byte in hex(text) do
+			mem:write8(at + i - 1, byte)
+		end
+	end
+	mem:write32(0x2000, 0x3007)
+	for page = 0, 1023 do
+		-- The tables, the handlers and their stack belong to ring 0.
+		local own = page < 8 or page == 0x6F
+		mem:write32(0x3000 + page * 4, pages[page] or page * 4096 + (if own then 3 else 7))
+	end
+	cpu.ip = PAGED_CODE
+	if mode == "ring 3" then
+		cpu:loadSeg("cs", 0x1B)
+		for _, name in { "ds", "es", "ss", "fs", "gs" } do
+			cpu:loadSeg(name, 0x23)
+		end
+	elseif mode == "win16" then
+		cpu.ldtr, cpu.ldtrBase, cpu.ldtrLimit = 0x30, 0x900, #LDT * 8 - 1
+		for i, descriptor in LDT do
+			mem:write32(0x900 + i * 8 - 8, descriptor[1])
+			mem:write32(0x900 + i * 8 - 4, descriptor[2])
+		end
+		cpu:loadSeg("cs", 0x07)
+		cpu:loadSeg("ds", 0x0F)
+		cpu:loadSeg("ss", 0x17)
+		cpu:loadSeg("es", 0x1F)
+		cpu:loadSeg("fs", 0x23)
+		cpu:loadSeg("gs", 0)
+		cpu.ip = PAGED_CODE - CODE
+	elseif mode == "v86" then
+		cpu.flags = bit32.bor(cpu.flags, 0x20000)
+		cpu:loadSeg("cs", CODE / 16)
+		cpu:loadSeg("ss", 0x3000)
+		for i, name in { "ds", "es", "fs", "gs" } do
+			cpu:loadSeg(name, 0x1800 + i * 0x800)
+		end
+		cpu.ip = PAGED_CODE - CODE
+	end
+	cpu.cr3 = 0x2000
+	cpu.cr0 = 0x80000011
+	cpu:flushTlb()
+end
+
 -- Every vector leads to a HLT: an IVT in real mode, 32-bit gates and flat
 -- segments in protected mode.
-local function seed(m, code, regs, protected, flags)
+local function seed(m, code, regs, protected, flags, paging)
 	local mem, cpu = m.mem, m.cpu
 	cpu:reset()
-	mem:copyFrom(CODE, code)
+	mem:copyFrom(if paging then PAGED_CODE else CODE, code)
 	mem:write8(0x600, 0xF4)
 	if protected then
 		mem:write32(0x808, 0x0000FFFF)
@@ -209,7 +303,9 @@ local function seed(m, code, regs, protected, flags)
 	cpu.halted = false
 end
 
-local function fuzz(protected, rounds, seedValue, float)
+-- `mode` adds paging, with data pages that are absent, read-only, ring 0's,
+-- swapped with their neighbour or already accessed, and runs the stream there.
+local function fuzz(protected, rounds, seedValue, float, mode)
 	return function(expect)
 		local state = seedValue
 		local function draw(n)
@@ -246,13 +342,47 @@ local function fuzz(protected, rounds, seedValue, float)
 				regs[i] = if kind == 0
 					then draw(65536) * 65536 + draw(65536)
 					elseif kind == 1 then draw(256)
+					elseif mode then 0x20000 + draw(9) * 4096 + 4090 + draw(8) -- near page ends
 					else 0x20000 + draw(0x8000)
 			end
+			if mode == "win16" then
+				for _ = 1, 3 do
+					regs[1 + draw(8)] = WIN16_SELECTORS[1 + draw(#WIN16_SELECTORS)]
+				end
+			end
 			regs[2] = draw(64) -- short REP counts
-			regs[5] = if protected then 0x70000 else 0x8000
+			regs[5] = if mode == "ring 3"
+				then 0x60006
+				elseif mode == "win16" then 0x8006
+				elseif protected then 0x70000
+				else 0x8000
 			local flags = 2 + draw(2) + draw(2) * 0x10 + draw(2) * 0x40 + draw(4) // 3 * 0x400
+			local pages = {}
+			if mode then
+				if mode ~= "ring 0" and draw(2) == 0 then
+					flags += 0x3000 -- IOPL 3
+				end
+				local function vary(first, last)
+					for page = first, last do
+						local kind = draw(8)
+						pages[page] = if kind == 0
+							then 0
+							elseif kind == 1 then page * 4096 + 5
+							elseif kind == 2 then bit32.bxor(page, 1) * 4096 + 7
+							elseif kind == 3 then page * 4096 + 0x67
+							elseif kind == 4 then page * 4096 + 3
+							else nil
+					end
+				end
+				vary(0x11, 0x11)
+				vary(0x20, 0x39)
+				vary(0x5E, 0x61)
+			end
 			local function reseed(m)
-				seed(m, code, regs, protected, flags)
+				seed(m, code, regs, protected, flags, mode ~= nil)
+				if mode then
+					pageIn(m, mode, pages)
+				end
 			end
 			buffer.copy(before, 0, slow.mem.buf)
 			reseed(fast)
@@ -293,13 +423,6 @@ end
 -- chunks of every length up to 7 and must agree after each chunk (registers,
 -- flags, segments, TSC, memory). `slowMax` bounds the instructions the cache
 -- left to the interpreter, so a path that silently fell back fails too.
-local function hex(text)
-	local out = {}
-	for byte in text:gmatch("%x%x") do
-		out[#out + 1] = tonumber(byte, 16)
-	end
-	return out
-end
 local function program(spec)
 	return function(expect)
 		local deps = {
@@ -427,6 +550,26 @@ local function paged(m, pages)
 	m.mem.a20 = true
 	m.cpu.cr3 = 0x60000
 	m.cpu.cr0 = 0x80000011
+end
+
+-- One instruction faults on page 22h (read-only, also for ring 0) or 23h (absent).
+-- `flags` is what the handler finds in its frame, `cr2` the address.
+local function faulting(code, flags, cr2)
+	return program({
+		protected = true,
+		code = { [0] = code },
+		setup = function(m)
+			paged(m, { [0x22] = 0x22005, [0x23] = 0 })
+			m.cpu.cr0 = 0x80010011
+		end,
+		check = function(expect, m)
+			local frame = buffer.readu32(m.cpu.regs, 16)
+			local found = m.mem:read32(frame + 12)
+			expect(found == flags, ("flags %X in the frame"):format(found))
+			expect(m.cpu.cr[2] == cr2, ("CR2 is %X"):format(m.cpu.cr[2]))
+		end,
+		slowMax = 2,
+	})
 end
 
 -- ESP0 = 60000h for interrupts out of ring 3 and V86 mode.
@@ -709,6 +852,13 @@ return {
 	},
 	{ name = "random 16-bit real mode", run = fuzz(false, 150, 20261) },
 	{ name = "random 32-bit protected mode", run = fuzz(true, 150, 777) },
+	{ name = "random paged ring 0 code", run = fuzz(true, 150, 5501, false, "ring 0") },
+	{ name = "random paged ring 3 code", run = fuzz(true, 150, 5502, false, "ring 3") },
+	{ name = "random paged 16-bit ring 3 code", run = fuzz(true, 150, 5505, false, "win16") },
+	{ name = "random paged V86 code", run = fuzz(true, 150, 5503, false, "v86") },
+	{ name = "random x87 and MMX, paged ring 3", run = fuzz(true, 150, 5504, true, "ring 3") },
+	-- Round 57 has a page fault whose own delivery faults on the stack.
+	{ name = "random x87 and MMX, paged V86", run = fuzz(true, 60, 5, true, "v86") },
 	{ name = "random x87 and MMX, real mode", run = fuzz(false, 150, 4051, true) },
 	{ name = "random x87 and MMX, protected mode", run = fuzz(true, 150, 8087, true) },
 	{
@@ -855,6 +1005,68 @@ return {
 				expect(m.irqCount == 1, "the OUT that unmasked the timer let it in")
 			end,
 			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: a BTC whose store faults keeps its flags",
+		run = faulting("F9 0F BA 3D 10200200 00", 0x03, 0x22010),
+	},
+	{
+		name = "cache: a SHLD whose store faults keeps its flags",
+		run = faulting("F9 0F A4 05 10200200 04", 0x03, 0x22010),
+	},
+	{
+		name = "cache: a REPNE SCASB that faults keeps the flags it started with",
+		run = faulting("BF FC2F0200 B9 10000000 F9 F2 AE", 0x03, 0x23000),
+	},
+	{
+		name = "cache: a far JMP reads the offset of its pointer first",
+		run = faulting("FF 2D FE2F0200", 0x02, 0x23000),
+	},
+	{
+		-- The page must not even get its Accessed bit.
+		name = "cache: a far pointer past the segment limit is not read",
+		run = program({
+			protected = true,
+			code = { [0] = "90 C4 05 FCFF0700" }, -- les eax,[7FFFCh]
+			setup = function(m)
+				paged(m, {})
+			end,
+			check = function(expect, m)
+				expect(m.mem:read32(0x61000 + 0x7F * 4) == 0x7F007, "page 7Fh not accessed")
+			end,
+			slowMax = 2,
+		}),
+	},
+	{
+		name = "cache: a triple fault starts the time-stamp counter again at 0",
+		run = program({
+			protected = true,
+			-- lidt [20000h] with one gate; NOPs; a read past the segment limit
+			code = { [0] = "0F 01 1D 00000200 90 90 90 90 90 90 90 90 A1 00000900" },
+			setup = function(m)
+				m.mem:write16(0x20000, 7)
+				m.mem:write8(0xFFFF0, 0xF4) -- where a reset CPU starts
+			end,
+			check = function(expect, m)
+				expect(m.cpu.tripleFaults == 1, "one triple fault")
+			end,
+			slowMax = 3,
+		}),
+	},
+	{
+		name = "cache: IRETD to V86 code does not touch the page of the GDT",
+		run = program({
+			protected = true,
+			code = { [0] = "90 CF" }, -- the HLT at 80h is a #GP in V86 mode
+			setup = function(m)
+				paged(m, {})
+				ringStack(m)
+				for i, value in { 0x80, CODE / 16, 0x23002, 0x8000, 0x3000, 0x4000, 0x4000, 0, 0 } do
+					m.mem:write32(0x70000 + i * 4 - 4, value)
+				end
+			end,
+			slowMax = 3, -- both HLTs and the #GP
 		}),
 	},
 	{

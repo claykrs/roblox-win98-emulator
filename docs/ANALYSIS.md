@@ -11,7 +11,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 - The same core under Lune (headless) and in Roblox Studio (Edit and Play), with
   the disk streamed from 127.0.0.1.
 - Snapshots: the whole machine saved as a delta, so any boot stage can be replayed.
-- 4000+ assertions; formatter, linter and strict type check pass locally and in CI.
+- 8000+ assertions; formatter, linter and strict type check pass locally and in CI.
 
 ## Speed
 
@@ -70,9 +70,10 @@ The hot spots, largest first, and what replaced them:
     interpreter: floating point 3 to 5 times as fast.
 
 Every cache path is checked against the interpreter: `tests/FastTests.lua`
-runs small programs both ways at every chunk size, and `tools/lockstep.lua`
+runs small programs both ways at every chunk size and random ones in real mode,
+rings 0 and 3 and V86 mode with page faults that restart, and `tools/lockstep.lua`
 runs a Windows checkpoint on both and compares registers every chunk and all of
-RAM periodically (identical over 15M steps on four checkpoints after the latest change, and over
+RAM periodically (identical over 4M steps on six checkpoints after the latest change, and over
 320M+ steps from power-on when the cache was written).
 
 ## Unfinished at the start, now done
