@@ -154,4 +154,93 @@ T("pnp_bios_header_hidden_only_when_aligned_and_well_formed", function(expect)
 	expect(buffer.readstring(buf, 0x83, 4) == "$PnP", "unaligned bytes untouched")
 end)
 
+local function hexBytes(text)
+	return (
+		string.gsub(string.gsub(text, "%s", ""), "%x%x", function(byte)
+			return string.char(tonumber(byte, 16))
+		end)
+	)
+end
+
+-- An image laid out like SeaBIOS's VGA BIOS: two INT 10h entries, the code that
+-- installs them, the table of standard modes and zeros at the end.
+local VGA_ENTRY = 0x100
+local VGA_MODES = 0x200
+local function vgaBiosImage()
+	const rom = buffer.create(2048)
+	buffer.writestring(rom, 0, hexBytes("55 AA 04 F4"))
+	for index = 0, 1 do
+		const install = 0x40 + index * 0x40
+		buffer.writestring(
+			rom,
+			install,
+			hexBytes("66 B8 00 00 00 00 66 0F B7 C0 66 09 D0 66 31 D2 8E C2 26 66 A3 40 00 F4")
+		)
+		buffer.writeu16(rom, install + 2, VGA_ENTRY + index * 16)
+		buffer.writestring(rom, VGA_ENTRY + index * 16, hexBytes("F4")) -- HLT
+	end
+	for index, mode in { 0, 1, 2, 3, 0x12, 0x13, 0x6A } do
+		const at = VGA_MODES + (index - 1) * 44
+		buffer.writeu16(rom, at, mode)
+		buffer.writestring(rom, at + 4, hexBytes("28 00 19 00 04"))
+	end
+	return rom
+end
+
+-- Windows 98 keeps 40:49 per DOS box, but not the VGA BIOS's own mode bytes.
+T("vga_bios_takes_its_mode_from_the_standard_byte", function(expect)
+	const image = vgaBiosImage()
+	const rom = Machine.syncVgaMode(image)
+	expect(rom ~= image, "the image was not recognized")
+	local sum = 0
+	for offset = 0, buffer.len(rom) - 1 do
+		sum += buffer.readu8(rom, offset)
+	end
+	expect(sum % 256 == 0, "option ROM checksum")
+
+	-- { 40:49, 40:BA before, 40:BA after, table entry (nil: 40:BC is kept) }
+	const cases = {
+		{ 0x03, 0x8065, 0x03, 3 },
+		{ 0x13, 0x0003, 0x13, 5 },
+		{ 0x00, 0x4112, 0x00, 0 },
+		{ 0x03, 0x8003, 0x8003, nil }, -- set without clearing the memory
+		{ 0x65, 0x0003, 0x0003, nil }, -- not a standard mode
+		{ 0x05, 0x0003, 0x0003, nil }, -- not in this table
+	}
+	for index = 0, 1 do
+		const m = Machine.new(
+			{ Memory = Memory, Cpu = Cpu },
+			{ memorySize = 1024 * 1024, vgaRom = image }
+		)
+		const cpu = m.cpu
+		const entry = m.mem:read16(0xC0000 + 0x42 + index * 0x40)
+		for _, case in cases do
+			const name = ("entry %d, 40:49=%02X, 40:BA=%04X: "):format(index, case[1], case[2])
+			m.mem:write8(0x449, case[1])
+			m.mem:write16(0x4BA, case[2])
+			m.mem:write16(0x4BC, 0xBEEF)
+			cpu:loadSeg("cs", 0xC000)
+			cpu:loadSeg("ss", 0x1000)
+			cpu:loadSeg("ds", 0x2345)
+			cpu.sp = 0x800
+			cpu.ax, cpu.si, cpu.flags = 0x0E41, 0x1234, 0x0203
+			cpu.ip = entry
+			cpu.halted = false
+			m:run(200)
+			expect(cpu.halted and cpu.ip == VGA_ENTRY + index * 16 + 1, name .. "the BIOS's entry")
+			expect(
+				cpu.ax == 0x0E41 and cpu.si == 0x1234 and cpu.sp == 0x800 and cpu.ds == 0x2345,
+				name .. "registers"
+			)
+			expect(bit32.band(cpu.flags, 0x201) == 0x201, name .. "flags")
+			expect(m.mem:read16(0x4BA) == case[3], name .. "mode")
+			const offset = if case[4] then VGA_MODES + case[4] * 44 + 2 else 0xBEEF
+			expect(m.mem:read16(0x4BC) == offset, name .. "table entry")
+		end
+	end
+
+	buffer.writeu8(image, 2040, 1) -- no room for the code
+	expect(Machine.syncVgaMode(image) == image, "an image without padding was changed")
+end)
+
 return TESTS

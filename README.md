@@ -90,6 +90,10 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 - **No disk in CMOS 0x12.** Windows' protected-mode IDE driver only claims a
   legacy-controller disk that CMOS lists, so it refused the disk and blocked
   the BIOS path to it.
+- **DOS boxes painted on the desktop.** SeaBIOS's VGA BIOS keeps the video mode
+  in bytes that Windows shares between all DOS boxes, so after Alt+Enter it drew
+  their text into the desktop's frame buffer. RVPC resyncs it from the standard
+  mode byte before every `INT 10h`.
 - **MOV SS / POP SS interrupt shadow**, **CMPSW/SCASW flag width**, and a
   dozen more in the [engineering log](docs/ENGINEERING-LOG.md).
 

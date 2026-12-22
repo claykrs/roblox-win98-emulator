@@ -498,6 +498,79 @@ function Machine.hidePnpHeader(buf: buffer, start: number, length: number): numb
 	return hidden
 end
 
+-- SeaBIOS's VGA BIOS keeps the current mode in bytes of its own, 40:BA (mode)
+-- and 40:BC (offset of its mode table entry). Windows 9x gives each DOS box its
+-- own copy of the standard mode byte 40:49 but knows nothing of those two, so
+-- once the desktop has set its mode, text output of a DOS box in a window goes
+-- to the desktop's frame buffer. This code runs before INT 10h and sets both
+-- from 40:49 when that holds a standard mode:
+--
+--	entry1: call sync / jmp <INT 10h entry>		entry2: the same for the second one
+--	sync:	if [40:49] <= 13h and [40:BA] & 3FFFh ~= [40:49] then
+--			find the entry of mode [40:49] in the table (44 bytes per entry)
+--			[40:BA] = mode, [40:BC] = entry + 2
+local function hex(text: string): string
+	return (
+		string.gsub(string.gsub(text, "%s", ""), "%x%x", function(byte)
+			return string.char(tonumber(byte, 16) :: number)
+		end)
+	)
+end
+const VGA_MODE_SYNC = hex([[
+	E8 09 00  E9 00 00  E8 03 00  E9 00 00
+	9C 1E 50 56  B8 40 00  8E D8  A0 49 00  30 E4  3C 13  77 28  8B 36 BA 00
+	81 E6 FF 3F  39 F0  74 1C  BE 00 00  2E 3B 04  74 0B  83 C6 2C
+	81 FE 00 00  72 F2  EB 09  A3 BA 00  46 46  89 36 BC 00
+	5E 58 1F 9D C3
+]])
+const VGA_MODE_ENTRY = 44
+-- The start of mode 0's table entry: the mode, then text, 40 by 25, 4 bpp.
+const VGA_MODE_TABLE = hex("00 00 00 00 28 00 19 00 04")
+-- The BIOS puts "mov eax, entry" in front of this, which stores it at 0:40.
+const VGA_SET_INT10 = hex("00 00 66 0F B7 C0 66 09 D0 66 31 D2 8E C2 26 66 A3 40 00")
+
+-- A copy of a SeaBIOS VGA BIOS image with the code above in its padding, or the
+-- image itself when it is not laid out as expected.
+function Machine.syncVgaMode(image: buffer): buffer
+	const rom = buffer.tostring(image)
+	const size = #VGA_MODE_SYNC + 1 -- and a byte that corrects the checksum
+	const at = #rom - size
+	const mode0 = string.find(rom, VGA_MODE_TABLE, 1, true)
+	const store1 = string.find(rom, VGA_SET_INT10, 1, true)
+	const store2 = if store1 then string.find(rom, VGA_SET_INT10, store1 + 1, true) else nil
+	if
+		not mode0
+		or not store1
+		or not store2
+		or string.sub(rom, at + 1) ~= string.rep("\0", size)
+	then
+		return image
+	end
+	const out = buffer.create(#rom)
+	buffer.copy(out, 0, image)
+	buffer.writestring(out, at, VGA_MODE_SYNC)
+	const modes = mode0 - 1
+	local modesEnd = modes
+	while modesEnd + 2 <= at and buffer.readu16(image, modesEnd) <= 0x13 do
+		modesEnd += VGA_MODE_ENTRY
+	end
+	buffer.writeu16(out, at + 0x2B, modes)
+	buffer.writeu16(out, at + 0x37, modesEnd)
+	for index, store in { store1, store2 } do
+		const entry = at + (index - 1) * 6
+		const operand = store - 3 -- the low word of that mov's constant
+		const target = buffer.readu16(image, operand)
+		buffer.writeu16(out, entry + 4, band(target - (entry + 6), 0xFFFF))
+		buffer.writeu16(out, operand, entry)
+	end
+	local sum = 0
+	for offset = 0, #rom - 1 do
+		sum += buffer.readu8(out, offset)
+	end
+	buffer.writeu8(out, #rom - 1, -sum % 256)
+	return out
+end
+
 function Machine.new(deps: Deps, config: Config?): Machine
 	const cfg: Config = config or {}
 	local self = setmetatable({}, Machine) :: any
@@ -512,8 +585,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		end
 		self.mem:loadRom(rom)
 	end
-	if cfg.vgaRom then
-		self.mem:loadOptionRom(cfg.vgaRom, 0xC0000)
+	const vgaRom = if cfg.vgaRom then Machine.syncVgaMode(cfg.vgaRom) else nil
+	if vgaRom then
+		self.mem:loadOptionRom(vgaRom, 0xC0000)
 	end
 	if deps.Vga then
 		self.vga = deps.Vga.new(self.mem)
@@ -559,11 +633,8 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		self.rtcState = cmos.rtc
 	end
 	if deps.FwCfg then
-		self.fwcfg = deps.FwCfg.new(
-			self.mem.size,
-			cfg.vgaRom,
-			if self.cirrus then "pci1013,00b8.rom" else nil
-		)
+		self.fwcfg =
+			deps.FwCfg.new(self.mem.size, vgaRom, if self.cirrus then "pci1013,00b8.rom" else nil)
 	end
 	if deps.Ide then
 		-- The drives' analog audio runs through the sound card's mixer.
