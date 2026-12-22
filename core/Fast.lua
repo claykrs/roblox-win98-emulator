@@ -60,6 +60,10 @@ const EA16 = {
 
 type Op = () -> ()
 type Page = { map: buffer, ops: { [number]: Op }, count: number, base: number }
+-- Decoding is over before anything else runs, so all machines share these.
+const SCRATCH = buffer.create(64)
+local source = SCRATCH -- the buffer that holds the bytes being decoded
+
 type SegLoad = {
 	addr: number, -- of the descriptor
 	raw0: number,
@@ -1098,22 +1102,22 @@ function Fast.new(
 	local eSp = false -- addressed through ESP
 
 	local function next8(): number
-		const v = r8(MEM, dp)
+		const v = r8(source, dp)
 		dp += 1
 		return v
 	end
 	local function next16(): number
-		const v = r16(MEM, dp)
+		const v = r16(source, dp)
 		dp += 2
 		return v
 	end
 	local function next32(): number
-		const v = r32(MEM, dp)
+		const v = r32(source, dp)
 		dp += 4
 		return v
 	end
 	local function nextS8(): number
-		const v = r8(MEM, dp)
+		const v = r8(source, dp)
 		dp += 1
 		return if v >= 0x80 then v - 0x100 else v
 	end
@@ -2659,13 +2663,18 @@ function Fast.new(
 		const input = band(op, 2) == 0
 		return function()
 			const f = cpu.flags
-			if band(cpu.cr0, 1) ~= 0 then
-				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
-					slow()
+			const port = if fixed >= 0 then fixed else r16(R, 8)
+			if
+				band(cpu.cr0, 1) ~= 0
+				and (band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3))
+			then
+				settle()
+				if not cpu:ioAllowed(port, size) then
+					slow() -- #GP
 					return
 				end
+				checkTlb() -- the walk to the bitmap may have started to track a page table
 			end
-			const port = if fixed >= 0 then fixed else r16(R, 8)
 			const io = cpu.io
 			const display = port >= 0x3C0 and port <= 0x3D9
 			if not display then
@@ -4672,9 +4681,11 @@ function Fast.new(
 	B[0x6D], B[0x6F] = diskString, diskString
 
 	-- Decode the instruction at `ip`; nil leaves it to the interpreter.
-	local function decode(): Op?
-		const start = ip + physDelta
-		if start + 16 > buffer.len(MEM) then
+	-- With `copied`, its bytes are at the start of SCRATCH.
+	local function decode(copied: boolean): Op?
+		const start = if copied then 0 else ip + physDelta
+		source = if copied then SCRATCH else MEM
+		if start + 16 > buffer.len(source) then
 			return nil
 		end
 		dp = start
@@ -4710,16 +4721,43 @@ function Fast.new(
 		else
 			builder = B[op]
 		end
-		if builder == nil then
-			return nil
+		const f = if builder then builder(start, op) else nil
+		const head = 0x1000 - band(start, 0xFFF)
+		if dp - start <= head then
+			return f
 		end
-		const f = builder(start, op)
-		-- An instruction that crosses into the next page is fetched (and faults)
-		-- byte by byte in the interpreter.
-		if rshift(dp - 1, 12) ~= rshift(start, 12) then
-			return nil
+
+		-- It crosses into the next page, which can be anywhere in RAM. The bytes
+		-- there are compared each time, so stores to them need no codeHook. A page
+		-- the CPU has no translation for is fetched (and faults) in the interpreter.
+		local whole: Op? = nil
+		local want0, want1, mask0, mask1 = 0, 0, 0, 0
+		return function()
+			const next = translated(band(rf64(S, SEG_CS) + ip + head, M32), false)
+			if
+				next < 0
+				or next + 16 > mem.size
+				or (next >= 0xA0000 and next < 0x100000)
+				or ip + 14 > csLimit
+			then
+				slow()
+				return
+			end
+			const got0, got1 = r32(MEM, next), r32(MEM, next + 4)
+			if whole and band(got0, mask0) == want0 and band(got1, mask1) == want1 then
+				whole()
+				return
+			end
+			buffer.copy(SCRATCH, 0, MEM, ip + physDelta, head)
+			buffer.copy(SCRATCH, head, MEM, next, 16)
+			const fresh = decode(true)
+			const tail = dp - head
+			whole = if tail <= 8 then fresh else nil -- longer ones are decoded each time
+			mask0 = if tail >= 4 then M32 else lshift(1, tail * 8) - 1
+			mask1 = if tail >= 8 then M32 elseif tail > 4 then lshift(1, (tail - 4) * 8) - 1 else 0
+			want0, want1 = band(got0, mask0), band(got1, mask1);
+			(fresh or slow)()
 		end
-		return f
 	end
 
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
@@ -4738,7 +4776,7 @@ function Fast.new(
 				return
 			end
 		end
-		const f = decode() or slow
+		const f = decode(false) or slow
 		if cached >= MAX_CACHED then
 			pages = {}
 			frames = {}

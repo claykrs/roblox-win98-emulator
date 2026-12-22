@@ -748,6 +748,52 @@ local function gate(m, n, offset, access)
 	m.mem:write32(0x1000 + n * 8, 0x80000 + offset)
 	m.mem:write32(0x1004 + n * 8, bit32.bor(CODE, access * 256))
 end
+-- An instruction that loads EAX with the dword at `at` of its `tail` starts on the last
+-- byte of a page (`first`). A loop runs it three times and counts that dword up, then
+-- the second page moves from 35h to 36h and the loop runs again. Page 11h, which
+-- follows the first one in RAM, holds HLTs.
+local function crossing(first, tail, at, slowMax)
+	return program({
+		protected = true,
+		setup = function(m)
+			paged(m, { [0x11] = 0x35007 })
+			m.mem:write8(0x10FFF, first)
+			m.mem:write32(0x20000, 1)
+			for i = 0, 63 do
+				m.mem:write8(0x11000 + i, 0xF4)
+			end
+			local after = #hex(tail)
+			local loop = hex(
+				("03 D8 FF 05 %02X 10 01 00 49 0F 85"):format(at) -- add ebx,eax; inc [tail]; dec ecx; jnz
+			)
+			for page, high in { [0x35000] = 0x11, [0x36000] = 0x22 } do
+				for i, byte in hex(tail) do
+					m.mem:write8(page + i - 1, byte)
+				end
+				m.mem:write8(page + at + 3, high)
+				for i, byte in loop do
+					m.mem:write8(page + after + i - 1, byte)
+				end
+				local place = after + #loop
+				m.mem:write32(page + place, bit32.band(-1 - (place + 4), 0xFFFFFFFF))
+				m.mem:write8(page + place + 4, 0xE9) -- jmp 0F
+				m.mem:write32(page + place + 5, bit32.band(0x0F - (0x1000 + place + 9), 0xFFFFFFFF))
+			end
+		end,
+		code = {
+			[0x00] = "BA 02 00 00 00 B9 03 00 00 00 E9 F0 0F 00 00",
+			[0x0F] = "4A 74 12", -- dec edx; jz 24
+			[0x12] = "C7 05 44 10 06 00 07 60 03 00", -- page 11h moves to 36h
+			[0x1C] = "0F 20 D8 0F 22 D8 EB E1", -- mov cr3, cr3; jmp 05
+			[0x24] = "F4",
+		},
+		check = function(expect, m)
+			local found = buffer.readu32(m.cpu.regs, 12)
+			expect(found == 0x44 + 3 * 0x33000000 + 12, ("EBX is %X"):format(found))
+		end,
+		slowMax = slowMax,
+	})
+end
 -- Continue at the start of the code in V86 mode.
 local function virtual86(m, flags)
 	local cpu = m.cpu
@@ -911,6 +957,49 @@ return {
 				expect(m.mem:read32(0x60000 - 36) == 0x0F, "the last trap was IRET")
 			end,
 			slowMax = 3,
+		}),
+	},
+	{
+		-- mov eax, imm32. The interpreter runs the first instruction, HLT and this one
+		-- once per place of its second page, to translate it.
+		name = "cache: an instruction across two pages",
+		run = crossing(0xB8, "01 00 00 00", 0, 4),
+	},
+	{
+		-- The same with a prefix, so that the bytes to compare fill more than a dword.
+		name = "cache: a prefixed instruction across two pages",
+		run = crossing(0x3E, "B8 01 00 00 00", 1, 4),
+	},
+	{
+		-- imul eax, [20000h], imm32: nine bytes of it are on the second page, more than
+		-- the cache compares, so it is decoded each time.
+		name = "cache: a long instruction across two pages",
+		run = crossing(0x69, "05 00 00 02 00 01 00 00 00", 5, 4),
+	},
+	{
+		name = "cache: ports the I/O bitmap opens to V86 code",
+		run = program({
+			protected = true,
+			irq = true,
+			setup = function(m)
+				ringStack(m)
+				m.cpu.trLimit = 0x70
+				m.mem:write16(0x1866, 0x68)
+				for n = 0x68, 0x70 do
+					m.mem:write8(0x1800 + n, 0xFF)
+				end
+				m.mem:write8(0x186C, 0xFD) -- port 21h
+				virtual86(m, 0x20002)
+			end,
+			code = {
+				[0x00] = "B9 05 00 88 C8 E6 21 E4 21 00 C3 49 75 F5", -- write 21h, read it, add up
+				[0x0E] = "E6 22", -- #GP, whose handler halts
+			},
+			check = function(expect, m)
+				expect(buffer.readu8(m.cpu.regs, 12) == 0x44 + 15, "five values came back")
+				expect(m.mem:read32(0x60000 - 36) == 0x0E, "port 22h trapped")
+			end,
+			slowMax = 3, -- the first instruction, the trap and HLT
 		}),
 	},
 	{
