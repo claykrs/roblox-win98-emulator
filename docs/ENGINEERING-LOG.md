@@ -566,3 +566,9 @@ branch with natural lowercase messages.
 - **Channel 2's gate (port 61h bit 0)** was ignored: low now pauses modes 0 and 4 and holds modes 2 and 3 high, and the rising edge restarts modes 2 and 3 and starts modes 1 and 5, which no longer start on the count write. Until the first write to port 61h the gate counts as high.
 - **Checked in Windows 98:** cold boot to the desktop as before. `debug` in an MS-DOS Prompt with `o 43 b6`, `o 42 a9`, `o 42 4`, `o 61 3`, and `o 61 0` a few seconds later: `win98_run --wav` records 5.9 s at 1000 Hz and nothing else on the speaker. `echo ^G` in the same window does not reach the speaker.
 - Not modelled: a new count in modes 2 and 3 takes effect at once instead of at the end of the half period, mode 3 count reads step by one instead of two, and the CT1745's PC speaker volume (3Bh) does nothing.
+
+## Update (2026-12-21, Studio boot time and the disk bridge)
+- **Studio Play re-measured on the current build:** the Cirrus disk showed the taskbar and first icons after ~200 s, the README still said ~13 minutes. A third of the frames did nothing but wait for a disk block.
+- **Each 256 KB block took ~0.33 s, now ~0.13 s:** `disk_serve.py` listened on 127.0.0.1 only, and Windows tries `::1` first for `localhost`, which costs 0.2 s per request. It now answers on both loopback addresses. The bridge can't use the address instead: Roblox refuses it with "Request to private/reserved IP addresses is not allowed". Blocks also travel as buffers instead of base64.
+- **Result:** the same boot reaches the same step count (267M, taskbar and first icons) in ~160 s, and the Bochs VGA disk is at its desktop in under 7 minutes, including Windows' "New clock settings" notice and its Date/Time window. The mouse (Cirrus disk) and the keyboard (Bochs disk) reach the guest.
+- **1 MB blocks tried and dropped:** 98 round trips instead of 186, but each takes longer and the boot is no faster (241M steps after 150 s, against 247M).

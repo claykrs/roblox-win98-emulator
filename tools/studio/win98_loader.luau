@@ -3,7 +3,7 @@
 --
 -- Run in the Edit datamodel (Studio command bar or MCP execute_luau) of a local
 -- place that holds Rvpc, RvpcUi and RvpcBoot.Roms (SeaBIOS + VGA BIOS chunks,
--- see tools/out/mkplace.py). The disk image never enters the place: it stays on
+-- see tools/studio/mkplace.py). The disk image never enters the place: it stays on
 -- this PC and tools/studio/disk_serve.py serves it on 127.0.0.1 only. Blocks are
 -- fetched on demand through Ide.fetchHook, so a boot reads only what Windows
 -- touches (~44 MB of a 536 MB disk to reach the desktop). Never publish a place
@@ -20,7 +20,7 @@ const AssetService = game:GetService("AssetService")
 const RunService = game:GetService("RunService")
 const Rvpc = require(RS.Rvpc)
 const Roms = RS.RvpcBoot.Roms
-const URL = "http://localhost:34990"
+const URL = "http://localhost:34990" -- by name: Roblox refuses 127.0.0.1
 
 local function b64(s: string): buffer
 	return Enc:Base64Decode(buffer.fromstring(s))
@@ -42,7 +42,7 @@ local loaded, fetched = {}, 0
 local function ensure(off: number, len: number)
 	for i = off // BLOCK, (off + len - 1) // BLOCK do
 		if not loaded[i] then
-			buffer.copy(hdd, i * BLOCK, b64(Http:GetAsync(URL .. "/blk/" .. i)))
+			buffer.copy(hdd, i * BLOCK, buffer.fromstring(Http:GetAsync(URL .. "/raw/" .. i)))
 			loaded[i] = true
 			fetched += 1
 		end

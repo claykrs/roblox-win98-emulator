@@ -7,6 +7,7 @@
 
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
 const HttpService = game:GetService("HttpService")
+-- By name: Roblox refuses requests to 127.0.0.1.
 const URL = "http://localhost:34990"
 
 -- The test place has no floor; without a character nothing falls or respawns.
@@ -30,7 +31,8 @@ disk.OnServerInvoke = function(_player: Player, op: string, index: number?)
 		and index == math.floor(index)
 		and (blocks == nil or index < blocks)
 	then
-		return HttpService:GetAsync(URL .. "/blk/" .. tostring(index))
+		-- As a buffer: no base64, and Roblox compresses buffers on the wire.
+		return buffer.fromstring(HttpService:GetAsync(URL .. "/raw/" .. tostring(index)))
 	end
 	return nil
 end

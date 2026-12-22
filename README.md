@@ -13,7 +13,7 @@ Windows 98 SE from the original CD.**
 ![The Windows 98 SE desktop and Start menu running inside RVPC](docs/images/start-menu.png)
 
 ![Windows 98 SE with its Start menu open in a Roblox Studio Play session](docs/images/roblox-studio-play-desktop.jpg)
-*The same machine in a Roblox Studio Play session: Windows 98 cold-boots to the desktop in ~13 minutes on the client, its disk streamed block by block through a server script; the Start menu here was opened with the emulated mouse.*
+*The same machine in a Roblox Studio Play session: Windows 98 cold-boots to the desktop in under 7 minutes on the client, its disk streamed block by block through a server script; the Start menu here was opened with the emulated mouse.*
 
 No host hypervisor, no native code, no DOS shortcuts: every instruction Windows
 runs is decoded and executed by a Luau interpreter. The same machine runs
@@ -39,8 +39,8 @@ interactively inside Roblox Studio.
 See [status](#status) for what is left.
 
 > **Project status: done.** Windows 98 SE installs, cold-boots to a working
-> desktop with mouse and keyboard headless under Lune (~15 minutes) and in a
-> Roblox Studio Play session (~13 minutes). With the optional Cirrus Logic
+> desktop with mouse and keyboard headless under Lune (under 5 minutes) and in a
+> Roblox Studio Play session (under 7 minutes, under 4 with the Cirrus card). With the optional Cirrus Logic
 > CL-GD5446 card (`--video cirrus`) Windows 98's own Cirrus driver runs at
 > up to 1280×1024 in High Color with hardware BitBLT and cursor; the default Bochs VGA
 > stays at 640×480 in 16 colours. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
@@ -115,7 +115,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 COM1 / LPT1 | ✅ `echo hello>com1` and `copy file lpt1` from an MS-DOS Prompt reach the host byte for byte, the Modems wizard sends its `AT` probes through the Windows serial driver and IRQ4, a stand-in modem on the host side (`win98_run --com1-modem 1`) answers them and Windows finds a "Standard Modem" (`docs/images/win98-modem.png`), and Device Manager lists both ports without a warning (`docs/images/win98-ports.png`). With the CD's Generic / Text Only driver installed through Add Printer, the Windows test page and `notepad /p` print through the spooler and arrive on LPT1 as readable text |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
-| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in ~13 min (~1.2B steps at 1.6–2.3M steps/s inside a 30 ms frame budget) with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
+| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in under 7 min on the Bochs VGA disk and in ~2.7 min on the Cirrus disk (0.27G steps to the taskbar and first icons; all icons by ~3.4 min), at ~1.7M steps/s inside a 30 ms frame budget (re-measured 2026-12-21), with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
 | Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code, 4M/s in 16-bit protected-mode code such as CAB unpacking (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour. Re-measured 2026-12-21 (`--reset-after-load 1` on a shut-down disk): the desktop is up ~0.9G steps and under 5 min after reset on the Bochs VGA disk, ~0.3G steps and ~2 min on the Cirrus disk |
 
 ## Quick start

@@ -21,7 +21,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | 16-bit protected-mode code (CAB unpacking during a driver install, `--bench 20000000 --bench-run 1`) | 1.9 M steps/s | 4.1 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
-| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s |
+| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk |
 
 Studio Play is bounded by the shell's frame budget (the emulator gets 30 ms of
 each 33 ms frame), so it gains less than the headless runs.
@@ -87,6 +87,8 @@ Project
   For more, use the optional Cirrus CL-GD5446 card (`video = "cirrus"`):
   Windows installs its own Cirrus driver from the CD and runs up to 1280×1024
   in High Color. The Bochs VBE interface would need a third-party driver.
+- **Teal is `#55AAAA` on the Bochs card:** Windows' 16-colour VGA driver sets that
+  palette itself (headless and Studio agree); the Cirrus driver shows `#008080`.
 - **Guest date:** the RTC starts at 2026-01-01 so runs are deterministic; a
   disk last used in another daylight-saving period shows Windows' one-off
   "New clock settings" notice at boot. Booting such a disk once with

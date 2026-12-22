@@ -18,7 +18,7 @@
 
 ## Current status
 
-Done: Windows 98 SE installs, cold-boots to the desktop (~15 min headless, ~13
+Done: Windows 98 SE installs, cold-boots to the desktop (under 5 min headless, under 7
 min in Studio Play) and runs Explorer, the PS/2 mouse, the PCI VGA and PIIX IDE
 drivers, Sound Blaster 16 WAV and MIDI (OPL3) playback with working volume controls, the PC speaker, data and audio CDs with eject, and the NE2000 network (DHCP lease,
 `ping`, Internet Explorer over HTTP from the virtual ISP), COM1 and LPT1

@@ -75,7 +75,7 @@ return function(Rvpc: any)
 				local data = nil
 				for attempt = 1, 4 do
 					const ok, result = pcall(disk.InvokeServer, disk, "blk", i)
-					if ok and type(result) == "string" then
+					if ok and type(result) == "buffer" then
 						data = result
 						break
 					end
@@ -84,7 +84,7 @@ return function(Rvpc: any)
 					end
 					task.wait(0.25 * attempt)
 				end
-				buffer.copy(hdd, i * BLOCK, decode(data :: string))
+				buffer.copy(hdd, i * BLOCK, data :: buffer)
 				loaded[i] = true
 			end
 		end
