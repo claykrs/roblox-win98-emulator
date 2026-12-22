@@ -662,4 +662,23 @@ branch with natural lowercase messages.
 - **Checked:** `tools/lockstep.lua` is identical over 15 M steps on each of four checkpoints. New tests in `tests/FastTests.lua`: far transfers in protected and V86 mode, a descriptor changed between two calls, and the timer's count and interrupt far away from any device pass.
 - **Checked in Windows 98:** a cold boot reaches the same desktop, and the seven Sound Blaster test programs in an MS-DOS Prompt report the same interrupts and record the same pitches and lengths as on 2026-12-21.
 - **Studio Play, Cirrus disk:** the desktop with all its icons is up in under 2 minutes (it took ~160 s to the first icons on 2026-12-21), at about 2.4 M steps/s; the mouse reaches the guest.
-- **What is left** there: interrupts and returns between rings, and what V86 code traps on.
+
+## Update (2026-12-22, ring changes and page tables)
+- **Interrupts, faults and returns between rings** went to the interpreter, 18-31 us each and about 11% of a desktop with a DOS box. `core/Fast.lua` now delivers through 32-bit gates to ring 0 itself (INT n, its #GP when the gate is ring 0's own, and what V86 code below IOPL 3 traps on: INT, PUSHF, POPF, IRET, CLI, STI and the ARPL Windows plants as a call to its monitor), and IRETD and RETF return to ring 3 or V86 code. It walks the page tables without side effects first; a frame that crosses a page, a 16-bit gate, a task gate or a missing page goes to the interpreter with nothing changed. LAHF, SAHF, MOV from CRn, MOV CR3, LIDT, LAR and LSL are decoded too. Steps left to the interpreter on that desktop: 3,547 instead of 19,186 in 15 M.
+- **A page table stayed one for good.** Stores to a frame that once held a page table took the slowest path for ever, even after Windows had reused it as data; a sector read into one took 1.5 ms instead of a few us. A frame no walk has used since the last CR3 load is now released on the next store.
+- **One changed page-table entry cleared 1024 TLB slots**, spread over 16 MB: 81 us, 29,000 times in a boot. Now the live page directory tells which slots map that table, usually one or two.
+- **TLB misses** whose translation the CPU still has are copied over without the full access path.
+- **Result** (old and new code side by side, best of 2-4 runs, 15 M steps from a checkpoint; the PC was busy with other work):
+
+| Workload | Before | After |
+| --- | --- | --- |
+| Desktop with a DOS box (`sv1`) | 1.57 s | 1.29 s |
+| Desktop with a dialog open (`gp3`) | 0.96 s | 0.87 s |
+| Kernel starting (`md5`) | 4.00 s | 3.74 s |
+| MS-DOS mode (`md2`) | 2.83 s | 2.81 s |
+| Cold boot, first 340 M steps | 70.8 s | 67.8 s |
+
+- **Checked:** `tools/lockstep.lua` is identical over 15 M steps on each of four checkpoints. It cannot see an error in the paging code, which both engines share, so old and new code also ran a cold boot next to each other: registers and segments every 100,000 steps and all RAM every 1.6 M are identical over 400 M steps. The Sound Blaster programs record the same bytes. Six new tests in `tests/FastTests.lua`; every program there now also runs in one uninterrupted run, which hides less than short ones: a review found that a code fetch could start to track a page table without the cache noticing, and only a run longer than four steps shows it.
+- **Studio Play, Cirrus disk:** boots to the desktop at about 2.8 M steps/s (2.4 before), and the Start key opens the menu.
+- **Checkpoints from before this** load: their page-table entries have no epoch and stay tracked until the next walk.
+- **What is left:** a far return in the last 15 bytes of a segment, HLT, CR0 writes and hardware interrupts still go through the interpreter, by estimate 4% of the time on that desktop. The rest is mostly plain instructions.

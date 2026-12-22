@@ -7,7 +7,7 @@
 -- code over and over, so this module decodes an instruction once into a closure
 -- that has its registers, displacement and immediate bound as upvalues, and
 -- keeps the closures per physical code page. Anything it does not know (system
--- instructions, far transfers, x87) is executed by Cpu.executeStep, so the two
+-- instructions, task switches, x87) is executed by Cpu.executeStep, so the two
 -- always agree:
 --
 --   * Registers live in one buffer (`cpu.regs`), shared with Cpu.
@@ -339,7 +339,7 @@ function Fast.new(
 			end
 		end
 		if write then
-			if cpu.pfTrack[base] ~= nil then
+			if cpu.pfTrack[base] and not cpu:releasePageFrame(base) then
 				return
 			end
 			-- Debug tools patch these per instance and must see every store.
@@ -371,7 +371,44 @@ function Fast.new(
 
 	local loadSegs: () -> ()
 
+	-- Most misses are a page whose translation the CPU still has: copy it to our
+	-- TLB. Nothing can fault, so the CPU object need not be current. Returns the
+	-- physical address, or -1 when the access has to go through the CPU.
+	local function refill(seg: number, off: number, size: number, write: boolean): number
+		if off + size - 1 > rf64(S, seg + 16) or off < rf64(S, seg + 8) then
+			return -1
+		end
+		const lin = band(rf64(S, seg) + off, M32)
+		const tlb = cpu.tlb
+		const entry = if tlb then tlb[rshift(lin, 12)] else nil
+		if entry == nil then
+			return -1
+		end
+		const frame = band(rshift(entry, 1), 0xFFFFF)
+		if
+			frame >= 0xA0 and (frame < 0x100 or frame * 4096 >= mem.size) -- video memory
+			or (write and (band(entry, 1) == 0 or cpu.pfTrack[frame * 4096])) -- clean, page table
+			or (RT == rtU and band(entry, 0x400000) == 0) -- supervisor page
+			or band(lin, 0xFFF) + size > 0x1000
+			or cpu.tlbGen ~= seenGen
+			or cpu.tlbEpoch ~= seenEpoch
+		then
+			return -1
+		end
+		remember(lin, write)
+		const slot = band(rshift(lin, 9), 0x1FF8)
+		const t = if not write then RT elseif r32(WT, slot) == rshift(lin, 12) then WT else CT
+		return if r32(t, slot) == rshift(lin, 12) then r32(t, slot + 4) + band(lin, 0xFFF) else -1
+	end
+
 	local function rdSlow(seg: number, off: number, size: number): number
+		const phys = refill(seg, off, size, false)
+		if phys >= 0 then
+			return if size == 4
+				then r32(MEM, phys)
+				elseif size == 2 then r16(MEM, phys)
+				else r8(MEM, phys)
+		end
 		settle()
 		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
 		const v = if size == 4
@@ -390,23 +427,28 @@ function Fast.new(
 	local miss: () -> ()
 
 	local function wrSlow(seg: number, off: number, v: number, size: number)
+		local phys = -1
 		if off + size - 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
-			const lin = rf64(S, seg) + off
-			const slot = band(rshift(lin, 9), 0x1FF8)
-			if r32(CT, slot) == rshift(lin + size - 1, 12) then
-				const phys = r32(CT, slot + 4) + band(lin, 0xFFF)
-				if size == 2 then
-					w16(MEM, phys, v)
-				elseif size == 4 then
-					w32(MEM, phys, v)
-				else
-					w8(MEM, phys, v)
-				end
-				if r8(marks, rshift(phys, 4)) + r8(marks, rshift(phys + size - 1, 4)) ~= 0 then
-					dropCode(phys, size)
-				end
-				return
+			const at = rf64(S, seg) + off
+			const slot = band(rshift(at, 9), 0x1FF8)
+			if r32(CT, slot) == rshift(at + size - 1, 12) then
+				phys = r32(CT, slot + 4) + band(at, 0xFFF)
+			else
+				phys = refill(seg, off, size, true)
 			end
+		end
+		if phys >= 0 then
+			if size == 2 then
+				w16(MEM, phys, v)
+			elseif size == 4 then
+				w32(MEM, phys, v)
+			else
+				w8(MEM, phys, v)
+			end
+			if r8(marks, rshift(phys, 4)) + r8(marks, rshift(phys + size - 1, 4)) ~= 0 then
+				dropCode(phys, size)
+			end
+			return
 		end
 		settle()
 		const lin = cpu:linear(SEG_NAMES[seg / 24 + 1], off, size)
@@ -701,6 +743,7 @@ function Fast.new(
 		if not fillWindow(cpu, ip) then
 			return false
 		end
+		checkTlb() -- its walk may have started to track a page table
 		physDelta = cpu.fwDelta
 		ipMask = cpu.fwMask
 		D32 = ipMask == M32
@@ -1911,7 +1954,130 @@ function Fast.new(
 	end
 
 	-- Selector -> what loading it last produced, one table per segment register.
+	-- CS goes by the value it was loaded with, whose RPL is the CPL.
 	const loadCache: { { [number]: SegLoad } } = { {}, {}, {}, {}, {}, {} }
+	const codeLoads, stackLoads = loadCache[2], loadCache[3]
+
+	-- Where ring 0 finds `lin` in plain RAM, or -1 when the access may fault or
+	-- needs the CPU's checks. Walks the page tables like the CPU does.
+	local function ring0(lin: number, write: boolean): number
+		lin = band(lin, M32)
+		const linPage = rshift(lin, 12)
+		const slot = band(rshift(lin, 9), 0x1FF8)
+		if r32(if write then wtS else rtS, slot) == linPage then
+			return r32(if write then wtS else rtS, slot + 4) + band(lin, 0xFFF)
+		end
+		if band(cpu.cr0, 0x80000000) ~= 0 then
+			const entry = if cpu.tlb then cpu.tlb[linPage] else nil
+			if
+				entry == nil
+				or entry == 0
+				or rshift(entry, 25) ~= cpu.tlbEpoch
+				or (write and band(entry, 1) == 0)
+			then
+				const pdeAt = band(cpu.cr3, 0xFFFFF000) + rshift(lin, 22) * 4
+				const pde = if pdeAt < mem.size then r32(MEM, pdeAt) else 0
+				if band(pde, 0x81) ~= 1 then
+					return -1
+				end
+				const pteAt = band(pde, 0xFFFFF000) + band(linPage, 0x3FF) * 4
+				const pte = if pteAt < mem.size then r32(MEM, pteAt) else 0
+				if band(pte, 1) == 0 or (write and band(pde, pte, 2) == 0) then
+					return -1
+				end
+				cpu:translatePage(lin, write, false)
+				checkTlb()
+			end
+		end
+		const rt, wt, ct = RT, WT, CT
+		RT = rtS
+		WT = wtS
+		CT = ctS
+		remember(lin, write)
+		RT = rt
+		WT = wt
+		CT = ct
+		const t = if not write then rtS elseif r32(wtS, slot) == linPage then wtS else ctS
+		return if r32(t, slot) == linPage then r32(t, slot + 4) + band(lin, 0xFFF) else -1
+	end
+
+	-- The entry for `selector` while its descriptor's bytes stand.
+	local function known(loads: { [number]: SegLoad }, selector: number): SegLoad?
+		const c = loads[selector]
+		if c == nil then
+			return nil
+		end
+		const inLdt = band(selector, 4) ~= 0
+		const last = bor(selector, 7)
+		const addr = (if inLdt then cpu.ldtrBase else cpu.gdtr.base) + last - 7
+		if c.addr ~= addr or last > (if inLdt then cpu.ldtrLimit else cpu.gdtr.limit) then
+			return nil
+		end
+		const slot = band(rshift(addr, 9), 0x1FF8)
+		const phys = if r32(rtS, slot) == rshift(addr + 7, 12)
+			then r32(rtS, slot + 4) + band(addr, 0xFFF)
+			elseif band(addr, 0xFFF) <= 0xFF8 then ring0(addr, false)
+			else -1
+		return if phys >= 0
+				and r32(MEM, phys) == c.raw0
+				and r32(MEM, phys + 4) == c.raw4
+			then c
+			else nil
+	end
+
+	-- Remember what segment register `at` holds, if the descriptor still says so.
+	local function keep(at: number)
+		const name = SEG_NAMES[at / 24 + 1]
+		const selector = cpu[name]
+		const loads = loadCache[at / 24 + 1]
+		if
+			band(selector, 0xFFFC) == 0
+			or cpu.segSel[name] ~= selector
+			or cpu.segGen ~= seenSeg
+			or band(cpu.cr0, 1) == 0
+			or band(cpu.flags, 0x20000) ~= 0
+			or known(loads, selector)
+		then
+			return
+		end
+		const access, flags = cpu.segAccess[name], cpu.segFlags[name]
+		if
+			at == SEG_CS
+			and band(access, 0x04) == 0
+			and band(rshift(access, 5), 3) ~= band(selector, 3)
+		then
+			return
+		end
+		const addr = (if band(selector, 4) ~= 0 then cpu.ldtrBase else cpu.gdtr.base)
+			+ band(selector, 0xFFF8)
+		const phys = ring0(addr, false)
+		if phys < 0 or band(addr, 0xFFF) > 0xFF8 then
+			return
+		end
+		const raw0, raw4 = r32(MEM, phys), r32(MEM, phys + 4)
+		local limit = bor(band(raw0, 0xFFFF), band(raw4, 0xF0000))
+		if band(raw4, 0x800000) ~= 0 then
+			limit = limit * 4096 + 0xFFF
+		end
+		if
+			band(rshift(raw4, 8), 0xFFFF) ~= bor(access, lshift(flags, 8))
+			or bor(rshift(raw0, 16), lshift(band(raw4, 0xFF), 16), band(raw4, 0xFF000000)) ~= cpu.segBase[name]
+			or limit ~= cpu.segLimit[name]
+		then
+			return
+		end
+		loads[selector] = {
+			addr = addr,
+			raw0 = raw0,
+			raw4 = raw4,
+			base = cpu.segBase[name],
+			limit = limit,
+			access = access,
+			flags = flags,
+			low = rf64(S, at + 8),
+			high = rf64(S, at + 16),
+		}
+	end
 
 	-- Load a data segment register (record `at`, not CS). False when the selector
 	-- raised a fault that the guest now handles: the instruction is over. The
@@ -1979,27 +2145,7 @@ function Fast.new(
 			sp32 = band(cpu.segFlags.ss, 0x40) ~= 0
 		end
 		checkTlb()
-		if band(selector, 0xFFFC) ~= 0 then
-			-- Descriptors are read as supervisor whatever the CPL.
-			const current = RT
-			RT = rtS
-			remember(addr, false)
-			RT = current
-			if r32(rtS, slot) == rshift(addr + 7, 12) then
-				const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
-				loads[selector] = {
-					addr = addr,
-					raw0 = r32(MEM, phys),
-					raw4 = r32(MEM, phys + 4),
-					base = cpu.segBase[name],
-					limit = cpu.segLimit[name],
-					access = cpu.segAccess[name],
-					flags = cpu.segFlags[name],
-					low = rf64(S, at + 8),
-					high = rf64(S, at + 16),
-				}
-			end
-		end
+		keep(at)
 		return true
 	end
 	-- MOV SS, POP SS and LSS hold off interrupts for one instruction.
@@ -2092,6 +2238,8 @@ function Fast.new(
 	B[0xC4], B[0xC5], B0F[0xB2], B0F[0xB4], B0F[0xB5] =
 		farPointer(0), farPointer(72), farPointer(SEG_SS), farPointer(96), farPointer(120)
 
+	local monitorTrap: () -> ()
+
 	-- PUSHF and CLI. V86 code below IOPL 3 traps on them, ring 3 code on CLI.
 	B[0x9C] = function(start: number): Op?
 		const len = dp - start
@@ -2102,7 +2250,7 @@ function Fast.new(
 			end
 			const f = cpu.flags
 			if band(f, 0x20000) ~= 0 and band(f, 0x3000) ~= 0x3000 then
-				slow()
+				monitorTrap()
 				return
 			end
 			if wide then
@@ -2119,7 +2267,7 @@ function Fast.new(
 			const f = cpu.flags
 			if band(cpu.cr0, 1) ~= 0 and band(f, 0x3000) ~= 0x3000 then
 				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
-					slow()
+					monitorTrap()
 					return
 				end
 			end
@@ -2220,7 +2368,7 @@ function Fast.new(
 			const pe = band(cpu.cr0, 1) ~= 0
 			const vm = pe and band(f, 0x20000) ~= 0
 			if vm and band(f, 0x3000) ~= 0x3000 then
-				slow()
+				monitorTrap()
 				return
 			end
 			local v
@@ -2260,7 +2408,7 @@ function Fast.new(
 			const f = cpu.flags
 			if band(cpu.cr0, 1) ~= 0 and band(f, 0x3000) ~= 0x3000 then
 				if band(f, 0x20000) ~= 0 or band(cpu.cs, 3) > band(rshift(f, 12), 3) then
-					slow()
+					monitorTrap()
 					return
 				end
 			end
@@ -2372,63 +2520,16 @@ function Fast.new(
 		return band(cpu.cr0, 1) == 0 or band(cpu.flags, 0x20000) ~= 0
 	end
 
-	-- Code segments by the CS value they were loaded with (its RPL is the CPL),
-	-- valid like the data segments in setSeg while the descriptor's bytes stand.
-	const codeLoads: { [number]: SegLoad } = {}
-	local function codeLoad(selector: number): SegLoad?
-		const c = codeLoads[selector]
-		if c == nil then
-			return nil
+	-- The interpreter does the transfer and leaves the new CS and SS to remember.
+	-- Ring 0's own are kept first: interrupts will come back to them.
+	local function slowFar()
+		if band(cpu.cs, 3) == 0 then
+			keep(SEG_CS)
+			keep(SEG_SS)
 		end
-		const inLdt = band(selector, 4) ~= 0
-		const last = bor(selector, 7)
-		const addr = (if inLdt then cpu.ldtrBase else cpu.gdtr.base) + last - 7
-		const slot = band(rshift(addr, 9), 0x1FF8)
-		if
-			c.addr ~= addr
-			or last > (if inLdt then cpu.ldtrLimit else cpu.gdtr.limit)
-			or r32(rtS, slot) ~= rshift(addr + 7, 12)
-		then
-			return nil
-		end
-		const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
-		return if r32(MEM, phys) == c.raw0 and r32(MEM, phys + 4) == c.raw4 then c else nil
-	end
-	-- The interpreter does the transfer and leaves the new CS to remember.
-	local function slowFar(selector: number)
 		slow()
-		const cs = cpu.cs
-		if band(bxor(cs, selector), 0xFFFC) ~= 0 or selectorsArePlain() or cpu.segSel.cs ~= cs then
-			return
-		end
-		const access = cpu.segAccess.cs
-		if band(access, 0x04) == 0 and band(rshift(access, 5), 3) ~= band(cs, 3) then
-			return
-		end
-		const addr = (if band(cs, 4) ~= 0 then cpu.ldtrBase else cpu.gdtr.base) + band(cs, 0xFFF8)
-		const slot = band(rshift(addr, 9), 0x1FF8)
-		if r32(rtS, slot) ~= rshift(addr + 7, 12) then
-			-- Descriptors are read as supervisor whatever the CPL.
-			const current = RT
-			RT = rtS
-			remember(addr, false)
-			RT = current
-			if r32(rtS, slot) ~= rshift(addr + 7, 12) then
-				return
-			end
-		end
-		const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
-		codeLoads[cs] = {
-			addr = addr,
-			raw0 = r32(MEM, phys),
-			raw4 = r32(MEM, phys + 4),
-			base = cpu.segBase.cs,
-			limit = cpu.segLimit.cs,
-			access = access,
-			flags = cpu.segFlags.cs,
-			low = 0,
-			high = cpu.segLimit.cs,
-		}
+		keep(SEG_CS)
+		keep(SEG_SS)
 	end
 	local function loadCode(c: SegLoad, selector: number, target: number)
 		cpu.cs = selector
@@ -2481,9 +2582,9 @@ function Fast.new(
 			return
 		end
 		const cs = bor(band(selector, 0xFFFC), band(cpu.cs, 3))
-		const c = codeLoad(cs)
+		const c = known(codeLoads, cs)
 		if c == nil then
-			slowFar(selector)
+			slowFar()
 			return
 		end
 		if call then
@@ -2491,6 +2592,153 @@ function Fast.new(
 		end
 		loadCode(c, cs, target)
 	end
+	local function nullSeg(at: number)
+		const name = SEG_NAMES[at / 24 + 1]
+		cpu[name] = 0
+		cpu.segSel[name] = 0
+		cpu.segBase[name] = 0
+		cpu.segLimit[name] = -1
+		cpu.segAccess[name] = 0
+		cpu.segFlags[name] = 0
+		wf64(S, at, 0)
+		wf64(S, at + 8, 0)
+		wf64(S, at + 16, -1)
+	end
+
+	-- Deliver interrupt `vector` through a 32-bit gate to ring 0, as
+	-- Cpu.pmInterrupt does. False when that has to do it; nothing changed then.
+	local function deliver(
+		vector: number,
+		code: number?,
+		software: boolean,
+		nextIp: number
+	): boolean
+		if lk ~= 0 then
+			syncFlags()
+		end
+		const f = cpu.flags
+		const idtr = cpu.idtr
+		const gate = idtr.base + vector * 8
+		if
+			vector * 8 + 7 > idtr.limit
+			or band(gate, 0xFFF) > 0xFF8
+			or band(f, 0x100) ~= 0
+			or rawget(cpu, "interrupt") ~= nil -- a debug tool listens
+		then
+			return false
+		end
+		const at = ring0(gate, false)
+		if at < 0 then
+			return false
+		end
+		const low, high = r32(MEM, at), r32(MEM, at + 4)
+		if band(high, 0x9E00) ~= 0x8E00 then
+			return false -- not a present 32-bit interrupt (E) or trap (F) gate
+		end
+		const vm = band(f, 0x20000) ~= 0
+		const cpl = if vm then 3 else band(cpu.cs, 3)
+		if software and band(rshift(high, 13), 3) < cpl then
+			-- INT n that ring 0 keeps for itself: #GP on the gate.
+			if not deliver(13, vector * 8 + 2, false, ip) then
+				return false
+			end
+			cpu.intCounts[vector] = (cpu.intCounts[vector] or 0) + 1
+			return true
+		end
+		const selector = rshift(low, 16)
+		const c = known(codeLoads, selector)
+		if c == nil or band(selector, 3) ~= 0 or band(c.access, 0x64) ~= 0 then
+			return false
+		end
+
+		local size = if vm then 36 elseif cpl > 0 then 20 else 12
+		if code then
+			size += 4
+		end
+		const oldSp = if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF)
+		local sp, base = oldSp - size, rf64(S, SEG_SS)
+		local ss: SegLoad? = nil
+		local newSs = 0
+		if cpl > 0 then
+			const tss = cpu.trBase + 4 -- ESP0, SS0
+			if cpu.tr == 0 or not cpu.tr32 or cpu.trLimit < 11 or band(tss, 0xFFF) > 0xFF8 then
+				return false
+			end
+			const phys = ring0(tss, false)
+			if phys < 0 then
+				return false
+			end
+			newSs = r16(MEM, phys + 4)
+			ss = known(stackLoads, newSs)
+			if ss == nil or band(ss.flags, 0x40) == 0 then
+				return false
+			end
+			sp, base = r32(MEM, phys) - size, ss.base
+		elseif not sp32 or sp < rf64(S, SEG_SS + 8) or oldSp - 1 > rf64(S, SEG_SS + 16) then
+			return false
+		end
+		const lin = band(base + sp, M32)
+		if sp < 0 or band(lin, 0xFFF) + size > 0x1000 then
+			return false
+		end
+		local to = ring0(lin, true)
+		if to < 0 then
+			return false
+		end
+		if frames[rshift(to, 12)] then
+			dropCode(to, size)
+		end
+		if code then
+			w32(MEM, to, code)
+			to += 4
+		end
+		w32(MEM, to, nextIp)
+		w32(MEM, to + 4, cpu.cs)
+		w32(MEM, to + 8, f)
+		if cpl > 0 then
+			w32(MEM, to + 12, oldSp)
+			w32(MEM, to + 16, cpu.ss)
+		end
+		if vm then
+			w32(MEM, to + 20, cpu.es)
+			w32(MEM, to + 24, cpu.ds)
+			w32(MEM, to + 28, cpu.fs)
+			w32(MEM, to + 32, cpu.gs)
+		end
+
+		cpu.intCounts[vector] = (cpu.intCounts[vector] or 0) + 1
+		cpu.faultIP = nil
+		cpu.faultCS = nil
+		-- VM, NT, RF and TF go; an interrupt gate masks interrupts too.
+		cpu.flags = band(f, if band(high, 0x100) == 0 then 0xFFFCBCFF else 0xFFFCBEFF)
+		if ss then
+			RT = rtS
+			WT = wtS
+			CT = ctS
+			setSeg(SEG_SS, newSs)
+		end
+		w32(R, SP_OFF, sp)
+		if vm then
+			nullSeg(0)
+			nullSeg(SEG_DS)
+			nullSeg(96)
+			nullSeg(120)
+		end
+		loadCode(c, selector, bor(band(high, 0xFFFF0000), band(low, 0xFFFF)))
+		if band(cpu.flags, 0x200) ~= 0 then
+			pending()
+		end
+		return true
+	end
+
+	-- PUSHF, POPF, IRET, CLI and STI below IOPL: #GP(0), which the V86 monitor
+	-- acts on.
+	function monitorTrap()
+		if not deliver(13, 0, false, ip) then
+			slowFar()
+		end
+	end
+
 	-- What a far return finds `at` slots above the stack pointer.
 	local function stackSlot(at: number, wide: boolean): number
 		const sp = if sp32 then r32(R, SP_OFF) else r16(R, SP_OFF)
@@ -2498,6 +2746,25 @@ function Fast.new(
 		return if wide
 			then rd32(SEG_SS, band(sp + at * 4, mask))
 			else rd16(SEG_SS, band(sp + at * 2, mask))
+	end
+	-- Ring 0 returns to CS `selector` (loaded as `c`) of ring 3, whose ESP and SS
+	-- are `at` slots up. False, with nothing changed, if SS is not known.
+	local function outward(c: SegLoad, selector: number, target: number, at: number): boolean
+		if band(cpu.cs, 3) ~= 0 or band(selector, 3) ~= 3 then
+			return false
+		end
+		const sp = stackSlot(at, true)
+		const ss = band(stackSlot(at + 1, true), 0xFFFF)
+		if known(stackLoads, ss) == nil then
+			return false
+		end
+		setSeg(SEG_SS, ss)
+		w32(R, SP_OFF, sp)
+		loadCode(c, selector, target)
+		RT = rtU
+		WT = wtU
+		CT = ctU
+		return true
 	end
 	local function farCall(start: number, op: number): Op?
 		const target = nextImm()
@@ -2521,13 +2788,13 @@ function Fast.new(
 				realCs(selector, target)
 				return
 			end
-			const c = codeLoad(selector)
-			if c == nil or band(bxor(selector, cpu.cs), 3) ~= 0 then
-				slowFar(selector)
-				return
+			const c = known(codeLoads, selector)
+			if c and band(bxor(selector, cpu.cs), 3) == 0 then
+				drop((if wide then 8 else 4) + extra)
+				loadCode(c, selector, target)
+			elseif c == nil or not wide or extra ~= 0 or not outward(c, selector, target, 2) then
+				slowFar()
 			end
-			drop((if wide then 8 else 4) + extra)
-			loadCode(c, selector, target)
 		end
 	end
 	B[0xCA], B[0xCB] = retf, retf
@@ -2540,8 +2807,11 @@ function Fast.new(
 			const f = cpu.flags
 			const plain = selectorsArePlain()
 			const vm = plain and band(cpu.cr0, 1) ~= 0
-			if (vm and band(f, 0x3000) ~= 0x3000) or (not plain and band(f, 0x4000) ~= 0) then
-				slow() -- traps to the V86 monitor, or returns to another task
+			if vm and band(f, 0x3000) ~= 0x3000 then
+				monitorTrap()
+				return
+			elseif not plain and band(f, 0x4000) ~= 0 then
+				slow() -- returns to another task
 				return
 			end
 			const target = stackSlot(0, wide)
@@ -2550,7 +2820,29 @@ function Fast.new(
 			if not wide then
 				v = bor(band(f, 0xFFFF0000), v)
 			elseif band(v, 0x20000) ~= 0 and not vm then
-				slow() -- an IRETD that sets VM
+				if plain or band(cpu.cs, 3) ~= 0 then
+					slow()
+					return
+				end
+				-- Ring 0 returns to V86 code.
+				const sp, ss = stackSlot(3, true), stackSlot(4, true)
+				const es, ds = stackSlot(5, true), stackSlot(6, true)
+				const fs, gs = stackSlot(7, true), stackSlot(8, true)
+				keep(SEG_CS)
+				keep(SEG_SS)
+				cpu.flags = bor(band(v, cpu.flagMask), cpu.fixedFlags)
+				setSeg(0, band(es, 0xFFFF))
+				setSeg(SEG_DS, band(ds, 0xFFFF))
+				setSeg(96, band(fs, 0xFFFF))
+				setSeg(120, band(gs, 0xFFFF))
+				setSeg(SEG_SS, band(ss, 0xFFFF))
+				w32(R, SP_OFF, sp)
+				if band(f, 0x200) == 0 and band(v, 0x200) ~= 0 then
+					cpu.irqDelay = 1
+				end
+				realCs(selector, target)
+				cpu.ip = ip
+				after()
 				return
 			end
 			local c: SegLoad? = nil
@@ -2558,13 +2850,21 @@ function Fast.new(
 				v = bor(band(v, 0xFFE5CFFF), band(f, 0x1A3000))
 			elseif not plain then
 				const cpl = band(cpu.cs, 3)
-				if band(selector, 3) ~= cpl then
-					slow()
+				c = known(codeLoads, selector)
+				if c == nil or band(selector, 3) < cpl then
+					slowFar()
 					return
-				end
-				c = codeLoad(selector)
-				if c == nil then
-					slowFar(selector)
+				elseif band(selector, 3) > cpl then
+					if not wide or not outward(c, selector, target, 3) then
+						slowFar()
+						return
+					end
+					cpu.flags = bor(band(v, cpu.flagMask), cpu.fixedFlags)
+					if band(f, 0x200) == 0 and band(v, 0x200) ~= 0 then
+						cpu.irqDelay = 1
+					end
+					cpu.ip = ip
+					after()
 					return
 				end
 				if cpl > 0 then
@@ -2594,7 +2894,11 @@ function Fast.new(
 		const len = dp - start
 		return function()
 			if band(cpu.cr0, 1) ~= 0 then
-				slow()
+				if band(cpu.flags, 0x23000) ~= 0x23000 and band(cpu.flags, 0x20000) ~= 0 then
+					monitorTrap()
+				elseif not deliver(vector, nil, true, band(ip + len, ipMask)) then
+					slowFar()
+				end
 				return
 			end
 			const target, selector = r16(MEM, vector * 4), r16(MEM, vector * 4 + 2)
@@ -3375,6 +3679,147 @@ function Fast.new(
 		end
 	end
 	B[0x69], B[0x6B], B0F[0xAF] = imul, imul, imul
+
+	-- ARPL is undefined in V86 mode: Windows plants it as a call to its monitor.
+	B[0x63] = function(): Op?
+		return function()
+			const v86 = band(cpu.cr0, 1) ~= 0 and band(cpu.flags, 0x20000) ~= 0
+			if not v86 or not deliver(6, nil, false, ip) then
+				slow()
+			end
+		end
+	end
+
+	B[0x9E] = function(start: number): Op? -- SAHF
+		const len = dp - start
+		return function()
+			if lk ~= 0 then
+				syncFlags()
+			end
+			cpu.flags = bor(band(cpu.flags, bnot(0xD5)), band(r8(R, 1), 0xD5), 2)
+			ip += len
+		end
+	end
+	B[0x9F] = function(start: number): Op? -- LAHF
+		const len = dp - start
+		return function()
+			if lk ~= 0 then
+				syncFlags()
+			end
+			w8(R, 1, bor(band(cpu.flags, 0xD5), 2))
+			ip += len
+		end
+	end
+
+	-- MOV r32, CRn; MOV CR3, r32; LIDT.
+	local function privileged(): boolean
+		return band(cpu.cr0, 1) == 0 or (band(cpu.flags, 0x20000) == 0 and band(cpu.cs, 3) == 0)
+	end
+	local function movControl(start: number, op: number): Op?
+		modrm()
+		const reg, at = mReg, mRm * 4
+		if mMod ~= 3 or (op == 0x22 and reg ~= 3) then
+			return nil
+		end
+		const len = dp - start
+		return function()
+			if not privileged() then
+				slow()
+				return
+			end
+			if op == 0x22 then
+				const v = r32(R, at)
+				cpu.cr3 = v
+				cpu.cr[3] = v
+				cpu:flushTlb()
+				checkTlb()
+			elseif reg == 0 then
+				w32(R, at, cpu.cr0)
+			elseif reg == 3 then
+				w32(R, at, cpu.cr3)
+			else
+				w32(R, at, cpu.cr[reg] or 0)
+			end
+			ip += len
+		end
+	end
+	B0F[0x20], B0F[0x22] = movControl, movControl
+	B0F[0x01] = function(start: number): Op?
+		modrm()
+		if mReg ~= 3 or mMod == 3 then
+			return nil
+		end
+		const len = dp - start
+		const wide = O32
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			if not privileged() then
+				slow()
+				return
+			end
+			const off = band(r32(R, b) + r32(R, x) * s + d, m)
+			const limit = rd16(sg, off)
+			const base = bor(
+				rd16(sg, off + 2),
+				lshift(band(rd16(sg, off + 4), if wide then 0xFFFF else 0xFF), 16)
+			)
+			if base == 0 and limit == 0 then
+				slow() -- DOSX's special case
+				return
+			end
+			cpu.idtr = { base = base, limit = limit }
+			ip += len
+		end
+	end
+
+	-- LAR and LSL
+	local function descriptorPart(start: number, op: number): Op?
+		modrm()
+		const len = dp - start
+		const wide = O32
+		const isReg, src, dst = mMod == 3, mRm * 4, mReg * 4
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		return function()
+			const selector = if isReg
+				then r16(R, src)
+				else rd16(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+			const inLdt = band(selector, 4) ~= 0
+			const last = bor(selector, 7)
+			if lk ~= 0 then
+				syncFlags()
+			end
+			if
+				band(selector, 0xFFFC) == 0
+				or last > (if inLdt then cpu.ldtrLimit else cpu.gdtr.limit)
+			then
+				cpu.flags = band(cpu.flags, bnot(0x40))
+				ip += len
+				return
+			end
+			const addr = (if inLdt then cpu.ldtrBase else cpu.gdtr.base) + last - 7
+			const phys = if band(addr, 0xFFF) <= 0xFF8 then ring0(addr, false) else -1
+			if phys < 0 then
+				slow()
+				return
+			end
+			const high = r32(MEM, phys + 4)
+			local v = band(high, 0xF0FF00)
+			if op == 0x03 then
+				v = bor(r16(MEM, phys), band(high, 0xF0000))
+				if band(high, 0x800000) ~= 0 then
+					v = v * 4096 + 0xFFF
+				end
+			end
+			if wide then
+				w32(R, dst, v)
+			else
+				w16(R, dst, band(v, 0xFFFF))
+			end
+			cpu.flags = bor(cpu.flags, 0x40)
+			ip += len
+		end
+	end
+	B0F[0x02], B0F[0x03] = descriptorPart, descriptorPart
 
 	-- CMC/CLC/STC/CLD/STD
 	local function flagOp(clear: number, set: number, flip: number): Builder

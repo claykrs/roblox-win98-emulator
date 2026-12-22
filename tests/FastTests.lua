@@ -274,7 +274,7 @@ local function program(spec)
 		end
 		local regs =
 			{ 0x11, 0x22, 0x33, 0x44, if spec.protected then 0x70000 else 0x8000, 0x55, 0x66, 0x77 }
-		for chunk = 1, 7 do
+		for _, chunk in { 1, 2, 3, 4, 5, 6, 7, 400 } do
 			local machines = {}
 			for i, slow in { false, true } do
 				local m = build(slow, deps, if spec.disk then spec.disk() else nil)
@@ -385,6 +385,30 @@ local function paged(m, pages)
 	m.cpu.cr0 = 0x80000011
 end
 
+-- ESP0 = 60000h for interrupts out of ring 3 and V86 mode.
+local function ringStack(m)
+	local cpu = m.cpu
+	cpu.tr, cpu.trBase, cpu.trLimit, cpu.tr32 = 0x20, 0x1800, 0x67, true
+	m.mem:write32(0x1804, 0x60000)
+	m.mem:write32(0x1808, 0x10)
+end
+local function gate(m, n, offset, access)
+	m.mem:write32(0x1000 + n * 8, 0x80000 + offset)
+	m.mem:write32(0x1004 + n * 8, bit32.bor(CODE, access * 256))
+end
+-- Continue at the start of the code in V86 mode.
+local function virtual86(m, flags)
+	local cpu = m.cpu
+	cpu.flags = flags
+	cpu:loadSeg("cs", CODE / 16)
+	for _, name in { "ds", "es", "fs", "gs" } do
+		cpu:loadSeg(name, REAL_DS / 16)
+	end
+	cpu:loadSeg("ss", 0x3000)
+	cpu.ip = 0
+	buffer.writeu32(cpu.regs, 16, 0x8000)
+end
+
 -- A program loads the timer, runs NOPs, reads the count and spins until IRQ0, all
 -- in one run(): the count must be exact although no device pass is due, and the
 -- interrupt on time although passes are far apart.
@@ -470,24 +494,174 @@ return {
 			},
 			setup = function(m)
 				far(m, REAL_DS + 0x40, 0x28, 0x1000)
-				local cpu = m.cpu
-				cpu.tr, cpu.trBase, cpu.trLimit, cpu.tr32 = 0x20, 0x1800, 0x67, true
-				m.mem:write32(0x1804, 0x60000)
-				m.mem:write32(0x1808, 0x10)
-				cpu.flags = 0x23002
-				cpu:loadSeg("cs", CODE / 16)
-				for _, name in { "ds", "es", "fs", "gs" } do
-					cpu:loadSeg(name, REAL_DS / 16)
-				end
-				cpu:loadSeg("ss", 0x3000)
-				cpu.ip = 0
-				buffer.writeu32(cpu.regs, 16, 0x8000)
+				ringStack(m)
+				virtual86(m, 0x23002)
 			end,
 			check = function(expect, m)
 				expect(m.mem:read32(0x60000 - 36) == 0x1C, "the V86 HLT trapped")
 			end,
 			slowMax = 2,
 		}),
+	},
+	{
+		-- Ring 3 calls ring 0 by INT 10h and 12h (which returns by RETF); INT 11h and
+		-- CLI raise #GP, whose handler adds up the error codes in EBP and skips them.
+		name = "cache: interrupts, faults and returns between ring 3 and ring 0",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "6A 23 68 00 80 06 00 6A 02 6A 1B 68 20 00 01 00 CF", -- iretd to 1B:10020
+				[0x20] = "B9 08 00 00 00 CD 10 9C CD 11 FA 58 CD 12 49 75 F4 CD 13",
+				[0x80] = "43 CF", -- INT 10h: inc ebx; iretd
+				[0x90] = "87 14 24 01 D5 85 D2 5A 74 03 FF 04 24 FF 04 24 CF", -- #GP
+				[0xB0] = "58 5E 83 C4 04 56 50 CB", -- INT 12h: drop EFLAGS; retf
+				[0xE0] = "F4", -- INT 13h
+			},
+			setup = function(m)
+				ringStack(m)
+				m.mem:write32(0x818, 0x0000FFFF)
+				m.mem:write32(0x81C, 0x00CFFB00)
+				m.mem:write32(0x820, 0x0000FFFF)
+				m.mem:write32(0x824, 0x00CFF300)
+				m.cpu.gdtr = { base = 0x800, limit = 0x27 }
+				gate(m, 0x10, 0x80, 0xEE)
+				gate(m, 0x11, 0x90, 0x8E)
+				gate(m, 0x12, 0xB0, 0xEF)
+				gate(m, 0x13, 0xE0, 0xEE)
+				gate(m, 13, 0x90, 0x8E)
+			end,
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x44 + 8, "INT 10h ran 8 times")
+				expect(buffer.readu32(m.cpu.regs, 20) == 0x55 + 8 * 0x8A, "#GP error codes")
+				expect(m.cpu.intCounts[13] == 16, "two #GP per pass")
+			end,
+			slowMax = 6, -- first IRETD, INT 10h, RETF; HLT
+		}),
+	},
+	{
+		-- Every instruction but the JMP traps; the handlers skip two bytes.
+		name = "cache: V86 code below IOPL 3 traps to its monitor",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "B9 34 12 CD 21 9C 90 FA 90 63 C0 FB 90 9D 90 CF 90 EB F0",
+				[0x40] = "83 C4 04 43 83 FB 62 74 05 83 04 24 02 CF F4", -- #GP: 30 times
+				[0x60] = "42 83 04 24 02 CF", -- #UD: inc edx
+			},
+			setup = function(m)
+				ringStack(m)
+				gate(m, 13, 0x40, 0x8E)
+				gate(m, 6, 0x60, 0x8E)
+				virtual86(m, 0x20202)
+			end,
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 8) == 0x33 + 5, "five ARPL traps")
+				expect(m.mem:read32(0x60000 - 36) == 0x0F, "the last trap was IRET")
+			end,
+			slowMax = 3,
+		}),
+	},
+	{
+		name = "cache: LAR, LSL, LAHF, SAHF, MOV CRn and LIDT",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "B9 06 00 00 00 B8 08 00 00 00 0F 02 D8 0F 03 D0", -- lar ebx; lsl edx
+				[0x10] = "66 0F 02 F0 B8 40 00 00 00 0F 03 F8 9F 50 66 B8", -- past the GDT: ZF = 0
+				[0x20] = "10 00 66 0F 03 E8 B4 D5 9E 9C 0F 20 C0 0F 20 D8",
+				[0x30] = "0F 22 D8 0F 01 1D 00 00 02 00 E2 C9 F4", -- mov cr3,eax; lidt; loop
+			},
+			setup = function(m)
+				paged(m, {})
+				m.mem:write16(0x20000, 0xFF)
+				m.mem:write32(0x20002, 0x1000)
+			end,
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0xC09B00, "LAR of the code segment")
+				expect(buffer.readu32(m.cpu.regs, 8) == 0xFFFFFFFF, "LSL of the code segment")
+				expect(m.cpu.idtr.base == 0x1000 and m.cpu.idtr.limit == 0xFF, "IDTR")
+			end,
+			slowMax = 2, -- the first fetch through the new page tables, HLT
+		}),
+	},
+	{
+		-- 62000h is the page table of 400000h, then plain data, then the table again.
+		name = "cache: a page table that became data is stored to directly",
+		run = program({
+			protected = true,
+			setup = function(m)
+				paged(m, {})
+				m.mem:write32(0x60004, 0x62007)
+				m.mem:write32(0x62000, 0x20007)
+				m.mem:write32(0x20000, 0x1111)
+				m.mem:write32(0x21000, 0x2222)
+				m.mem:write32(0x810, 0x0000FFFF)
+				m.mem:write32(0x814, 0x00CF9300)
+				m.cpu:loadSeg("ds", 0x10)
+			end,
+			code = {
+				[0x00] = "8B 1D 00 00 40 00 0F 20 D8 0F 22 D8", -- mov ebx,[400000h]; reload cr3
+				[0x0C] = "B9 14 00 00 00 89 0C 8D 00 20 06 00 E2 F7", -- 20 stores into 62004h...
+				[0x1A] = "8B 15 00 00 40 00", -- mov edx,[400000h]
+				[0x20] = "C7 05 00 20 06 00 07 10 02 00", -- its page is now 21000h
+				[0x2A] = "8B 35 00 00 40 00 F4", -- mov esi,[400000h]
+			},
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x1111, "first walk")
+				expect(buffer.readu32(m.cpu.regs, 8) == 0x1111, "walked again")
+				expect(buffer.readu32(m.cpu.regs, 24) == 0x2222, "the edit is seen at once")
+			end,
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: a code fetch that walks a released page table tracks it again",
+		run = program({
+			protected = true,
+			setup = function(m)
+				paged(m, {})
+				m.mem:write32(0x60004, 0x62007)
+				m.mem:write32(0x62000, 0x20007)
+				m.mem:write16(0x20000, 0xC343) -- inc ebx; ret
+				m.mem:write16(0x21000, 0xC342) -- inc edx; ret
+			end,
+			code = {
+				[0x00] = "E8 FB FF 3E 00", -- call 400000h: inc ebx
+				[0x05] = "0F 20 D8 0F 22 D8", -- reload cr3
+				[0x0B] = "50 58", -- push eax; pop eax
+				[0x0D] = "89 0D 10 20 06 00 89 0D 10 20 06 00", -- two stores into 62010h release it
+				[0x19] = "E8 E2 FF 3E 00", -- call 400000h: its walk is a code fetch
+				[0x1E] = "C7 05 00 20 06 00 07 10 02 00", -- mov dword [62000h], 21007h
+				[0x28] = "E8 D3 FF 3E 00", -- call 400000h: inc edx
+				[0x2D] = "F4", -- hlt
+			},
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x44 + 2, "two calls of the old page")
+				expect(buffer.readu32(m.cpu.regs, 8) == 0x33 + 1, "one call of the new page")
+			end,
+			slowMax = 4,
+		}),
+	},
+	{
+		name = "paging: a page table no walk used since the CR3 load is released",
+		run = function(expect)
+			local m = build(false)
+			seed(m, buffer.create(SIZE), { 0, 0, 0, 0, 0, 0, 0, 0 }, true, 2)
+			paged(m, {})
+			local cpu = m.cpu
+			cpu:read32(0x20000)
+			cpu:write32(0x61FFC, 0)
+			expect(cpu.pfTrack[0x61000], "a table in use stays tracked")
+			cpu:flushTlb()
+			cpu.pfTrack[0x62000] = 2 + (cpu.tlbEpoch - 1) * 4
+			cpu.pfCount += 1
+			cpu:write32(0x62000, 1)
+			expect(not cpu.pfTrack[0x62000], "an unused one is plain data again")
+			expect(cpu.pfTrack[0x61000], "the walk for the store used this one")
+			cpu.pfTrack[0x62000] = 2
+			cpu:write32(0x62000, 2)
+			expect(cpu.pfTrack[0x62000], "an older checkpoint's entry stays until the next walk")
+		end,
 	},
 	{ name = "random 16-bit real mode", run = fuzz(false, 150, 20261) },
 	{ name = "random 32-bit protected mode", run = fuzz(true, 150, 777) },

@@ -143,7 +143,7 @@ export type Cpu = {
 	fastRun: ((limit: number, machine: any) -> number)?,
 	fastAbort: (() -> number)?,
 	fastStats: (() -> { [string]: number })?,
-	pfTrack: { [number]: number },
+	pfTrack: { [number]: number | false },
 	pfCount: number,
 	baseOperand32: boolean,
 	baseAddress32: boolean,
@@ -247,6 +247,7 @@ export type Cpu = {
 	flushTlb: (self: Cpu) -> (),
 	flushTlbPage: (self: Cpu, addr: number) -> (),
 	trackPageFrame: (self: Cpu, frame: number, kind: number) -> (),
+	releasePageFrame: (self: Cpu, frame: number) -> boolean,
 	invalidatePageTableWrite: (self: Cpu, addr: number, value: number, size: number) -> (),
 	pageFault: (
 		self: Cpu,
@@ -665,18 +666,35 @@ end
 -- Remember which physical frames back page directories and page tables so
 -- stores into them can invalidate the entries that map through the changed
 -- slot. Frames outside RAM are skipped: stores there are open bus anyway.
+-- An entry is the kind (1 directory, 2 table, 3 both) + 4 * the epoch of the
+-- last walk through the frame.
 function Cpu.trackPageFrame(self: Cpu, frame: number, kind: number)
 	if frame >= self.mem.size then
 		return
 	end
 	const old = self.pfTrack[frame]
-	if old == nil then
-		self.pfTrack[frame] = kind
+	const entry = kind + self.tlbEpoch * 4
+	if not old then
+		self.pfTrack[frame] = entry
 		self.pfCount += 1
 		self.tlbGen += 1 -- stores to it may no longer bypass the tracking
-	elseif band(old, kind) == 0 then
-		self.pfTrack[frame] = bor(old, kind)
+	elseif old ~= entry then
+		self.pfTrack[frame] = bor(band(old, 3), entry)
 	end
+end
+
+-- Stop tracking a frame no walk has used since the last full flush: no live
+-- entry maps through it. The OS reuses the page tables of closed programs as
+-- data, which would otherwise stay on the slow store path for good. Entries of
+-- older checkpoints have no epoch (0) and stay until the next walk sets one.
+function Cpu.releasePageFrame(self: Cpu, frame: number): boolean
+	const old = self.pfTrack[frame]
+	if not old or old < 4 or rshift(old, 2) == self.tlbEpoch then
+		return false
+	end
+	self.pfTrack[frame] = false
+	self.pfCount -= 1
+	return true
 end
 
 -- A paged store is about to land inside a tracked page-directory/page-table
@@ -690,7 +708,7 @@ end
 function Cpu.invalidatePageTableWrite(self: Cpu, addr: number, value: number, size: number)
 	const frame = band(addr, 0xFFFFF000)
 	const kind = self.pfTrack[frame]
-	if kind == nil or self.tlb == nil then
+	if not kind or self.tlb == nil or self:releasePageFrame(frame) then
 		return
 	end
 	const at = band(addr, 3)
@@ -712,8 +730,14 @@ function Cpu.invalidatePageTableWrite(self: Cpu, addr: number, value: number, si
 			end
 		end
 		if band(kind, 2) ~= 0 then
-			for dir = 0, 1023 do
-				self.tlb[bor(lshift(dir, 10), slot)] = 0
+			-- Live entries came through the directory as it is now: a store that
+			-- changed one of its slots dropped them. Few slots share a table.
+			const ram = (self.mem :: any).buf
+			const dirBase = band(self.cr3, 0xFFFFF000)
+			for dir = 0, if dirBase < self.mem.size then 1023 else -1 do
+				if band(buffer.readu32(ram, dirBase + dir * 4), 0xFFFFF000) == frame then
+					self.tlb[bor(lshift(dir, 10), slot)] = 0
+				end
 			end
 		end
 		slot += 1
@@ -935,7 +959,7 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 	if self.aborting then
 		return
 	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] then
 		self:invalidatePageTableWrite(phys, value, 1)
 	end
 	const mem = self.mem :: any
@@ -971,7 +995,7 @@ function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] then
 		self:invalidatePageTableWrite(phys, value, 2)
 	end
 	const mem = self.mem :: any
@@ -1007,7 +1031,7 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 	if self.aborting then
 		return
 	end
-	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] ~= nil then
+	if self.pfCount > 0 and self.pfTrack[band(phys, 0xFFFFF000)] then
 		self:invalidatePageTableWrite(phys, value, 4)
 	end
 	const mem = self.mem :: any
