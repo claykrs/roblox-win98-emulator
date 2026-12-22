@@ -794,6 +794,19 @@ local function crossing(first, tail, at, slowMax)
 		slowMax = slowMax,
 	})
 end
+-- Continue at the start of the code in a 16-bit segment, selector 18h + 8 * n with
+-- the n-th limit.
+local function shortSegments(m, limits, n)
+	for i, limit in limits do
+		m.mem:write32(0x810 + i * 8, limit)
+		m.mem:write32(0x814 + i * 8, 0x00009B00)
+		m.mem:write16(0x812 + i * 8, CODE)
+		m.mem:write8(0x814 + i * 8, CODE / 0x10000)
+	end
+	m.cpu.gdtr = { base = 0x800, limit = 0x17 + 8 * #limits }
+	m.cpu:loadSeg("cs", 0x10 + 8 * n)
+	m.cpu.ip = 0
+end
 -- Continue at the start of the code in V86 mode.
 local function virtual86(m, flags)
 	local cpu = m.cpu
@@ -975,6 +988,48 @@ return {
 		-- the cache compares, so it is decoded each time.
 		name = "cache: a long instruction across two pages",
 		run = crossing(0x69, "05 00 00 02 00 01 00 00 00", 5, 4),
+	},
+	{
+		-- The loop's last byte is the segment's last one.
+		name = "cache: a loop at the end of a segment",
+		run = program({
+			protected = true,
+			setup = function(m)
+				shortSegments(m, { 0x25 }, 1)
+			end,
+			code = {
+				[0x00] = "B9 14 00 31 DB EB 19", -- mov cx, 20; xor bx, bx; jmp 20
+				[0x07] = "F4",
+				[0x20] = "43 49 75 FC EB E1", -- inc bx; dec cx; jnz 20; jmp 07
+			},
+			check = function(expect, m)
+				expect(buffer.readu16(m.cpu.regs, 12) == 20, "twenty rounds")
+			end,
+			slowMax = 2,
+		}),
+	},
+	{
+		-- mov ax, 1234 at 30h runs twice where it fits, then in a segment that ends
+		-- one byte before it does.
+		name = "cache: an instruction that sticks out of its segment",
+		run = program({
+			protected = true,
+			setup = function(m)
+				shortSegments(m, { 0x31, 0x36 }, 2)
+			end,
+			code = {
+				[0x00] = "BA 03 00 EB 0B", -- mov dx, 3; jmp 10
+				[0x10] = "4A 74 05 EA 30 00 20 00", -- dec dx; jz 18; jmp 20:30
+				[0x18] = "EA 30 00 18 00", -- jmp 18:30
+				[0x30] = "B8 34 12 EB DB", -- mov ax, 1234; jmp 10
+			},
+			check = function(expect, m)
+				local frame = buffer.readu32(m.cpu.regs, 16)
+				expect(m.mem:read32(frame + 4) == 0x30, "#GP at 30h")
+				expect(m.mem:read16(frame + 8) == 0x18, "in the short segment")
+			end,
+			slowMax = 5,
+		}),
 	},
 	{
 		name = "cache: ports the I/O bitmap opens to V86 code",

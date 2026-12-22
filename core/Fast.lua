@@ -59,7 +59,13 @@ const EA16 = {
 }
 
 type Op = () -> ()
-type Page = { map: buffer, ops: { [number]: Op }, count: number, base: number }
+type Page = {
+	map: buffer,
+	ops: { [number]: Op },
+	lengths: { [number]: number }, -- of those that ran near the end of a segment
+	count: number,
+	base: number,
+}
 -- Decoding is over before anything else runs, so all machines share these.
 const SCRATCH = buffer.create(64)
 local source = SCRATCH -- the buffer that holds the bytes being decoded
@@ -126,7 +132,7 @@ function Fast.new(
 	-- ip + delta of their page and at physical address ip + physDelta.
 	local map = buffer.create(8192)
 	local ops: { [number]: Op } = {}
-	local page: Page = { map = map, ops = ops, count = 0, base = 0 }
+	local page: Page = { map = map, ops = ops, lengths = {}, count = 0, base = 0 }
 	local lo, hi, delta, physDelta = 1, 0, 0, 0
 	local ipMask = 0xFFFF
 	local csLimit = M32
@@ -922,7 +928,7 @@ function Fast.new(
 		local last = ip + 0xFFF - off
 		if last >= limit and (last > limit or limit == mask) then
 			last = math.min(last, limit) - 15 -- as in seat()
-			if ip > last then
+			if last < ip - off then
 				return false
 			end
 		end
@@ -959,7 +965,13 @@ function Fast.new(
 		const key = frame * 2 + (if D32 then 1 else 0)
 		local p = pages[key]
 		if not p then
-			p = { map = buffer.create(8192), ops = {}, count = 0, base = frame * 4096 }
+			p = {
+				map = buffer.create(8192),
+				ops = {},
+				lengths = {},
+				count = 0,
+				base = frame * 4096,
+			}
 			pages[key] = p
 			if not frames[frame] then
 				frames[frame] = true
@@ -984,10 +996,10 @@ function Fast.new(
 		end
 		if hi + delta < 0xFFF or hi == ipMask then
 			-- The segment ends in this page. Entries are shared by every segment
-			-- that maps it, so leave the instructions that may cross this one's
-			-- end to the interpreter.
+			-- that maps it, so miss() checks the length of the instructions that
+			-- may cross this one's end each time.
 			hi -= 15
-			return ip <= hi
+			return lo <= hi
 		end
 		return true
 	end
@@ -4761,22 +4773,35 @@ function Fast.new(
 	end
 
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
+	-- `ip` is above `hi` for the last 15 bytes of a segment that ends in this
+	-- page. An instruction there runs from the cache too if all of it is inside.
 	function miss()
 		if ip < lo or ip > hi then
-			if not seatReal() and not seatCached() then
-				settle()
-				if not seat() then
-					slow()
-					return
+			if lo > hi or ip < lo or ip > hi + 15 or ip + delta > 0xFFF then
+				if not seatReal() and not seatCached() then
+					settle()
+					if not seat() then
+						slow()
+						return
+					end
 				end
 			end
 			const at = r16(map, (ip + delta) * 2)
 			if at ~= 0 then
-				ops[at]()
-				return
+				if ip <= hi then
+					ops[at]()
+					return
+				end
+				const length = page.lengths[at]
+				if length then
+					(if ip + length <= math.min(hi + 16, ipMask) then ops[at] else slow)()
+					return
+				end
 			end
 		end
 		const f = decode(false) or slow
+		const length = dp - ip - physDelta
+		const run = if ip <= hi or ip + length <= math.min(hi + 16, ipMask) then f else slow
 		if cached >= MAX_CACHED then
 			pages = {}
 			frames = {}
@@ -4784,7 +4809,7 @@ function Fast.new(
 			flushes += 1
 			flushData()
 			lo, hi = 1, 0
-			f()
+			run()
 			return
 		end
 		const p = page
@@ -4793,16 +4818,20 @@ function Fast.new(
 			cached -= p.count
 			p.count = 0
 			table.clear(p.ops)
+			table.clear(p.lengths)
 			buffer.fill(p.map, 0, 0)
 		end
 		p.count += 1
 		cached += 1
 		p.ops[p.count] = f
+		if ip > hi then
+			p.lengths[p.count] = length
+		end
 		const start = ip + physDelta
 		w8(marks, rshift(start, 4), 1)
 		w8(marks, rshift(start + 14, 4), 1) -- one is at most 15 bytes
 		w16(p.map, (ip + delta) * 2, p.count)
-		f()
+		run()
 	end
 
 	function execOne()
