@@ -24,7 +24,7 @@ drivers, Sound Blaster 16 WAV and MIDI (OPL3) playback with working volume contr
 `ping`, Internet Explorer over HTTP from the virtual ISP), COM1 and LPT1
 from an MS-DOS Prompt, modem detection on COM1, printing from Windows
 applications, DirectX 6 (DirectDraw, Direct3D in software, DirectSound, DirectInput) on the Cirrus card, a joystick on the gameport, floppies of every 3.5-inch
-format, a Pentium MMX processor, ScanDisk and Disk Defragmenter. See the README
+format, a Pentium MMX processor, a second hard disk, FAT32, ScanDisk and Disk Defragmenter. See the README
 status table; the sections below are the bring-up history.
 
 ## Bring-up history
