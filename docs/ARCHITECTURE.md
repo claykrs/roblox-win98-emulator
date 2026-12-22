@@ -116,6 +116,21 @@ PCI/ACPI behavior.
   buttons)` with positions from -1 to 1, or `setJoystick(nil)` to unplug it.
   `roblox/ui/Input.lua` feeds it from the first gamepad.
 
+## Guest time
+
+- The machine's clock counts instructions: `timerDivisor` of them are one PIT
+  count (1.193182 MHz), and everything timed (PIT, RTC, sound, floppy, CD audio,
+  gameport) runs on those counts. `clock` is the sum, `idleSteps` the steps a
+  halted CPU skipped. With a fixed divisor a run is repeatable, but the guest's
+  clock goes as fast as the host happens to be.
+- `Pacer` keeps guest time at real time. The host calls `advance(dt)` each frame,
+  runs the machine until `caughtUp()` or the frame's budget is used, and reports
+  the times with `measure`. Four times a second the divisor is set to what the
+  host can run (1 to 16, in quarters). Time lost beyond 0.1 s is not made up.
+- The Roblox shell uses it unless `RvpcShellConfig` has `realTime = false`, and
+  shows it as the attributes `RvpcGuestTime` (percent of real time) and
+  `RvpcTimerDivisor`. `win98_run` has it as `--timer-div auto`.
+
 ## Host interface
 
 `Machine.new(deps, config)` receives:

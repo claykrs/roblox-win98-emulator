@@ -156,8 +156,11 @@ export type Machine = typeof(setmetatable(
 		-- Guest instructions retired per PIT/RTC clock tick (1 = the historic
 		-- one-instruction-per-timer-cycle pacing, ~1 MIPS against the 1.19 MHz
 		-- PIT). Win98 SETUP benchmarks IDIV against PIT channel 2 and refuses
-		-- CPUs below 66 MHz, so hosts running it set 2 or more.
+		-- CPUs below 66 MHz, so hosts running it set 2 or more. It may be a
+		-- fraction and may change between run() calls: see core/Pacer.lua.
 		timerDivisor: number,
+		clock: number, -- guest time since power-on, in PIT counts
+		idleSteps: number, -- steps run() spent in a halted CPU
 		devPhase: number,
 		-- Set while run() is active: a port access brings the devices up to date.
 		onPort: ((port: number) -> ())?,
@@ -786,6 +789,8 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	self.irqCount = 0
 	self.int19Count = 0
 	self.timerDivisor = 1
+	self.clock = 0
+	self.idleSteps = 0
 	self.devPhase = 0
 	self.portTouched = false
 	self.timerPhase = 0
@@ -923,7 +928,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 				return self.lpt:in8(port)
 			end
 			if self.gameport and port >= 0x200 and port <= 0x207 then
-				return self.gameport:read(self.cpu.tsc / self.timerDivisor)
+				return self.gameport:read(self.clock)
 			end
 			return 0xFF
 		end,
@@ -1164,7 +1169,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 				return
 			end
 			if self.gameport and port >= 0x200 and port <= 0x207 then
-				self.gameport:fire(self.cpu.tsc / self.timerDivisor)
+				self.gameport:fire(self.clock)
 			end
 		end,
 		out16 = function(port: number, value: number)
@@ -1408,6 +1413,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 		if timerPhase >= timerDivisor then
 			const ticks = timerPhase // timerDivisor
 			timerPhase -= ticks * timerDivisor
+			self.clock += ticks
 			if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
 				speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
 			end
@@ -1466,7 +1472,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 		if sb16 then
 			ticks = math.min(ticks, SB16_TICK - self.sb16Clock)
 		end
-		return math.clamp(ticks * timerDivisor - timerPhase, DEVICE_BATCH, QUIET_BATCH)
+		return math.clamp(math.ceil(ticks * timerDivisor - timerPhase), DEVICE_BATCH, QUIET_BATCH)
 	end
 
 	-- cpu.tsc counts retired instructions, so between passes it tells how far the
@@ -1559,6 +1565,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					ticked = devPhase
 					tick(count)
 				end
+				self.idleSteps += 1
 				if not self:deliverInterrupt() then
 					idle += 1
 					-- Nothing can wake the CPU before the next timer edge: skip to
@@ -1570,18 +1577,19 @@ function Machine.run(self: Machine, maxSteps: number?): number
 							counts = math.min(counts, cmos:ticksToEvent())
 						end
 						local leap = math.min(
-							counts * timerDivisor - timerPhase - 1,
+							math.ceil(counts * timerDivisor - timerPhase) - 1,
 							budget - steps - 1,
 							65535
 						)
 						if sb16 and sb16.active then
 							-- One sound tick at a time, so each block's IRQ is served.
-							leap = math.min(leap, SB16_TICK * timerDivisor)
+							leap = math.min(leap, SB16_TICK * timerDivisor // 1)
 						end
 						if leap > 0 then
 							steps += leap
 							devPhase += leap
 							idle += leap
+							self.idleSteps += leap
 							if cpu.tsc then
 								cpu.tsc += leap
 							end

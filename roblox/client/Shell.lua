@@ -28,6 +28,9 @@ export type Options = {
 	presentRate: number?,
 	maxStepsPerFrame: number?,
 	stepChunk: number?,
+	-- The guest's clock follows real time (core/Pacer.lua). false leaves the
+	-- machine's own timerDivisor alone and runs it as fast as the budget allows.
+	realTime: boolean?,
 	-- Injection hooks: a ready machine, a factory, or a container to search for
 	-- RvpcBoot/Boot/boot/Machine. With none of these, Boot.resolve uses
 	-- ReplicatedStorage and falls back to the diagnostic VGA when nothing loads.
@@ -289,6 +292,13 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 	local maxFrameMs = 0
 	local running = true
 	const frameBudget = FrameBudget.new(cfg)
+	const pacer = if machine
+			and Rvpc.Pacer
+			and cfg.realTime ~= false
+			and type(machine.clock) == "number"
+		then Rvpc.Pacer.new(machine)
+		else nil
+	local clockMark = if machine then machine.clock else nil
 	const presentInterval = 1 / (cfg.presentRate or 60)
 
 	local function statusText(): string
@@ -351,6 +361,9 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				const maxSteps = cfg.maxStepsPerFrame or 250000
 				const chunk = cfg.stepChunk or 500
 				local frameSteps = 0
+				if pacer then
+					pacer:advance(dt)
+				end
 				repeat
 					const ran = machine:run(chunk)
 					frameSteps += ran
@@ -358,8 +371,14 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 					if ran < chunk then
 						break
 					end
-				until frameSteps >= maxSteps or os.clock() - started >= budget
-				machineMs = (os.clock() - started) * 1000
+				until frameSteps >= maxSteps
+					or os.clock() - started >= budget
+					or (pacer and pacer:caughtUp())
+				const used = os.clock() - started
+				machineMs = used * 1000
+				if pacer then
+					pacer:measure(dt, budget, used, frameSteps)
+				end
 			end
 			lineTime += dt
 			screenTime += dt
@@ -418,6 +437,14 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 				gui:SetAttribute("RvpcPollMs", math.floor(pollMsTotal / frames * 100) / 100)
 				gui:SetAttribute("RvpcStepsPerS", math.floor((steps - stepsMark) / statusTime))
 				gui:SetAttribute("RvpcMaxFrameMs", math.floor(maxFrameMs * 10) / 10)
+				if clockMark then
+					-- Guest time against real time in percent, and the instructions
+					-- the guest gets for each PIT count.
+					const passed = (machine.clock - clockMark) / 1193182 / statusTime
+					gui:SetAttribute("RvpcGuestTime", math.floor(passed * 100 + 0.5))
+					gui:SetAttribute("RvpcTimerDivisor", machine.timerDivisor)
+					clockMark = machine.clock
+				end
 				maxFrameMs = 0
 				machineMsTotal = 0
 				pollMsTotal = 0

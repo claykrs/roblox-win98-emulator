@@ -56,6 +56,7 @@ local Uart = require("../core/Uart")
 local Lpt = require("../core/Lpt")
 local Gameport = require("../core/Gameport")
 local Machine = require("../core/Machine")
+local Pacer = require("../core/Pacer")
 local Snapshot = require("../core/Snapshot")
 
 local opts = {
@@ -758,7 +759,10 @@ local function react(screen)
 end
 
 -- --timer-div N: guest steps per PIT count (default 2), applied after --load.
-if opts.timerDiv then
+-- "auto" keeps guest time at real time while the CPU is busy, whatever the speed of
+-- this PC; such a run is not repeatable.
+local pacer = if opts.timerDiv == "auto" then Pacer.new(m) else nil
+if opts.timerDiv and not pacer then
 	m.timerDivisor = opts.timerDiv
 end
 -- --steps N: run N million steps past the loaded checkpoint (relative; --budget is absolute).
@@ -2323,7 +2327,13 @@ local function advance(limit)
 	-- Runs until st.executed reaches `limit`; returns a stop reason or nil.
 	while st.executed < limit do
 		local ok, result = pcall(function()
-			return m:run(math.min(1_000_000, limit - st.executed))
+			local t0 = os.clock()
+			local ran = m:run(math.min(1_000_000, limit - st.executed))
+			if pacer then
+				local seconds = os.clock() - t0
+				pacer:measure(seconds, seconds, seconds, ran)
+			end
+			return ran
 		end)
 		if not ok then
 			print(("FAULT after %d steps: %s"):format(st.executed, tostring(result)))

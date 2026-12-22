@@ -29,5 +29,6 @@ Rvpc.Uart = require(script.Uart)
 Rvpc.Lpt = require(script.Lpt)
 Rvpc.Gameport = require(script.Gameport)
 Rvpc.Machine = require(script.Machine)
+Rvpc.Pacer = require(script.Pacer)
 
 return Rvpc
