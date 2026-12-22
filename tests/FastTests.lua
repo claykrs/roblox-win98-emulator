@@ -1269,6 +1269,14 @@ return {
 		}),
 	},
 	{
+		name = "cache: the flags after an 8-bit DIV and IDIV",
+		run = program({
+			-- cmp ax, ax leaves the flags pending; pushf after each division
+			code = { [0x00] = "B8 05 00 B3 02 39 C0 F6 F3 9C 30 E4 39 C0 F6 FB 9C 31 C0 F6 F3 9C" },
+			slowMax = 1,
+		}),
+	},
+	{
 		name = "cache: ring-0 PUSHA, POPA, POPF, STI, ENTER, POP SS, BTS, DIV and IN",
 		run = program({
 			protected = true,

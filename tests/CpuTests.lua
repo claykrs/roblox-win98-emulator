@@ -278,6 +278,20 @@ T("div_byte", {
 	end,
 })
 
+-- KERNEL32's test for a Cyrix: SAHF, 5 / 2, LAHF. AH = 02 (no flag changed) is a Cyrix.
+for name, divide in { div = 0xF3, idiv = 0xFB } do
+	T(name .. "_byte_changes_the_flags", {
+		setup = function(m)
+			putCode(m, { 0x33, 0xC0, 0x9E, 0xB8, 0x05, 0x00, 0xBB, 0x02, 0x00, 0xF6, divide, 0x9F })
+			fresh(m)
+		end,
+		check = function(_m, cpu, expect)
+			expect(cpu:rb(0) == 2, "AL=" .. cpu:rb(0))
+			expect(cpu:rb(4) == 0xD6, "AH=" .. cpu:rb(4))
+		end,
+	})
+end
+
 T("div_byte_overflow_interrupt0", {
 	setup = function(m)
 		putCode(m, { 0xB8, 0x00, 0x04, 0xB3, 0x01, 0xF6, 0xF3 }) -- AX=1024, BL=1, DIV BL

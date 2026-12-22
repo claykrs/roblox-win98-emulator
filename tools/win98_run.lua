@@ -858,6 +858,9 @@ if opts.keys then
 			-- set the buttons (1 left, 2 right); split into packets of at most 4. dx/dy are screen pixels: Windows 98 moves the pointer two
 			-- pixels per count at its default speed, so the runner sends half as many counts.
 			local mdx, mdy, mb = string.match(name, "^MOUSE:(%-?%d+),(%-?%d+),?(%d*)$")
+			-- {WAIT:N}: N key gaps without a key. Windows 98 does not bring a program to the
+			-- front if a key was pressed while it started.
+			local wait = string.match(name, "^WAIT:(%d+)$")
 			local joy = string.match(name, "^JOY:(.+)$")
 			if joy then
 				table.insert(keyQueue, {})
@@ -867,6 +870,10 @@ if opts.keys then
 				keyMode[#keyQueue] = "MOUSE"
 				mouseArgs[#keyQueue] =
 					{ tonumber(mdx) :: number, tonumber(mdy) :: number, tonumber(mb) or 0 }
+			elseif wait then
+				for _ = 1, tonumber(wait) :: number do
+					table.insert(keyQueue, {})
+				end
 			elseif mods == "HOLD" or mods == "UP" then
 				table.insert(keyQueue, { NAMED[key] or SCAN[string.lower(key)] })
 				keyMode[#keyQueue] = mods

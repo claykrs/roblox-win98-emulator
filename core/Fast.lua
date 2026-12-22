@@ -3650,6 +3650,11 @@ function Fast.new(
 		end
 		cpu.flags = if on then bor(cpu.flags, 0x801) else band(cpu.flags, 0xFFFFF7FE)
 	end
+	-- DIV8_FLAGS in core/Cpu.lua: it sets every arithmetic flag, so a pending one is dropped
+	local function div8Flags()
+		lk = 0
+		cpu.flags = bor(band(cpu.flags, 0xFFFFFFFE), 0x8D4)
+	end
 	-- 32x32 -> 64, as low and high halves. Every partial product is exact.
 	local function mul32(a: number, b: number): (number, number)
 		const high = rshift(a, 16) * b
@@ -3757,6 +3762,7 @@ function Fast.new(
 						end
 						w8(R, 0, num // v)
 						w8(R, 1, num % v)
+						div8Flags()
 					else
 						const dv = if v >= 0x80 then v - 0x100 else v
 						local num = r16(R, 0)
@@ -3770,6 +3776,7 @@ function Fast.new(
 						end
 						w8(R, 0, band(q, 0xFF))
 						w8(R, 1, band(num - q * dv, 0xFF))
+						div8Flags()
 					end
 				else
 					const v = if isReg then r16(R, reg) else rd16(sg, off)

@@ -4150,6 +4150,11 @@ local function div64by32(hi: number, lo: number, divisor: number): (number, numb
 	return quotient, remainder
 end
 
+-- An 8-bit DIV or IDIV leaves OF, SF, ZF, AF and PF set and CF clear. Intel
+-- calls them undefined, but only a Cyrix keeps them: programs that divide 5 by 2
+-- to tell the two apart (Windows' KERNEL32 and NetMeeting have the code) rely on it.
+const DIV8_FLAGS = 0x8D4
+
 local function group3(cpu: any, w: boolean)
 	const e = C_modrm(cpu)
 	const op = e.reg
@@ -4258,6 +4263,7 @@ local function group3(cpu: any, w: boolean)
 			end
 			C_wb(cpu, 0, math.floor(n / dv))
 			C_wb(cpu, 4, n % dv)
+			cpu.flags = bor(band(cpu.flags, 0xFFFFFFFE), DIV8_FLAGS)
 		end
 	else
 		if width == 32 then
@@ -4327,6 +4333,7 @@ local function group3(cpu: any, w: boolean)
 			end
 			C_wb(cpu, 0, band(q, 0xFF))
 			C_wb(cpu, 4, band(r, 0xFF))
+			cpu.flags = bor(band(cpu.flags, 0xFFFFFFFE), DIV8_FLAGS)
 		end
 	end
 end
