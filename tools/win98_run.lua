@@ -16,6 +16,7 @@
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
+-- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
 
@@ -73,6 +74,33 @@ local audioBytes = 0
 -- Bytes the guest sent out of COM1 and LPT1 since the run started.
 local com1Out: { string } = {}
 local lptOut: { string } = {}
+-- --com1-modem: bytes waiting for the guest, and the command line it is typing.
+local modemReply: { number } = {}
+local modemLine = ""
+local modemEcho = true
+
+local function modemReceive(value: number)
+	if modemEcho then
+		table.insert(modemReply, value)
+	end
+	if value ~= 0x0D then
+		modemLine ..= string.char(value)
+		return
+	end
+	local command = string.upper(modemLine)
+	modemLine = ""
+	if not string.find(command, "AT", 1, true) then
+		return
+	end
+	if string.find(command, "E0", 1, true) then
+		modemEcho = false
+	elseif string.find(command, "E1", 1, true) then
+		modemEcho = true
+	end
+	for _, byte in { string.byte("\r\nOK\r\n", 1, -1) } do
+		table.insert(modemReply, byte)
+	end
+end
 
 local function build()
 	local bootImage = if fs.isFile(opts.boot)
@@ -119,6 +147,12 @@ local function build()
 		serial = {
 			writeByte = function(_, value: number)
 				table.insert(com1Out, string.char(value))
+				if opts.com1Modem then
+					modemReceive(value)
+				end
+			end,
+			readByte = function(): number?
+				return table.remove(modemReply, 1)
 			end,
 		},
 		printer = {
