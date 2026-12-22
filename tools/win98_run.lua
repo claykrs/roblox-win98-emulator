@@ -821,10 +821,18 @@ local NAMED = {
 	ALT = 0x38,
 	SHIFT = 0x2A,
 	CTRL = 0x1D,
-	F1 = 0x3B,
-	F8 = 0x42,
+	HOME = 0x47,
+	END = 0x4F,
+	PGUP = 0x49,
+	PGDN = 0x51,
+	INS = 0x52,
 	DEL = 0x53,
+	F11 = 0x57,
+	F12 = 0x58,
 }
+for n = 1, 10 do
+	NAMED["F" .. n] = 0x3A + n
+end
 local keyQueue: { { number } } = {}
 local keyMode: { [number]: string } = {}
 local mouseArgs: { [number]: { number } } = {}
@@ -885,7 +893,7 @@ if opts.keys then
 				table.insert(combo, NAMED[key] or SCAN[string.lower(key)])
 				table.insert(keyQueue, combo)
 			else
-				table.insert(keyQueue, { NAMED[name] })
+				table.insert(keyQueue, { (assert(NAMED[name], "--keys: no key {" .. name .. "}")) })
 			end
 			i = j + 1
 		else

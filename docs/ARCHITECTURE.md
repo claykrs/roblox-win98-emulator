@@ -106,7 +106,9 @@ PCI/ACPI behavior.
   every 24 PIT counts (49716 Hz). It does not go through the SB16 mixer.
 - `config.audioSink(samples, format)` gets all four as WAV samples; `format`
   gives the source ("dsp", "fm", "cd" or "speaker"), rate, channels and bits
-  (`Sb16.Format`).
+  (`Sb16.Format`), with what the mixer's volume and tone controls do to it.
+  `Sb16.mixdown` applies that, once per block and in order, since the tone
+  filters carry over.
 
 ## Joystick
 
