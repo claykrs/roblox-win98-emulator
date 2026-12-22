@@ -608,3 +608,13 @@ branch with natural lowercase messages.
 
 - **Limit:** a 4 kHz timer interrupt in a DOS box asks more of Windows than ~3 M guest steps/s can give. Windows then offers MS-DOS mode for the program ("SB may not run well unless it is run in MS-DOS mode").
 - `win98_run --wav` writes sound at another rate than the source's first to its own file, because one WAV has one rate.
+
+## Update (2026-12-21, MS-DOS mode and real-mode speed)
+- **"Restart in MS-DOS mode" works:** Windows leaves protected mode and COMMAND.COM shows `C:\WINDOWS>`; `ver`, `mem` (604 KB free) and Sound Blaster programs run, and `exit` restarts Windows to the desktop (`docs/images/win98-msdos-mode.png`). Direct DAC playback from an 8 kHz timer interrupt, too much for a DOS box, gives 1001 Hz for the 1000 Hz test tone and 8000 samples in 18 ticks there. `D:` is missing because the disk's `CONFIG.SYS` loads no CD-ROM driver.
+- **It was slow, though:** 2.3 M steps/s against 7 M/s for the desktop. Almost no instruction went to the interpreter (76 in 10 M); the cost was inside `core/Fast.lua`:
+  - 26% of all steps were stores and 8% loads that missed the data TLB. It refused everything from A0000 to FFFFF, so each push and pop on SeaBIOS's stack at EA000 took the long way. Pages there now go into the TLB if they are RAM, and into the write TLB only while the PAM registers leave them unlocked; a changed lock flushes it.
+  - DOS keeps code, data and stack in the same pages, and each store there searched the page's decoded instructions. One byte per 16 bytes of RAM now records whether an instruction may lie there.
+  - 9% of steps moved the code window. A real-mode INT, far call or return reloaded all six segments and validated the page again; now only CS changes, and a page that already holds decoded code is reused.
+- **Result:** 4.7 M steps/s in MS-DOS mode, 4.2 instead of 2.6 M/s for the first 60 M steps after power-on (BIOS and DOS), 7.6 instead of 7.0 M/s for a desktop with a DOS box.
+- **Checked:** `tools/lockstep.lua` is identical over 15 M steps on each of four checkpoints (the DOS prompt, `exit` restarting Windows, the kernel starting, a desktop with a DOS box). It now compares the base a lazily loaded real-mode segment is going to have. Two new tests in `tests/FastTests.lua` patch the tail of an instruction and lock a cached BIOS page.
+- `win98_run --bench N --bench-run 1 --slow-hist 1` lists the instructions the cache hands to the interpreter.

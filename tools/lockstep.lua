@@ -84,7 +84,10 @@ local function dump(m): string
 		out[#out + 1] = ("%08x"):format(buffer.readu32(c.regs, i * 4))
 	end
 	for _, name in SEGS do
-		out[#out + 1] = ("%s=%04x/%08x"):format(name, c[name], c.segBase[name])
+		-- A real-mode INT in the interpreter only assigns the selector; the base
+		-- follows on first use.
+		local base = if c.segSel[name] ~= c[name] then c[name] * 16 else c.segBase[name]
+		out[#out + 1] = ("%s=%04x/%08x"):format(name, c[name], base)
 	end
 	return table.concat(out, " ")
 end

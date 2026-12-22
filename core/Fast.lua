@@ -128,6 +128,12 @@ function Fast.new(
 
 	local seenCr0, seenEpoch, seenGen, seenSeg = -1, -1, -1, -1
 	local seenA20 = false
+	local seenLock = -1
+
+	-- One byte per 16 bytes of RAM: a decoded instruction may cover some of them.
+	-- DOS keeps code, data and stack in the same pages, so most stores into a
+	-- page with decoded code hit none of it.
+	const marks = buffer.create(rshift(mem.size, 4) + 1)
 
 	----------------------------------------------------------------- flags
 	local function syncFlags()
@@ -305,8 +311,19 @@ function Fast.new(
 			phys = band(phys, 0xFFEFFFFF)
 		end
 		const base = band(phys, 0xFFFFF000)
-		if not (base < 0xA0000 or base >= 0x100000) or base + 0xFFF >= mem.size then
+		if base + 0xFFF >= mem.size then
 			return
+		end
+		if base >= 0xA0000 and base < 0x100000 then
+			-- The BIOS shadow and its private stack are RAM too, but guests lock
+			-- parts of them against stores.
+			if
+				base < 0xC0000
+				or not mem:isRam(base, 0x1000)
+				or (write and mem:isLowRomLocked(base))
+			then
+				return
+			end
 		end
 		if write then
 			if cpu.pfTrack[base] ~= nil then
@@ -544,6 +561,7 @@ function Fast.new(
 			or cpu.tlbEpoch ~= seenEpoch
 			or cpu.tlbGen ~= seenGen
 			or mem.a20 ~= seenA20
+			or mem.lowRomLockMask ~= seenLock
 		then
 			if band(bxor(cr0, seenCr0), 1) ~= 0 then
 				seenSeg = -1
@@ -552,6 +570,7 @@ function Fast.new(
 			seenEpoch = cpu.tlbEpoch
 			seenGen = cpu.tlbGen
 			seenA20 = mem.a20
+			seenLock = mem.lowRomLockMask
 			flushData()
 			lo, hi = 1, 0
 		end
@@ -576,6 +595,40 @@ function Fast.new(
 		else
 			RT, WT, CT = rtS, wtS, ctS
 		end
+	end
+
+	-- seat() for the usual real-mode case: a page that already holds decoded
+	-- code. Nothing can fault, so the CPU object need not be current.
+	local function seatReal(): boolean
+		const cr0 = cpu.cr0
+		if
+			band(cr0, 0x80000001) ~= 0
+			or ip > 0xFFFF
+			or cpu.segSel.cs ~= cpu.cs
+			or mem.protectStart ~= nil
+		then
+			return false
+		end
+		const lin = rf64(S, SEG_CS) + ip
+		const phys = if mem.a20 then lin else band(lin, 0xFFEFFFFF)
+		const p = pages[rshift(phys, 12) * 2]
+		if not p then
+			return false
+		end
+		const off = band(phys, 0xFFF)
+		const last = ip + 0xFFF - off
+		if last >= 0xFFFF then
+			return false -- the segment ends in this page
+		end
+		physDelta = phys - ip
+		ipMask = 0xFFFF
+		D32 = false
+		page = p
+		map = p.map
+		ops = p.ops
+		delta = off - ip
+		lo, hi = math.max(ip - off, 0), last
+		return true
 	end
 
 	-- Point the code window at the page holding `ip`. May raise the code fetch's
@@ -627,6 +680,13 @@ function Fast.new(
 	-- have changed. One is at most 15 bytes, so only starts that close before
 	-- the store can cover it.
 	function dropCode(phys: number, size: number)
+		if
+			size <= 16
+			and r8(marks, rshift(phys, 4)) == 0
+			and r8(marks, rshift(phys + size - 1, 4)) == 0
+		then
+			return
+		end
 		for frame = rshift(phys, 12), rshift(phys + size - 1, 12) do
 			if frames[frame] then
 				const first = math.max(phys - 14 - frame * 4096, 0)
@@ -2222,10 +2282,22 @@ function Fast.new(
 		cpu.segLimit.cs = 0xFFFF
 		cpu.segAccess.cs = 0x9B
 		cpu.segFlags.cs = 0
+		const current = cpu.segGen == seenSeg
 		cpu.segGen += 1
 		ip = target
-		cpu.ip = target
-		after()
+		if not current or (target == 0xFFF0 and selector == 0xF000) then
+			cpu.ip = target
+			after()
+			return
+		end
+		-- Only CS changed, so the other segment records stand.
+		seenSeg = cpu.segGen
+		wf64(S, SEG_CS, selector * 16)
+		wf64(S, SEG_CS + 8, 0)
+		wf64(S, SEG_CS + 16, math.huge)
+		csLimit = 0xFFFF
+		ipMask = 0xFFFF
+		lo, hi = 1, 0
 	end
 	local function farCall(start: number, op: number): Op?
 		const target = nextImm()
@@ -2306,6 +2378,8 @@ function Fast.new(
 				cpu.irqDelay = 1
 			end
 			realCs(selector, target)
+			cpu.ip = ip
+			after() -- the flags may let an interrupt in or start single steps
 		end
 	end
 	B[0xCD] = function(start: number): Op?
@@ -2314,6 +2388,22 @@ function Fast.new(
 		return function()
 			if band(cpu.cr0, 1) ~= 0 then
 				slow()
+				return
+			end
+			const target, selector = r16(MEM, vector * 4), r16(MEM, vector * 4 + 2)
+			if cpu.defaultInts[vector] == nil and bor(target, selector) ~= 0 and vector ~= 0x19 then
+				if lk ~= 0 then
+					syncFlags()
+				end
+				const flags = cpu.flags
+				push16(band(flags, 0xFFFF))
+				push16(cpu.cs)
+				push16(band(ip + len, 0xFFFF))
+				cpu.flags = bor(band(flags, 0xFFFFFCFF), 2)
+				cpu.faultIP = nil
+				cpu.faultCS = nil
+				cpu.intCounts[vector] = (cpu.intCounts[vector] or 0) + 1
+				realCs(selector, target)
 				return
 			end
 			enter(ip + len)
@@ -3327,10 +3417,12 @@ function Fast.new(
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
 	function miss()
 		if ip < lo or ip > hi then
-			settle()
-			if not seat() then
-				slow()
-				return
+			if not seatReal() then
+				settle()
+				if not seat() then
+					slow()
+					return
+				end
 			end
 			const at = r16(map, (ip + delta) * 2)
 			if at ~= 0 then
@@ -3360,6 +3452,9 @@ function Fast.new(
 		p.count += 1
 		cached += 1
 		p.ops[p.count] = f
+		const start = ip + physDelta
+		w8(marks, rshift(start, 4), 1)
+		w8(marks, rshift(start + 14, 4), 1) -- one is at most 15 bytes
 		w16(p.map, (ip + delta) * 2, p.count)
 		f()
 	end

@@ -1088,6 +1088,34 @@ if opts.benchParts then
 	process.exit(0)
 end
 
+-- --slow-hist 1: with --bench N --bench-run 1, count the instructions core/Fast.lua hands
+-- to the interpreter and print the opcodes that do it most.
+local slowHist: { [string]: number }? = nil
+if opts.slowHist then
+	local hist: { [string]: number } = {}
+	slowHist = hist
+	-- On the class, not the instance: an instance override turns the cache off.
+	local class = getmetatable(m.cpu :: any).__index
+	local orig = class.executeStep
+	class.executeStep = function(self)
+		local at = self.segBase.cs + self.ip
+		local ok, text = pcall(function()
+			local parts = {}
+			local mem = m.mem
+			for i = 0, 3 do
+				parts[#parts + 1] = ("%02X"):format(mem:read8(probePhys(self, at + i)))
+			end
+			return table.concat(parts, " ")
+		end)
+		local key = ("%s %s"):format(
+			if bit32.band(self.flags, 0x20000) ~= 0 then "V86" else "   ",
+			if ok then text else "??"
+		)
+		hist[key] = (hist[key] or 0) + 1
+		return orig(self)
+	end
+end
+
 if opts.bench then
 	local n = tonumber(opts.bench) :: number
 	local t0 = os.clock()
@@ -1108,6 +1136,21 @@ if opts.bench then
 			n / dt / 1e6
 		)
 	)
+	if slowHist then
+		local rows = {}
+		local total = 0
+		for key, count in slowHist do
+			total += count
+			rows[#rows + 1] = { key, count }
+		end
+		table.sort(rows, function(x, y)
+			return x[2] > y[2]
+		end)
+		print(("SLOW %d (%.2f%%)"):format(total, total / n * 100))
+		for i = 1, math.min(40, #rows) do
+			print(("SLOW %s %d"):format(rows[i][1], rows[i][2]))
+		end
+	end
 	process.exit(0)
 end
 

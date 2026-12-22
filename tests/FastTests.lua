@@ -546,4 +546,42 @@ return {
 			slowMax = 1,
 		}),
 	},
+	{
+		-- The jump at 2Fh is the only code that reaches into 30h-3Fh, and the store
+		-- lands there.
+		name = "cache: a store into the tail of a decoded instruction drops it",
+		run = program({
+			code = {
+				[0x00] = "EB 2D", -- jmp 2Fh
+				[0x2F] = "E9 1E 00", -- jmp 50h, then 60h
+				[0x50] = "43 2E 80 06 30 00 10 EB D6", -- inc bx; add byte cs:[30h], 10h; jmp 2Fh
+				[0x60] = "42 F4", -- inc dx; hlt
+			},
+			slowMax = 1,
+		}),
+	},
+	{
+		name = "cache: the BIOS area is cached RAM until the chipset locks it",
+		run = function(expect)
+			local deps = { Memory = Memory, Cpu = Cpu }
+			local code = buffer.create(SIZE)
+			buffer.fill(code, 0, 0xF4)
+			-- mov ax, 0C800h; mov es, ax; inc word es:[0]; mov bx, es:[0]; jmp back
+			for i, byte in hex("B8 00 C8 8E C0 26 FF 06 00 00 26 8B 1E 00 00 EB F4") do
+				buffer.writeu8(code, i - 1, byte)
+			end
+			local m = build(false, deps)
+			seed(m, code, { 0, 0, 0, 0, 0x8000, 0, 0, 0 }, false, 2)
+			m.mem:write16(0xC8000, 0)
+			m:run(2 + 3 * 100)
+			expect(m.mem:read16(0xC8000) == 100, "100 stores")
+			m.mem:setLowRomLockMask(bit32.lshift(1, 2)) -- C8000-CBFFF
+			m:run(3 * 100)
+			expect(m.mem:read16(0xC8000) == 100, "locked: stores are dropped")
+			expect(buffer.readu16(m.cpu.regs, 12) == 100, "locked: loads still see the RAM")
+			m.mem:setLowRomLockMask(0)
+			m:run(3 * 100)
+			expect(m.mem:read16(0xC8000) == 200, "unlocked again")
+		end,
+	},
 }
