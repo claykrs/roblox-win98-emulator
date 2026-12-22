@@ -3052,6 +3052,7 @@ function Vga.snapshotRegionRGBA(
 		end
 	end
 	if vbe and self.cirrus then
+		self.cirrus:drawVideo(x0, y0, x1, y1)
 		self.cirrus:drawCursor(x0, y0, x1, y1)
 	end
 	return self.rgba

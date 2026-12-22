@@ -475,6 +475,215 @@ T("snapshot_round_trip", function(expect)
 	expect(rawget(target.vga, "read8") ~= nil, "handlers still installed")
 end)
 
+-- The 800x600 16bpp desktop with a video window at (100, 50), 8x4 pixels, that
+-- shows video memory from 0x200000 with 64 bytes a line.
+local function videoMachine(format)
+	const m = machine()
+	const vga = m.vga
+	program(vga, SEQ_800x600x16, CRTC_800x600x16, 0xE1)
+	for _, word in
+		{
+			0x0031,
+			0x0032,
+			0x3233, -- 100 pixels = 50 dwords
+			0x0434, -- 8 pixels
+			0x0435,
+			0x0036,
+			0x3237,
+			0x3538, -- the last line, 53
+			0x0039,
+			0x003A,
+			0x003B,
+			0x083C,
+			0x083D,
+			0x005D,
+		}
+	do
+		crtc(vga, word % 256, word // 256)
+	end
+	crtc(vga, 0x3E, format * 2 + 1)
+	return m
+end
+
+local function pixel(vga, x, y)
+	return band(buffer.readu32(vga:snapshotRGBA(), (y * 800 + x) * 4), 0xFFFFFF)
+end
+
+local function near(color, red, green, blue)
+	return math.abs(color % 256 - red) <= 2
+		and math.abs(color // 256 % 256 - green) <= 2
+		and math.abs(color // 65536 - blue) <= 2
+end
+
+T("video_registers", function(expect)
+	const vga = machine().vga
+	local wrong = {}
+	for index = 0x31, 0x5E do
+		crtc(vga, index, 0x25)
+		local want = 0x25
+		if index == 0x3F then
+			want = 0x21 -- status and reserved bits
+		elseif index >= 0x40 and index < 0x50 then
+			want = 0xFF
+		end
+		if vga:in8(0x3D5) ~= want then
+			wrong[#wrong + 1] = ("%02X"):format(index)
+		end
+	end
+	expect(#wrong == 0, "CR31-CR5E read back: " .. table.concat(wrong, " "))
+	for _, index in { 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F } do
+		gfx(vga, index, 0x40 + index)
+		expect(vga:in8(0x3CF) == 0x40 + index, ("GR%02X reads back"):format(index))
+	end
+end)
+
+T("video_window_position", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	for offset = 0, 4 * 64 - 4, 4 do
+		m.mem:write32(0xE0200000 + offset, 0xF800F800) -- red
+	end
+	m.mem:write16(0xE0200000 + 64 * 3 + 14, 0x001F) -- the last pixel is blue
+	expect(pixel(vga, 100, 50) == 0x0000FF, "first pixel")
+	expect(pixel(vga, 107, 53) == 0xFF0000, "last pixel")
+	for _, at in { { 99, 50 }, { 100, 49 }, { 108, 53 }, { 107, 54 } } do
+		expect(pixel(vga, at[1], at[2]) == 0, ("graphics at %d,%d"):format(at[1], at[2]))
+	end
+	crtc(vga, 0x5D, 0x22) -- one pixel to the right and one wider
+	expect(pixel(vga, 100, 50) == 0 and pixel(vga, 101, 50) == 0x0000FF, "CR5D moves it")
+	expect(pixel(vga, 109, 50) == 0x0000FF and pixel(vga, 110, 50) == 0, "CR5D widens it")
+	crtc(vga, 0x3E, 0x0A)
+	expect(pixel(vga, 101, 50) == 0, "off shows the graphics")
+end)
+
+T("video_formats", function(expect)
+	const m = videoMachine(0)
+	const vga = m.vga
+	const base = 0xE0200000
+	-- U Y0 V Y1: a red and a black pixel in CCIR 601.
+	m.mem:write32(base, 0x10F0515A)
+	expect(near(pixel(vga, 100, 50), 255, 0, 0), ("UYVY red %06X"):format(pixel(vga, 100, 50)))
+	expect(pixel(vga, 101, 50) % 256 < 200, "UYVY second luminance")
+	m.mem:write32(base, 0xEB801080)
+	expect(near(pixel(vga, 100, 50), 0, 0, 0), "UYVY black")
+	expect(near(pixel(vga, 101, 50), 255, 255, 255), "UYVY white")
+	crtc(vga, 0x5B, 0x10)
+	expect(near(pixel(vga, 100, 50), 19, 19, 19), "CR5B brightens")
+	crtc(vga, 0x5B, 0x00)
+
+	crtc(vga, 0x3E, 0x03) -- AccuPak: Y3 Y2 Y1 Y0 U V, 5, 5, 5, 5, 6 and 6 bits
+	m.mem:write32(base, bit32.bor(0x820, bit32.lshift(2, 12), bit32.lshift(16, 22)))
+	expect(near(pixel(vga, 100, 50), 0, 0, 0), "AccuPak Y0")
+	expect(near(pixel(vga, 102, 50), 130, 130, 130), "AccuPak Y2")
+
+	crtc(vga, 0x3E, 0x05) -- palette
+	vga:out8(0x3C8, 0x42)
+	for _, value in { 63, 0, 63 } do
+		vga:out8(0x3C9, value)
+	end
+	m.mem:write8(base + 1, 0x42)
+	expect(pixel(vga, 101, 50) == 0xFF00FF, "8-bit palette")
+
+	m.mem:write16(base, 0x7C1F)
+	crtc(vga, 0x3E, 0x09)
+	expect(pixel(vga, 100, 50) == 0xFF00FF, "RGB 5:5:5")
+	crtc(vga, 0x3E, 0x07)
+	expect(pixel(vga, 100, 50) == 0, "a reserved format shows nothing")
+end)
+
+T("video_zoom", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	m.mem:write32(0xE0200000, 0x0000FFFF) -- white, black
+	crtc(vga, 0x31, 0x80)
+	crtc(vga, 0x32, 0x80)
+	crtc(vga, 0x3E, 0x1B) -- twice as large, lines repeated
+	expect(pixel(vga, 100, 50) == 0xFFFFFF and pixel(vga, 102, 50) == 0, "source pixels")
+	expect(pixel(vga, 101, 50) == 0x7F7F7F, "blended between two pixels")
+	expect(pixel(vga, 100, 51) == 0xFFFFFF and pixel(vga, 100, 52) == 0, "repeated line")
+	crtc(vga, 0x3E, 0x0B)
+	expect(pixel(vga, 100, 51) == 0x7F7F7F, "blended line")
+end)
+
+T("video_color_and_chroma_key", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	const line = 0xE0000000 + 50 * 1600
+	m.mem:write32(0xE0200000, 0xF800F800)
+	m.mem:write16(line + 200, 0x1234)
+	m.mem:write16(line + 202, 0x1235)
+	gfx(vga, 0x0C, 0x34)
+	gfx(vga, 0x0D, 0x12)
+	crtc(vga, 0x1D, 0x08) -- all 16 bits
+	crtc(vga, 0x3E, 0x9B)
+	expect(pixel(vga, 100, 50) == 0x0000FF, "video where the graphics have the key")
+	expect(pixel(vga, 101, 50) ~= 0x0000FF, "graphics elsewhere")
+	gfx(vga, 0x0D, 0x01)
+	crtc(vga, 0x1D, 0x00) -- the low byte, bit 0 ignored
+	expect(pixel(vga, 101, 50) == 0x0000FF, "masked key")
+	crtc(vga, 0x1D, 0x20) -- chroma key: red 80-FF, green and blue 0-10
+	for index, value in { [0x0C] = 0x80, [0x0D] = 0xFF, [0x1D] = 0x10, [0x1F] = 0x10 } do
+		gfx(vga, index, value)
+	end
+	m.mem:write16(0xE0200002, 0x07E0)
+	expect(pixel(vga, 100, 50) ~= 0x0000FF, "video inside the range is transparent")
+	expect(pixel(vga, 101, 50) == 0x00FF00, "other video shows")
+end)
+
+T("video_apertures", function(expect)
+	const m = videoMachine(0)
+	const vram = m.vga.vbeFramebuffer
+	m.mem:write32(0xE0000000 + 0x400000, 0x11223344)
+	expect(buffer.readu32(vram, 0) == 0x22114433, "4 MiB swaps words")
+	m.mem:write32(0xE0000000 + 0x800000, 0x11223344)
+	expect(buffer.readu32(vram, 0) == 0x44332211, "8 MiB swaps dwords")
+	m.mem:write32(0xE0000000 + 0xC00000, 0x11223344)
+	expect(buffer.readu32(vram, 0) == 0x11223344, "12 MiB is plain without CR3F[4]")
+
+	crtc(m.vga, 0x3F, 0x10)
+	const area = 0xE0000000 + 0xC00000 + 0x200000
+	m.mem:write32(area, 0xEBEB10EB) -- white, black, white, white
+	m.mem:write16(area + 0x80000, 0x8080) -- V
+	m.mem:write16(area + 0xC0000, 0x8080) -- U
+	expect(buffer.readu32(vram, 0x200000) == 0x808010EB, "Y0 Y1 V U")
+	expect(buffer.readu32(vram, 0x200004) == 0x8080EBEB, "next pair")
+	expect(m.mem:read32(area) == 0xEBEB10EB, "reads through the aperture")
+	expect(near(pixel(m.vga, 100, 50), 255, 255, 255), "planar video, first pixel")
+	expect(near(pixel(m.vga, 101, 50), 0, 0, 0), "planar video, second pixel")
+
+	crtc(m.vga, 0x3E, 0x0B) -- RGB: every second word is left out
+	m.mem:write32(area, 0x1111AAAA)
+	m.mem:write32(area + 4, 0x2222BBBB)
+	expect(buffer.readu32(vram, 0x100000) == 0xBBBBAAAA, "decimated RGB")
+end)
+
+T("video_dirty_rows", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	vga:snapshotRGBA()
+	vga:consumeDirtyRects()
+	m.mem:write16(0xE0200000 + 64 * 2, 0xFFFF)
+	local rects = vga:consumeDirtyRects()
+	expect(#rects == 1 and rects[1].x == 100 and rects[1].width == 8, "the window's columns")
+	expect(
+		#rects == 1 and rects[1].y <= 52 and rects[1].y + rects[1].height == 53,
+		"up to the line that changed"
+	)
+	m.mem:write16(0xE0200000 + 64 * 4, 0xFFFF)
+	expect(#vga:consumeDirtyRects() == 0, "below the video nothing changes")
+	crtc(vga, 0x3A, 0x10) -- page flip
+	rects = vga:consumeDirtyRects()
+	expect(#rects == 1 and rects[1].y == 50 and rects[1].height == 4, "a flip repaints it")
+	crtc(vga, 0x37, 0x34)
+	rects = vga:consumeDirtyRects()
+	expect(
+		#rects == 1 and rects[1].y == 50 and rects[1].height == 4,
+		"moving repaints the old area"
+	)
+	crtc(vga, 0x3E, 0x00)
+	expect(#vga:consumeDirtyRects() == 1, "turning it off repaints it")
+end)
+
 -- SeaBIOS + vgabios-cirrus.bin booting a one-sector floppy that calls VBE.
 const BOOT_CODE = {
 	0x31,

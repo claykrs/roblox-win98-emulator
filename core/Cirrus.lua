@@ -12,15 +12,17 @@
 -- PCI layout (QEMU): BAR0 is a 32 MiB prefetchable window with the linear VRAM
 -- at offset 0 and the CPU-to-video blit source window at +16 MiB; BAR1 is a
 -- 4 KiB MMIO window (offsets 0-1F alias ports 3C0-3DF, 100+ the blit
--- registers). The real 5446's byte-swapping LFB apertures are not modelled
--- (QEMU does not have them either), nor is the B8000 MMIO alias (SR17 bit 2
--- with bit 6 clear) or chain-4/planar VGA modes sharing VRAM with the
--- extended modes.
+-- registers). Offsets of 4 and 8 MiB swap the bytes of each word or dword, and
+-- 12 MiB is the video aperture. Not modelled: byte swapping in the blit source
+-- window, the B8000 MMIO alias (SR17 bit 2 with bit 6 clear) and chain-4/planar
+-- VGA modes sharing VRAM with the extended modes.
 --
 -- BitBLT runs in core/CirrusBlt.lua: startBlit() hands it the GR20-35 state,
 -- and feedBlitSource() passes on CPU writes to a system-memory blit source.
+-- core/CirrusVideo.lua draws the video window (CR31-CR5E).
 
 const CirrusBlt = require("./CirrusBlt")
+const CirrusVideo = require("./CirrusVideo")
 
 const band, bor, bxor, lshift, rshift, bnot =
 	bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift, bit32.bnot
@@ -35,6 +37,7 @@ const LINEAR_MMIO_MASK = VRAM_SIZE - 256
 const BAR0_SIZE = 0x2000000
 const BAR1_SIZE = 0x1000
 const BLIT_WINDOW = 0x1000000
+const VIDEO_APERTURE = 0xC00000
 const DEVICE_ID = 0xB8 -- CL-GD5446, also CR27
 const VENDOR_ID = 0x1013
 const CURSOR_AREA = VRAM_SIZE - 16 * 1024
@@ -130,6 +133,9 @@ export type Cirrus = typeof(setmetatable(
 		blitDirtyPitch: number,
 		blitCount: number,
 		displayKey: string,
+		-- VRAM range the video window shows, empty while it is off
+		videoStart: number,
+		videoEnd: number,
 	},
 	Cirrus
 ))
@@ -151,7 +157,7 @@ function Cirrus.new(vga: any): Cirrus
 	self.vga = vga
 	self.sr = table.create(0x20, 0) :: { number }
 	self.gr = table.create(0x40, 0) :: { number }
-	self.cr = table.create(0x40, 0) :: { number }
+	self.cr = table.create(0x60, 0) :: { number }
 	self.sr[0] = 0
 	self.gr[0] = 0
 	self.cr[0] = 0
@@ -186,6 +192,8 @@ function Cirrus.new(vga: any): Cirrus
 	self.blitDirtyPitch = 0
 	self.blitCount = 0
 	self.displayKey = ""
+	self.videoStart = 0
+	self.videoEnd = 0
 	self:updateBank(0)
 	self:updateBank(1)
 	vga.cirrus = self
@@ -371,6 +379,7 @@ function Cirrus.updateDisplay(self: Cirrus)
 			vga.rgba = buffer.create(vga.widthPx * vga.heightPx * 4)
 			vga.decode = 0
 			vga:markAllDirty()
+			self:updateVideo()
 		end
 		return
 	end
@@ -420,6 +429,59 @@ function Cirrus.updateDisplay(self: Cirrus)
 	}
 	vga.decode = 0
 	vga:markAllDirty()
+	self:updateVideo()
+end
+
+-- ------------------------------------------------------------- video window
+
+function Cirrus.videoWindow(self: Cirrus): CirrusVideo.Window?
+	return CirrusVideo.window(self.cr, self:bpp())
+end
+
+-- Repaints what the window covered and covers now after a register change.
+function Cirrus.updateVideo(self: Cirrus, before: CirrusVideo.Window?)
+	const window = self:videoWindow()
+	for _, area in { before or window, window } do
+		self.vga:markDirtyRect(area.x, area.y, area.width, area.height)
+	end
+	self.videoStart = 0
+	self.videoEnd = 0
+	if window then
+		self.videoStart = window.start
+		self.videoEnd = window.start + CirrusVideo.sourceRows(window) * window.pitch
+	end
+end
+
+-- Dirty marking for `rows` lines of `length` bytes written to the video.
+function Cirrus.markVideoWrite(
+	self: Cirrus,
+	offset: number,
+	length: number,
+	rows: number,
+	pitch: number
+)
+	const last = offset + (rows - 1) * pitch + length - 1
+	if last < self.videoStart or offset >= self.videoEnd then
+		return
+	end
+	const window = self:videoWindow()
+	if window and window.pitch > 0 then
+		const first = math.max(0, offset - window.start) // window.pitch
+		const y, height =
+			CirrusVideo.screenRows(window, first, (last - window.start) // window.pitch)
+		self.vga:markDirtyRect(window.x, y, window.width, height)
+	end
+end
+
+function Cirrus.drawVideo(self: Cirrus, x0: number, y0: number, x1: number, y1: number)
+	const window = self:videoWindow()
+	if window then
+		CirrusVideo.draw(self, window, x0, y0, x1, y1)
+	end
+end
+
+local function isVideoCr(index: number): boolean
+	return (index >= 0x31 and index <= 0x3F) or (index >= 0x50 and index <= 0x5E)
 end
 
 -- ---------------------------------------------------------------- registers
@@ -516,6 +578,9 @@ function Cirrus.writeGr(self: Cirrus, index: number, value: number)
 		or index == 0x18
 	then
 		gr[index] = value
+	elseif index == 0x0C or index == 0x0D or (index >= 0x1C and index <= 0x1F) then
+		gr[index] = value -- colour and chroma key
+		self:updateVideo()
 	end
 end
 
@@ -528,7 +593,12 @@ function Cirrus.readCr(self: Cirrus, baseIn8: (any, number) -> number): number
 		return if vga.attrFlipFlop then 0x00 else 0x80
 	elseif index == 0x26 then
 		return bor(band(vga.attrIndex, 0x1F), if vga.attrPas then 0x20 else 0x00)
-	elseif (index >= 0x19 and index <= 0x1D) or index == 0x25 or index == 0x27 then
+	elseif
+		(index >= 0x19 and index <= 0x1D)
+		or index == 0x25
+		or index == 0x27
+		or isVideoCr(index)
+	then
 		return self.cr[index]
 	end
 	return 0xFF
@@ -622,6 +692,15 @@ function Cirrus.portOut(
 			baseOut8(vga, port, value)
 		elseif index >= 0x19 and index <= 0x1D then
 			self.cr[index] = value
+			if index == 0x1D then
+				self:updateVideo() -- colour key mode
+			end
+		elseif isVideoCr(index) then
+			const before = self:videoWindow()
+			-- CR3F bits 2, 6 and 7 are status of the video port, bit 3 is reserved.
+			self.cr[index] = if index == 0x3F then band(value, 0x33) else value
+			self:updateVideo(before)
+			return
 		end
 		self:updateDisplay()
 		return
@@ -745,6 +824,12 @@ function Cirrus.finishBlit(self: Cirrus)
 		self.blitDirtyRows,
 		self.blitDirtyPitch
 	)
+	self:markVideoWrite(
+		self.blitDirtyStart,
+		self.blitDirtyLength,
+		self.blitDirtyRows,
+		self.blitDirtyPitch
+	)
 	self:resetBlit()
 end
 
@@ -768,6 +853,9 @@ end
 
 function Cirrus.noteVramWrite(self: Cirrus, offset: number, length: number)
 	self.vga:markVbeWrite(offset, length)
+	if offset < self.videoEnd then
+		self:markVideoWrite(offset, length, 1, 0)
+	end
 	if offset + length > CURSOR_AREA and band(self.sr[0x12], 0x01) ~= 0 then
 		self:markCursorDirty()
 	end
@@ -824,6 +912,13 @@ function Cirrus.decode(self: Cirrus, addr: number): (string?, number)
 		end
 		if bar0Offset < VRAM_SIZE then
 			return "linear", bar0Offset
+		elseif bar0Offset < VIDEO_APERTURE then
+			const swap = if bar0Offset < 2 * VRAM_SIZE then 1 else 3
+			return "linear", bxor(band(bar0Offset, ADDR_MASK), swap)
+		end
+		const offset = CirrusVideo.apertureOffset(self.cr, bar0Offset - VIDEO_APERTURE)
+		if offset then
+			return "linear", offset
 		end
 		return nil, 0
 	end
