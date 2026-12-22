@@ -22,6 +22,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | MS-DOS mode at the prompt (real-mode DOS and BIOS, `--bench 40000000 --bench-run 1`) | 2.3 M steps/s | 5.1 M/s |
 | Windows drivers and system files loading (protected mode, `--bench 40000000 --bench-run 1`) | 3.2 M steps/s | 4.6 M/s |
 | 3D Pipes screen saver (OpenGL in software, `--bench 8000000 --bench-run 1`) | 1.7 M steps/s | 3.5 M/s |
+| Direct3D software renderer (MMX, DxDiag's cube, `--bench 15000000 --bench-run 1`) | 2.9 M steps/s | 4.4 M/s |
 | `REP MOVSD` from RAM to a 640×480×16 screen (test program, Cirrus) | 3.2 frames/s | 1,900 frames/s |
 | `REP MOVSD` from RAM to mode 13h (test program) | 23 frames/s | 47,000 frames/s |
 | Mode 12h (16 colours): filling the screen with `REP STOSB` (test program) | 13 frames/s | 36,000 frames/s |
@@ -78,6 +79,8 @@ The hot spots, largest first, and what replaced them:
     store or return the bytes: a full-screen copy is hundreds of times as fast.
 18. **The page directory rewritten on every process switch** -> a slot that keeps its
     value or was not present is a plain store.
+19. **MMX through a stand-in for the CPU** -> each kind of MMX instruction has its own
+    closure that reads and writes its 8 bytes at once.
 
 Every cache path is checked against the interpreter: `tests/FastTests.lua`
 runs small programs both ways at every chunk size and random ones in real mode,

@@ -4184,48 +4184,176 @@ function Fast.new(
 		end
 	end
 
-	local function mmx(start: number, op: number): Op?
-		if not cpu.fpu then
-			return nil
-		elseif op == 0x77 then -- EMMS
+	-- MMX. While fpu.mmx is set the registers are usable as they are, so the state
+	-- of the x87 unit matters only for the first instruction after x87 code.
+	do
+		local function mmxReady(fpu: any): boolean
+			if band(cpu.cr0, 0xC) ~= 0 or fpu.pendingMf or not fpu.canonical then
+				slow()
+				return false
+			end
+			return true
+		end
+		local function setMm(fpu: any, index: number, high: number, low: number)
+			if not fpu.mmx then
+				fpu:enterMmx()
+			end
+			fpu.rHi[index] = high
+			fpu.rLo[index] = low
+			fpu.rSign[index] = 1
+			fpu.rExp[index] = 0x7FFF
+			fpu.tags[index] = 2
+		end
+		-- Physical address of the eight bytes at `off`, or -1 when they are not in one
+		-- page of `tlb`.
+		local function at64(tlb: buffer, seg: number, off: number): number
+			if off + 7 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
+				const lin = rf64(S, seg) + off
+				const slot = band(rshift(lin, 9), 0x1FF8)
+				if r32(tlb, slot) == rshift(lin + 7, 12) then
+					return r32(tlb, slot + 4) + band(lin, 0xFFF)
+				end
+			end
+			return -1
+		end
+		local function rd64(seg: number, off: number): (number, number)
+			const at = at64(RT, seg, off)
+			if at >= 0 then
+				return r32(MEM, at + 4), r32(MEM, at)
+			end
+			opSeg = seg
+			operand:linear("", off, 8)
+			const low = rd32(seg, off)
+			return rd32(seg, off + 4), low
+		end
+
+		local function mmx(start: number, op: number): Op?
+			if not cpu.fpu then
+				return nil
+			elseif op == 0x77 then -- EMMS
+				const len = dp - start
+				return function()
+					const fpu = cpu.fpu
+					if fpuBusy(fpu) then
+						slow()
+						return
+					end
+					fpu:emms()
+					ip += len
+				end
+			end
+			modrm()
+			const reg, rm, memory = mReg, mRm, mMod ~= 3
+			const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+			if op >= 0x71 and op <= 0x73 then
+				const code = Mmx.SHIFT_GROUPS[op][reg]
+				if memory or not code then
+					return nil -- undefined
+				end
+				const count = next8()
+				const len = dp - start
+				const f = Mmx.OPS[code]
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const high, low = f(fpu.rHi[rm], fpu.rLo[rm], 0, count)
+						setMm(fpu, rm, high, low)
+						ip += len
+					end
+				end
+			end
 			const len = dp - start
+			const half = Mmx.HALVES[op]
+			if op == 0x6F and memory then -- MOVQ mm, m64
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const high, low = rd64(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+						setMm(fpu, reg, high, low)
+						ip += len
+					end
+				end
+			elseif op == 0x7F and memory then -- MOVQ m64, mm
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const off = band(r32(R, b) + r32(R, x) * s + d, m)
+						const at = at64(WT, sg, off)
+						if at >= 0 then
+							w32(MEM, at, fpu.rLo[reg])
+							w32(MEM, at + 4, fpu.rHi[reg])
+						else
+							opSeg = sg
+							operand:linear("", off, 8)
+							wr32(sg, off, fpu.rLo[reg])
+							wr32(sg, off + 4, fpu.rHi[reg])
+						end
+						if not fpu.mmx then
+							fpu:enterMmx()
+						end
+						ip += len
+					end
+				end
+			elseif half and memory then
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const high, low = rd64(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+						setMm(fpu, reg, half(fpu.rHi[reg], high), half(fpu.rLo[reg], low))
+						ip += len
+					end
+				end
+			elseif half then
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						setMm(
+							fpu,
+							reg,
+							half(fpu.rHi[reg], fpu.rHi[rm]),
+							half(fpu.rLo[reg], fpu.rLo[rm])
+						)
+						ip += len
+					end
+				end
+			end
+			const f = Mmx.OPS[op]
+			if f and not memory then -- MOVQ mm, mm; shifts, packs and unpacks
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const high, low = f(fpu.rHi[reg], fpu.rLo[reg], fpu.rHi[rm], fpu.rLo[rm])
+						setMm(fpu, reg, high, low)
+						ip += len
+					end
+				end
+			elseif f and op > 0x62 then -- the unpacks before that read only 32 bits
+				return function()
+					const fpu = cpu.fpu
+					if mmxReady(fpu) then
+						const hi64, lo64 = rd64(sg, band(r32(R, b) + r32(R, x) * s + d, m))
+						const high, low = f(fpu.rHi[reg], fpu.rLo[reg], hi64, lo64)
+						setMm(fpu, reg, high, low)
+						ip += len
+					end
+				end
+			end
+			const e = { mod = mMod, reg = reg, rm = rm, seg = "", off = 0, imm = 0 }
 			return function()
 				const fpu = cpu.fpu
-				if fpuBusy(fpu) then
-					slow()
-					return
+				if mmxReady(fpu) then
+					if memory then
+						opSeg = sg
+						e.off = band(r32(R, b) + r32(R, x) * s + d, m)
+					end
+					Mmx.execute(fpu, operand, op, e)
+					ip += len
 				end
-				fpu:emms()
-				ip += len
 			end
 		end
-		modrm()
-		const e = { mod = mMod, reg = mReg, rm = mRm, seg = "", off = 0, imm = 0 }
-		if op >= 0x71 and op <= 0x73 then
-			if mMod ~= 3 or mReg == 0 or mReg % 2 == 1 or (op == 0x73 and mReg == 4) then
-				return nil -- undefined
-			end
-			e.imm = next8()
+		for _, op in Mmx.CODES do
+			B0F[op] = mmx
 		end
-		const len = dp - start
-		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
-		const memory = mMod ~= 3
-		return function()
-			const fpu = cpu.fpu
-			if fpuBusy(fpu) then
-				slow()
-				return
-			end
-			if memory then
-				opSeg = sg
-				e.off = band(r32(R, b) + r32(R, x) * s + d, m)
-			end
-			Mmx.execute(fpu, operand, op, e)
-			ip += len
-		end
-	end
-	for _, op in Mmx.CODES do
-		B0F[op] = mmx
 	end
 
 	-- CMC/CLC/STC/CLD/STD

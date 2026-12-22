@@ -21,6 +21,7 @@
 -- --insert-floppy PATH: put another disk image (720 KB, 1.44 MB or DMF) in drive A: after loading.
 -- --protect-floppy 1: slide its write-protect tab. --eject-floppy 1: leave drive A: empty.
 -- --floppy-out PATH: write the disk in drive A: to an image file when the run ends.
+-- --shot-every M: write a screenshot every M million steps (fractions work).
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --midi PATH: write what the guest sent to the MIDI port (MPU-401, 330h) to a standard MIDI file.
 -- --joystick X,Y,BUTTONS: plug in a joystick: positions in percent (-100 left or up, 100 right or down), button 1 is 1, 2 is 2, 3 is 4, 4 is 8. {JOY:X,Y,BUTTONS} in --keys moves it.
@@ -894,6 +895,8 @@ local keysGap = (opts.keysGap or 2) * 1_000_000
 local keyIndex = 1
 local saveEvery = if opts.saveEvery then opts.saveEvery * 1_000_000 else nil
 local nextSave = if saveEvery then (st.executed // saveEvery + 1) * saveEvery else nil
+local shotEvery = if opts.shotEvery then opts.shotEvery * 1_000_000 else nil
+local nextShot = if shotEvery then st.executed + shotEvery else nil
 local verifySpan = (opts.verifySpan or 20) * 1_000_000
 local stopReason = "budget"
 local startedAt = os.clock()
@@ -1102,7 +1105,7 @@ if opts.hist then
 			table.sort(list, function(a, b)
 				return a.v > b.v
 			end)
-			for i = 1, math.min(25, #list) do
+			for i = 1, math.min(tonumber(opts.histTop) or 25, #list) do
 				print(("%s %d"):format(list[i].k, list[i].v))
 			end
 			process.exit(0)
@@ -2429,6 +2432,10 @@ local function advance(limit)
 					os.clock() - startedAt
 				)
 			)
+		end
+		if nextShot and st.executed >= nextShot then
+			nextShot += shotEvery
+			shot()
 		end
 		if nextSave and st.executed >= nextSave then
 			checkpoint(("%s.%dm"):format(opts.save, nextSave // 1_000_000))

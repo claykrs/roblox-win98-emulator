@@ -28,7 +28,10 @@ const OPS: { [number]: Op } = {}
 Mmx.OPS = OPS
 
 -- Operations that treat both halves alike.
+const HALVES: { [number]: Half } = {}
+Mmx.HALVES = HALVES -- the same functions for core/Fast.lua, without a call in between
 local function halves(op: number, f: Half)
+	HALVES[op] = f
 	OPS[op] = function(dh, dl, sh, sl)
 		return f(dh, sh), f(dl, sl)
 	end
@@ -260,6 +263,8 @@ const SHIFT_GROUPS: { [number]: { [number]: number } } = {
 	[0x72] = { [2] = 0xD2, [4] = 0xE2, [6] = 0xF2 },
 	[0x73] = { [2] = 0xD3, [6] = 0xF3 },
 }
+
+Mmx.SHIFT_GROUPS = SHIFT_GROUPS
 
 -- The second opcode bytes this module executes.
 Mmx.CODES = { 0x6E, 0x71, 0x72, 0x73, 0x77, 0x7E, 0x7F } :: { number }

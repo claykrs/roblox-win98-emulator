@@ -1440,6 +1440,50 @@ return {
 		}),
 	},
 	{
+		name = "cache: an MMX store across the segment end after one in its page",
+		run = program({
+			protected = true,
+			float = true,
+			setup = function(m)
+				m.cpu.segLimit.ds = 0x7FFEF
+			end,
+			code = {
+				[0x00] = "D9 E8 0F 6F CF", -- fld1; movq mm1, mm7
+				[0x05] = "0F 7F 0D D8 FF 07 00", -- movq [7FFD8], mm1
+				[0x0C] = "0F 6F 15 D8 FF 07 00", -- movq mm2, [7FFD8]
+				[0x13] = "0F 7F 0D EC FF 07 00 F4", -- movq [7FFEC], mm1: #GP, which halts
+			},
+			check = function(expect, m)
+				expect(m.mem:read32(0x7FFDC) == 0x80000000, "the store inside the segment")
+				expect(m.mem:read32(0x7FFEC) == 0, "nothing written at the end")
+				expect((m.cpu.intCounts[13] or 0) == 1, "#GP")
+			end,
+			slowMax = 2,
+		}),
+	},
+	{
+		name = "cache: an MMX load across the segment end after one in its page",
+		run = program({
+			protected = true,
+			float = true,
+			setup = function(m)
+				m.cpu.segLimit.ds = 0x7FFEF
+			end,
+			code = {
+				[0x00] = "D9 E8 0F 6F CF", -- fld1; movq mm1, mm7
+				[0x05] = "0F 7F 0D D8 FF 07 00", -- movq [7FFD8], mm1
+				[0x0C] = "0F 6F 15 D8 FF 07 00", -- movq mm2, [7FFD8]
+				[0x13] = "0F 6F 0D EC FF 07 00 F4", -- movq mm1, [7FFEC]: #GP, which halts
+			},
+			check = function(expect, m)
+				expect(m.mem:read32(0x7FFDC) == 0x80000000, "the store inside the segment")
+				expect(m.mem:read32(0x7FFEC) == 0, "nothing written at the end")
+				expect((m.cpu.intCounts[13] or 0) == 1, "#GP")
+			end,
+			slowMax = 2,
+		}),
+	},
+	{
 		-- What Windows does on a process switch: the page directory (here a page table)
 		-- is rewritten with mostly the same entries.
 		name = "cache: page table slots rewritten in place",
