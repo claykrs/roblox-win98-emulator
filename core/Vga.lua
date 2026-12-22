@@ -3033,7 +3033,9 @@ function Vga.snapshotRegionRGBA(
 	end
 	renderCache(self).blanked = nil
 	if isVbePacked(self) then
-		blitPacked(self, x0, y0, x1, y1)
+		if not (self.cirrus and self.cirrus:videoCovers(x0, y0, x1, y1)) then
+			blitPacked(self, x0, y0, x1, y1)
+		end
 	elseif not vbe and self.info.kind == "cga" then
 		blitCga(self, x0, y0, x1, y1)
 	else

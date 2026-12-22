@@ -193,6 +193,9 @@ Windows media is **not** committed. Supply it locally:
 
 ## Known limits
 
+- One program at a time can play sound: Windows' SB16 driver opens the card once. The
+  Welcome window plays music for half a minute after it appears, and a video opened
+  meanwhile fails with "no audio hardware is available". Close Welcome or wait.
 - No ACPI: Windows 98 runs as Standard PC (SMBIOS 2.4 and APM 1.2 are present).
 - The stock driver for the default Bochs PCI VGA offers 640×480 in 16 colours.
   For more, run with the Cirrus card (`tools/win98_run.lua --video cirrus`,

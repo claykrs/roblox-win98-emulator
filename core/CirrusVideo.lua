@@ -1,3 +1,5 @@
+--!native
+--!optimize 2
 --!strict
 -- CirrusVideo.lua -- the CL-GD5446's hardware video window.
 --
@@ -15,7 +17,7 @@
 const band, bor, bxor, lshift, rshift =
 	bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift
 const readu8, readu16, readu32 = buffer.readu8, buffer.readu16, buffer.readu32
-const writeu32 = buffer.writeu32
+const writeu16, writeu32 = buffer.writeu16, buffer.writeu32
 
 const CirrusVideo = {}
 
@@ -43,10 +45,18 @@ const FORMAT_RGB565 = 5
 
 const MAX_WIDTH = 2048
 
+-- Red by Y * 256 + V and blue by Y * 256 + U, as parts of an RGBA word; made
+-- when the first YUV line is decoded.
+local redOf: buffer?, blueOf: buffer? = nil, nil
+
 -- One decoded source line each: RGBA words, 0 where the chroma key matches.
 const lineA = buffer.create(MAX_WIDTH * 4)
 const lineB = buffer.create(MAX_WIDTH * 4)
 const lineMixed = buffer.create(MAX_WIDTH * 4)
+-- The screen line made of them, and for each of its pixels the source column
+-- times 8 plus the share, in quarters, of the column to the right.
+const lineScaled = buffer.create(MAX_WIDTH * 4)
+const columns = buffer.create(MAX_WIDTH * 2)
 
 -- The window as the registers describe it, or nil while it shows nothing.
 function CirrusVideo.window(cr: { number }, bpp: number): Window?
@@ -141,15 +151,24 @@ local function clampByte(value: number): number
 	return math.clamp(value // 1, 0, 255)
 end
 
--- CCIR 601, with luminance 16-235 and chrominance around 128.
-local function yuvWord(y: number, red: number, green: number, blue: number): number
-	const luma = (y - 16) * 1.164 + 0.5
-	return bor(
-		clampByte(luma + red),
-		lshift(clampByte(luma + green), 8),
-		lshift(clampByte(luma + blue), 16),
-		0xFF000000
-	)
+-- CCIR 601, with luminance 16-235 and chrominance around 128. Green depends on
+-- all three and is left to decodeLine.
+local function yuvTables(): (buffer, buffer)
+	if redOf and blueOf then
+		return redOf, blueOf
+	end
+	const red, blue = buffer.create(0x40000), buffer.create(0x40000)
+	for y = 0, 255 do
+		const luma = (y - 16) * 1.164 + 0.5
+		for chroma = 0, 255 do
+			const at = (y * 256 + chroma) * 4
+			writeu32(red, at, bor(clampByte(luma + 1.596 * (chroma - 128)), 0xFF000000))
+			writeu32(blue, at, lshift(clampByte(luma + 2.018 * (chroma - 128)), 16))
+		end
+	end
+	redOf = red
+	blueOf = blue
+	return red, blue
 end
 
 -- `count` pixels of a source line as RGBA words. `key` holds GRC, GRD and
@@ -178,30 +197,37 @@ local function decodeLine(
 
 	if format == FORMAT_YUV422 or format == FORMAT_ACCUPAK then
 		const accuPak = format == FORMAT_ACCUPAK
+		const planar = window.planar
 		const step = if accuPak then 4 else 2
+		const reds, blues = yuvTables()
 		for x = 0, count - 1, step do
 			const word = readu32(vram, band(at, mask - 3))
 			at += 4
 			-- Four 5-bit Y, then 6-bit U and V; or UYVY; or Y0 Y1 V U.
 			const u = if accuPak
 				then band(rshift(word, 4), 0xFC)
-				elseif window.planar then rshift(word, 24)
+				elseif planar then rshift(word, 24)
 				else band(word, 0xFF)
 			const v = if accuPak then band(lshift(word, 2), 0xFC) else band(rshift(word, 16), 0xFF)
-			const red = 1.596 * (v - 128)
 			const green = -0.813 * (v - 128) - 0.391 * (u - 128)
-			const blue = 2.018 * (u - 128)
 			for index = 0, math.min(step, count - x) - 1 do
 				const y = if accuPak
 					then band(rshift(word, 9 + index * 5), 0xF8)
-					elseif window.planar then band(rshift(word, index * 8), 0xFF)
+					elseif planar then band(rshift(word, index * 8), 0xFF)
 					else band(rshift(word, 8 + index * 16), 0xFF)
+				if key and keyed(y, u, v) then
+					writeu32(line, (x + index) * 4, 0)
+					continue
+				end
+				const luma = math.min(y + brightness, 255)
 				writeu32(
 					line,
 					(x + index) * 4,
-					if key and keyed(y, u, v)
-						then 0
-						else yuvWord(math.min(y + brightness, 255), red, green, blue)
+					bor(
+						readu32(reds, (luma * 256 + v) * 4),
+						lshift(math.clamp(((luma - 16) * 1.164 + 0.5 + green) // 1, 0, 255), 8),
+						readu32(blues, (luma * 256 + u) * 4)
+					)
 				)
 			end
 		end
@@ -292,41 +318,78 @@ function CirrusVideo.draw(
 	const count = (window.width - 1) * window.zoomX // 256 + 1
 	const lastRow = CirrusVideo.sourceRows(window) - 1
 	const lastColumn = count - 1
-	local rowA, rowB = -1, -1
-	local function fetch(line: buffer, row: number)
+	const first, last = left - window.x, right - window.x - 1
+	const zoomed = window.zoomX ~= 256
+	if zoomed then
+		for x = first, last do
+			const source = x * window.zoomX
+			const column = source // 256
+			-- 4 quarters are the next column alone, unless the chroma key hides it.
+			const weight = if column < lastColumn then rshift(band(source, 0xFF) + 32, 6) else 0
+			writeu16(columns, x * 2, column * 8 + weight)
+		end
+	end
+
+	local above, below = lineA, lineB
+	local aboveRow, belowRow, shownWeight = -1, -1, -1
+	local line = lineA
+	local function fetch(target: buffer, row: number)
 		const at = window.start + row * window.pitch
-		decodeLine(line, vram, mask, at, count, window, palette, brightness, key)
+		decodeLine(target, vram, mask, at, count, window, palette, brightness, key)
 	end
 
 	for y = top, bottom - 1 do
 		const position = (y - window.y) * window.zoomY
 		const row = position // 256
-		if row ~= rowA then
-			fetch(lineA, row)
-			rowA = row
-		end
-		local line = lineA
-		const weightY = if window.replicate or row >= lastRow
+		const weight = if window.replicate or row >= lastRow
 			then 0
 			else rshift(band(position, 0xFF) + 32, 6)
-		if weightY > 0 then
-			if row + 1 ~= rowB then
-				fetch(lineB, row + 1)
-				rowB = row + 1
+		if row ~= aboveRow or weight ~= shownWeight then
+			if row ~= aboveRow then
+				above, below = below, above
+				if row ~= belowRow then
+					fetch(above, row)
+				end
+				aboveRow = row
+				belowRow = -1
 			end
-			for at = 0, lastColumn * 4, 4 do
-				writeu32(lineMixed, at, mix(readu32(lineA, at), readu32(lineB, at), weightY))
+			shownWeight = weight
+			line = above
+			if weight > 0 then
+				if belowRow < 0 then
+					fetch(below, row + 1)
+					belowRow = row + 1
+				end
+				for at = 0, lastColumn * 4, 4 do
+					writeu32(lineMixed, at, mix(readu32(above, at), readu32(below, at), weight))
+				end
+				line = lineMixed
 			end
-			line = lineMixed
+			if zoomed then
+				for x = first, last do
+					const entry = readu16(columns, x * 2)
+					const at = rshift(band(entry, 0xFFF8), 1)
+					const beside = band(entry, 0x07)
+					local color = readu32(line, at)
+					if beside > 0 and color ~= 0 then
+						const other = readu32(line, at + 4)
+						if other ~= 0 then
+							color = mix(color, other, beside)
+						end
+					end
+					writeu32(lineScaled, x * 4, color)
+				end
+				line = lineScaled
+			end
 		end
 
 		local dest = (y * frameWidth + left) * 4
-		if window.zoomX == 256 and not window.occluded then
-			buffer.copy(target, dest, line, (left - window.x) * 4, (right - left) * 4)
+		if not window.occluded then
+			buffer.copy(target, dest, line, first * 4, (right - left) * 4)
 			continue
 		end
 		local graphics = vga.vbeStartAddr + y * vga.vbeLineOffset + left * graphicsBytes
-		for x = left - window.x, right - window.x - 1 do
+		for at = first * 4, last * 4, 4 do
 			local shown = true
 			if colorKey then
 				const value = if graphicsBytes == 1 or compare == 0
@@ -336,16 +399,7 @@ function CirrusVideo.draw(
 				graphics += graphicsBytes
 			end
 			if shown then
-				const source = x * window.zoomX
-				const column = source // 256
-				local color = readu32(line, column * 4)
-				const weight = rshift(band(source, 0xFF) + 32, 6)
-				if weight > 0 and column < lastColumn and color ~= 0 then
-					const beside = readu32(line, column * 4 + 4)
-					if beside ~= 0 then
-						color = mix(color, beside, weight)
-					end
-				end
+				const color = readu32(line, at)
 				if color ~= 0 then
 					writeu32(target, dest, color)
 				end

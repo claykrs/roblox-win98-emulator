@@ -473,6 +473,17 @@ function Cirrus.markVideoWrite(
 	end
 end
 
+-- Whether the video hides all graphics in columns x0..x1-1, rows y0..y1-1.
+function Cirrus.videoCovers(self: Cirrus, x0: number, y0: number, x1: number, y1: number): boolean
+	const window = self:videoWindow()
+	return window ~= nil
+		and not window.occluded
+		and x0 >= window.x
+		and y0 >= window.y
+		and x1 <= window.x + window.width
+		and y1 <= window.y + window.height
+end
+
 function Cirrus.drawVideo(self: Cirrus, x0: number, y0: number, x1: number, y1: number)
 	const window = self:videoWindow()
 	if window then

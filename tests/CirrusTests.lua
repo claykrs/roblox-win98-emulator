@@ -605,6 +605,61 @@ T("video_zoom", function(expect)
 	expect(pixel(vga, 100, 51) == 0x7F7F7F, "blended line")
 end)
 
+T("video_lines", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	-- Source lines of one grey each: 0, 8, 16 and 24 in 5 bits.
+	for line = 0, 3 do
+		const grey = line * 8 * 0x0841
+		for x = 0, 28, 4 do
+			m.mem:write32(0xE0200000 + line * 64 + x, grey * 0x10001)
+		end
+	end
+	crtc(vga, 0x38, 0x39) -- 8 lines, twice as high
+	crtc(vga, 0x32, 0x80)
+	local function rows()
+		local list = {}
+		for y = 50, 57 do
+			list[#list + 1] = tostring(pixel(vga, 103, y) % 256)
+		end
+		return table.concat(list, " ")
+	end
+	expect(rows() == "0 33 66 99 132 165 198 198", "blended lines: " .. rows())
+	crtc(vga, 0x3E, 0x1B)
+	expect(rows() == "0 0 66 66 132 132 198 198", "repeated lines: " .. rows())
+
+	-- A part of the picture is the same as in a full drawing.
+	crtc(vga, 0x3E, 0x0B)
+	crtc(vga, 0x31, 0x66)
+	const whole = buffer.tostring(vga:snapshotRGBA())
+	for y = 50, 57 do
+		buffer.fill(vga.rgba, (y * 800 + 102) * 4, 0x55, 12)
+	end
+	vga:snapshotRegionRGBA(102, 50, 3, 3)
+	vga:snapshotRegionRGBA(102, 53, 3, 5)
+	expect(buffer.tostring(vga.rgba) == whole, "drawn in parts")
+end)
+
+T("video_covers_graphics", function(expect)
+	const m = videoMachine(5)
+	const vga = m.vga
+	m.mem:write32(0xE0200000, 0xF800F800)
+	const line = 0xE0000000 + 50 * 1600
+	expect(pixel(vga, 100, 50) == 0x0000FF, "video")
+	m.mem:write16(line + 200, 0x07E0)
+	vga:snapshotRegionRGBA(100, 50, 8, 4)
+	expect(pixel(vga, 100, 50) == 0x0000FF, "graphics stay hidden")
+	vga:consumeDirtyRects()
+	m.mem:write16(line + 198, 0x07E0)
+	vga:snapshotRegionRGBA(99, 50, 9, 4)
+	expect(buffer.readu32(vga.rgba, (50 * 800 + 99) * 4) == 0xFF00FF00, "graphics beside it")
+	crtc(vga, 0x3E, 0x00)
+	for _, rect in vga:consumeDirtyRects() do
+		vga:snapshotRegionRGBA(rect.x, rect.y, rect.width, rect.height)
+	end
+	expect(buffer.readu32(vga.rgba, (50 * 800 + 100) * 4) == 0xFF00FF00, "shown when it is off")
+end)
+
 T("video_color_and_chroma_key", function(expect)
 	const m = videoMachine(5)
 	const vga = m.vga
