@@ -647,7 +647,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			cdSink = function(samples: buffer, format: any)
 				self.sb16:capture(samples, format)
 				if sink then
-					format.left, format.right = self.sb16:gains("cd")
+					self.sb16:mix(format)
 					sink(samples, format)
 				end
 			end

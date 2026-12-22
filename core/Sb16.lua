@@ -4,9 +4,10 @@
 -- DSP commands, mixer registers, 8- and 16-bit PCM and ADPCM DMA playback, the
 -- direct DAC and ADC, the OPL3 FM chip (core/Opl3.lua, injected) and the MIDI
 -- port (an MPU-401 in UART mode at 330h, and the DSP's own MIDI commands). The
--- sink receives what the guest plays as WAV samples with a Format saying where they come from and how loud the mixer sets
--- them; Sb16.mixdown applies that, and adding the streams up is left to the
--- host. DMA moves in guest time, driven by the machine's periodic tick.
+-- sink receives what the guest plays as WAV samples with a Format saying where
+-- they come from and how the mixer's volumes and tone controls are set;
+-- Sb16.mixdown applies that, and adding the streams up is left to the host. DMA
+-- moves in guest time, driven by the machine's periodic tick.
 -- Recording takes what the mixer's input switches select: the CD, the FM chip
 -- and a microphone the host may supply.
 
@@ -118,6 +119,15 @@ export type Format = {
 	bits: number,
 	left: number, -- gain the mixer gives it on each output; can exceed 1
 	right: number,
+	tone: Tone?, -- the bass and treble controls; nil while they are in the middle
+}
+-- Per output (left, right): the gain at either end, and where a source's filters
+-- stand, so its blocks must go through Sb16.mixdown once each, in order.
+export type Tone = {
+	bass: { number },
+	treble: { number },
+	low: { number },
+	mid: { number },
 }
 
 -- Sound on its way to the recording DMA: samples since `position` (in frames,
@@ -228,6 +238,7 @@ export type Sb16 = typeof(setmetatable(
 		tick: (self: Sb16) -> number,
 		reset: (self: Sb16) -> (),
 		gains: (self: Sb16, source: string) -> (number, number),
+		mix: (self: Sb16, format: any) -> (),
 		capture: (self: Sb16, samples: buffer, format: any) -> (),
 	},
 	Sb16
@@ -265,7 +276,7 @@ end
 -- The CT1745 mixer. Volumes are 5 bits (D7-D3) in 2 dB steps, a left and a
 -- right register each. A CT1745 powers up at -14 dB with the CD muted, which
 -- its amplifier makes up for; the host has none, so everything starts at full
--- volume. Tone controls (44h-47h) are stored but not modelled.
+-- volume.
 const MASTER = 0x30
 const VOLUMES: { [string]: number } = { dsp = 0x32, fm = 0x34, cd = 0x36 }
 const OUTPUT_SWITCHES = 0x3C -- D2 CD left, D1 CD right
@@ -278,6 +289,13 @@ const INPUT_RIGHT: { [string]: number } = { fm = 0x20, cd = 0x02 }
 const INPUT_MICROPHONE = 0x01
 const INPUT_GAIN = 0x3F -- D7-D6, as OUTPUT_GAIN
 const MICROPHONE = 0x3A
+-- D7-D4, right register next: 0-7 are -14 to 0 dB, 8-15 are 0 to 14 dB. Creative
+-- does not give the filters; these are shelves below 350 Hz and above 3.5 kHz.
+const TREBLE = 0x44
+const BASS = 0x46
+const TONE_FLAT = 0x80
+const BASS_HZ = 350
+const TREBLE_HZ = 3500
 const MIXER_DEFAULTS: { [number]: number } = {
 	[0x30] = 0xF8,
 	[0x31] = 0xF8,
@@ -291,10 +309,10 @@ const MIXER_DEFAULTS: { [number]: number } = {
 	[0x3C] = 0x1F,
 	[0x3D] = 0x15,
 	[0x3E] = 0x0B,
-	[0x44] = 0x80,
-	[0x45] = 0x80,
-	[0x46] = 0x80,
-	[0x47] = 0x80,
+	[TREBLE] = TONE_FLAT,
+	[TREBLE + 1] = TONE_FLAT,
+	[BASS] = TONE_FLAT,
+	[BASS + 1] = TONE_FLAT,
 }
 -- Sound Blaster Pro volumes, left in the high nibble and right in the low one,
 -- are another view of the same settings.
@@ -325,23 +343,62 @@ function Sb16.gains(self: Sb16, source: string): (number, number)
 		right * 2 ^ rshift(mixerRegister(self, OUTPUT_GAIN + 1), 6)
 end
 
+local function toneGain(self: Sb16, index: number): number
+	const level = rshift(mixerRegister(self, index), 4)
+	return 10 ^ ((if level < 8 then level - 7 else level - 8) / 10)
+end
+
+-- Sets what the mixer does to a block from `format.source` (see Format).
+function Sb16.mix(self: Sb16, format: Format)
+	format.left, format.right = self:gains(format.source)
+	const bass = { toneGain(self, BASS), toneGain(self, BASS + 1) }
+	const treble = { toneGain(self, TREBLE), toneGain(self, TREBLE + 1) }
+	if bass[1] == 1 and bass[2] == 1 and treble[1] == 1 and treble[2] == 1 then
+		format.tone = nil
+		return
+	end
+	const tone = format.tone or { bass = bass, treble = treble, low = { 0, 0 }, mid = { 0, 0 } }
+	tone.bass = bass
+	tone.treble = treble
+	format.tone = tone
+end
+
+-- Coefficient of a one-pole low-pass (trapezoidal, so nothing passes at rate / 2).
+local function lowPassStep(hertz: number, rate: number): number
+	const g = math.tan(math.pi * math.min(hertz / rate, 0.45))
+	return g / (1 + g)
+end
+
 -- What a sink got, as the card would put it out: 16-bit stereo at the mixer's
--- volume.
+-- volume and tone.
 function Sb16.mixdown(samples: buffer, format: Format): buffer
 	const wide = format.bits == 16
 	const channels = format.channels
 	const frames = buffer.len(samples) // (channels * (if wide then 2 else 1))
 	const out = buffer.create(frames * 4)
-	local function sample(index: number, gain: number): number
-		const value = if wide
+	const tone = format.tone
+	const lowStep = if tone then lowPassStep(BASS_HZ, format.rate) else 0
+	const midStep = if tone then lowPassStep(TREBLE_HZ, format.rate) else 0
+	local function sample(index: number, gain: number, side: number): number
+		local value = if wide
 			then buffer.readi16(samples, index * 2)
 			else (buffer.readu8(samples, index) - 128) * 256
-		return math.clamp(math.round(value * gain), -32768, 32767)
+		value *= gain
+		if tone then
+			const lowRise = (value - tone.low[side]) * lowStep
+			const low = tone.low[side] + lowRise
+			tone.low[side] = low + lowRise
+			const midRise = (value - tone.mid[side]) * midStep
+			const mid = tone.mid[side] + midRise
+			tone.mid[side] = mid + midRise
+			value += low * (tone.bass[side] - 1) + (value - mid) * (tone.treble[side] - 1)
+		end
+		return math.clamp(math.round(value), -32768, 32767)
 	end
 	for frame = 0, frames - 1 do
 		const first = frame * channels
-		buffer.writei16(out, frame * 4, sample(first, format.left))
-		buffer.writei16(out, frame * 4 + 2, sample(first + channels - 1, format.right))
+		buffer.writei16(out, frame * 4, sample(first, format.left, 1))
+		buffer.writei16(out, frame * 4 + 2, sample(first + channels - 1, format.right, 2))
 	end
 	return out
 end
@@ -461,7 +518,7 @@ local function record(self: Sb16, length: number): buffer
 end
 
 local function emit(self: Sb16, samples: buffer, format: Format)
-	format.left, format.right = self:gains(format.source)
+	self:mix(format)
 	self.sink(samples, format)
 end
 

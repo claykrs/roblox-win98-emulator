@@ -858,6 +858,58 @@ T("the_sink_gets_the_volume_with_the_samples", function(expect)
 	expect(buffer.readi16(clipped, 2) == -32768, "clips low")
 end)
 
+T("sb16_bass_and_treble_shape_each_side", function(expect)
+	const sb = Sb16.new({})
+	-- The level of a sine on both sides, against what went in, in dB.
+	local function levels(hertz: number): (number, number)
+		const format: any = { source = "fm", rate = 44100, channels = 2, bits = 16 }
+		const block = buffer.create(4410 * 4)
+		local left, right = 0, 0
+		for part = 0, 3 do
+			for frame = 0, 4409 do
+				const value =
+					math.round(3000 * math.sin((part * 4410 + frame) * 2 * math.pi * hertz / 44100))
+				buffer.writei16(block, frame * 4, value)
+				buffer.writei16(block, frame * 4 + 2, value)
+			end
+			sb:mix(format)
+			const out = Sb16.mixdown(block, format)
+			left, right = 0, 0
+			for frame = 0, 4409 do
+				left = math.max(left, math.abs(buffer.readi16(out, frame * 4)))
+				right = math.max(right, math.abs(buffer.readi16(out, frame * 4 + 2)))
+			end
+		end
+		return 20 * math.log10(left / 3000), 20 * math.log10(right / 3000)
+	end
+	local function near(value: number, want: number, name: string)
+		expect(math.abs(value - want) < 1, ("%s: %.2f dB, want %d"):format(name, value, want))
+	end
+	local l, r = levels(30)
+	expect(l == 0 and r == 0, "flat after power-on")
+	mixer(sb, 0x46, 0xF0)
+	mixer(sb, 0x47, 0x00)
+	l, r = levels(30)
+	near(l, 14, "bass left up")
+	near(r, -14, "bass right down")
+	l, r = levels(15000)
+	near(l, 0, "bass leaves the treble alone")
+	near(r, 0, "bass leaves the treble alone, right")
+	mixer(sb, 0x46, 0x70)
+	mixer(sb, 0x47, 0x80)
+	mixer(sb, 0x44, 0xB0)
+	mixer(sb, 0x45, 0x40)
+	l, r = levels(15000)
+	near(l, 6, "treble left up")
+	near(r, -6, "treble right down")
+	l, r = levels(30)
+	near(l, 0, "treble leaves the bass alone")
+	near(r, 0, "treble leaves the bass alone, right")
+	mixer(sb, 0x00, 0)
+	l, r = levels(15000)
+	expect(l == 0 and r == 0, "a mixer reset is flat")
+end)
+
 -- A MIDI device: what it was sent, and what it is about to play.
 local function newMidi()
 	const midi = { sent = {}, played = {} }
