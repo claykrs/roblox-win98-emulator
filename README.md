@@ -40,7 +40,7 @@ See [status](#status) for what is left.
 
 > **Project status: done.** Windows 98 SE installs, cold-boots to a working
 > desktop with mouse and keyboard headless under Lune (under 5 minutes) and in a
-> Roblox Studio Play session (under 7 minutes, under 4 with the Cirrus card). With the optional Cirrus Logic
+> Roblox Studio Play session (under 7 minutes, under 2 with the Cirrus card). With the optional Cirrus Logic
 > CL-GD5446 card (`--video cirrus`) Windows 98's own Cirrus driver runs at
 > up to 1280×1024 in High Color with hardware BitBLT and cursor; the default Bochs VGA
 > stays at 640×480 in 16 colours. See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the audit and the
@@ -119,8 +119,8 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 joystick | ✅ Control Panel > Game Controllers, Add, "2-axis, 4-button joystick": the Test page follows the stick and the buttons without calibration (`docs/images/win98-joystick.png`), and a DOS program in an MS-DOS Prompt reads the same position every time. In Roblox the first gamepad is the joystick; headless, `win98_run --joystick X,Y,BUTTONS` holds it |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
 | Roblox Studio | ✅ Windows 98 cold-boots to the desktop inside Studio, its disk streamed on demand from a localhost-only server (`tools/studio/`); the shell playtest also boots SeaBIOS → CD → FreeDOS with keyboard input |
-| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in under 7 min on the Bochs VGA disk and in ~2.7 min on the Cirrus disk (0.27G steps to the taskbar and first icons; all icons in under 3 min), at ~1.7M steps/s inside a 30 ms frame budget (re-measured 2026-12-21), with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
-| Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code, 4M/s in 16-bit protected-mode code such as CAB unpacking, in MS-DOS mode and while Windows loads its drivers (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour. Re-measured 2026-12-21 (`--reset-after-load 1` on a shut-down disk): the desktop is up ~0.9G steps and under 5 min after reset on the Bochs VGA disk, ~0.3G steps and ~2 min on the Cirrus disk |
+| Roblox Studio Play mode | ✅ the client boots Windows 98 to the desktop in under 7 min on the Bochs VGA disk and in under 2 min on the Cirrus disk (0.25G steps to the taskbar and all icons), at ~2.4M steps/s inside a 30 ms frame budget (Cirrus re-measured 2026-12-22, Bochs 2026-12-21), with its disk streamed through a server script (`Win98DiskBridge`); keyboard and mouse reach the guest, checked by clicking dialogs and the Start menu (click the screen to capture the mouse, F8 releases it) |
+| Speed | ~3M guest instructions/s headless over a whole Windows 98 boot, 5M+/s on busy kernel code, 4-5M/s in 16-bit protected-mode code such as CAB unpacking, in MS-DOS mode and while Windows loads its drivers (decoded-instruction cache `core/Fast.lua`, checked step for step against the interpreter by `tools/lockstep.lua`): power-on to desktop in ~15 min, was ~1 hour. Re-measured 2026-12-21 (`--reset-after-load 1` on a shut-down disk): the desktop is up ~0.9G steps and under 5 min after reset on the Bochs VGA disk, ~0.3G steps and ~2 min on the Cirrus disk |
 
 ## Quick start
 

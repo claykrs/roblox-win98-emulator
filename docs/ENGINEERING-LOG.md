@@ -643,3 +643,23 @@ branch with natural lowercase messages.
 - **Host side:** `Machine:setJoystick`; the first gamepad in Roblox (left stick or D-pad, right stick as axes 3 and 4, A B X Y as buttons 1-4); `win98_run --joystick X,Y,BUTTONS` and `{JOY:X,Y,BUTTONS}` in `--keys`; `joy X Y BUTTONS` for the Studio shell's `RvpcCmd`.
 - **Checked in Windows 98:** Game Controllers accepts a "2-axis, 4-button joystick", and its Test page shows the centre, the bottom left corner and buttons 1 and 3 as the host sets them, without calibration. In an MS-DOS Prompt a loop on port 201h read X = 253 and Y = 6 (stick at 50%, -100%) eight times out of eight.
 - **Limits:** SeaBIOS has no INT 15h/84h, so programs that ask the BIOS for the joystick get "unsupported"; most read the port. Axes 3 and 4 are only unit-tested.
+
+## Update (2026-12-22, device passes and protected-mode far transfers)
+- **The device pass ran every 32 steps** whether or not a device had anything to do: up to 10% of the time while Windows starts. `Machine.run` now asks when the next event is due (timer channel 0, the RTC, the Sound Blaster's tick) and runs up to 1024 steps to it. A port access first brings the timers up to the current instruction and puts the next pass at most 32 steps away, so interrupts a driver starts arrive as fast as before. While the floppy drive or a disk write is busy, the pass stays at 32.
+  - A program that reads the timer's count gets the exact one now, not the one of the last pass.
+  - A halted CPU skips to the next timer or RTC event in one go. It used to halve the distance about ten times.
+- **Protected-mode far calls, jumps, returns and IRET** went to the interpreter, 7-14 us each. `core/Fast.lua` does the ones that stay in their privilege level itself. A CS selector is remembered with the 8 bytes of its descriptor and is valid while those bytes stand, as for the data segments. V86 far transfers, and V86 IRET at IOPL 3, take the real-mode path. Gates, ring changes and new selectors still go to the interpreter.
+- **Result** (old and new code side by side, Lune):
+
+| Workload | Before | After |
+| --- | --- | --- |
+| Cold boot, first 340 M steps (Cirrus disk) | 85 s | 71 s |
+| Kernel starting (`md5` checkpoint, 40 M steps) | 3.8 M steps/s | 4.65 M/s |
+| Desktop with a DOS box | 7.7 M steps/s | 9.0 M/s |
+| MS-DOS mode at the prompt | 4.4 M steps/s | 5.1 M/s |
+| CAB unpacking (16-bit protected mode) | 3.2 M steps/s | 3.5 M/s |
+
+- **Checked:** `tools/lockstep.lua` is identical over 15 M steps on each of four checkpoints. New tests in `tests/FastTests.lua`: far transfers in protected and V86 mode, a descriptor changed between two calls, and the timer's count and interrupt far away from any device pass.
+- **Checked in Windows 98:** a cold boot reaches the same desktop, and the seven Sound Blaster test programs in an MS-DOS Prompt report the same interrupts and record the same pitches and lengths as on 2026-12-21.
+- **Studio Play, Cirrus disk:** the desktop with all its icons is up in under 2 minutes (it took ~160 s to the first icons on 2026-12-21), at about 2.4 M steps/s; the mouse reaches the guest.
+- **What is left** there: interrupts and returns between rings, and what V86 code traps on.

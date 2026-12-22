@@ -19,7 +19,10 @@ const PIT_BASE = 0x40
 const CMOS_INDEX = 0x70
 const CMOS_DATA = 0x71
 const PORT_A20 = 0x92
-const DEVICE_BATCH = 32 -- instructions between device passes
+-- Instructions between device passes: at most DEVICE_BATCH after a port access or
+-- while a device is busy, up to QUIET_BATCH when no device can want anything before.
+const DEVICE_BATCH = 32
+const QUIET_BATCH = 1024
 const PCI_ADDRESS = 0xCF8
 const PCI_DATA = 0xCFC
 -- The ISP side must not share the guest NIC's default MAC (52:54:00:12:34:56).
@@ -156,6 +159,9 @@ export type Machine = typeof(setmetatable(
 		-- CPUs below 66 MHz, so hosts running it set 2 or more.
 		timerDivisor: number,
 		devPhase: number,
+		-- Set while run() is active: a port access brings the devices up to date.
+		onPort: ((port: number) -> ())?,
+		portTouched: boolean, -- core/Fast.lua: a device pass is due soon
 		timerPhase: number,
 		atResetVector: boolean,
 		booted: boolean,
@@ -710,6 +716,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	self.int19Count = 0
 	self.timerDivisor = 1
 	self.devPhase = 0
+	self.portTouched = false
 	self.timerPhase = 0
 	self.atResetVector = false
 	self.booted = false
@@ -723,8 +730,15 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	end
 
 	local io: any
+	local function touch(port: number)
+		const onPort = self.onPort :: ((port: number) -> ())?
+		if onPort then
+			onPort(port)
+		end
+	end
 	io = {
 		in8 = function(port: number): number
+			touch(port)
 			self.lastInPort = port
 			if self.fwcfg and (port == 0x510 or port == 0x511) then
 				return self.fwcfg:in8(port)
@@ -842,6 +856,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			return 0xFF
 		end,
 		in16 = function(port: number): number
+			touch(port)
 			if self.fwcfg and port == 0x510 then
 				return self.fwcfg:in16(port)
 			end
@@ -883,10 +898,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			bytes: number,
 			size: number
 		): number
+			touch(port)
 			const ide = if port == 0x1F0 then self.ide elseif port == 0x170 then self.ide2 else nil
 			return if ide then ide:block(input, self.mem.buf, at, bytes, size) else 0
 		end,
 		in32 = function(port: number): number
+			touch(port)
 			if port == PCI_ADDRESS then
 				return self.pciAddress
 			elseif port == PCI_DATA then
@@ -913,6 +930,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			)
 		end,
 		out8 = function(port: number, value: number)
+			touch(port)
 			self.lastOutPort = port
 			self.lastOutValue = value
 			if port == 0x402 then
@@ -1074,6 +1092,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 		end,
 		out16 = function(port: number, value: number)
+			touch(port)
 			if self.fwcfg and port == 0x510 then
 				self.fwcfg:out16(port, value)
 				return
@@ -1123,6 +1142,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			io.out8(band(port + 1, 0xFFFF), band(rshift(value, 8), 0xFF))
 		end,
 		out32 = function(port: number, value: number)
+			touch(port)
 			if port == PCI_ADDRESS then
 				self.pciAddress = band(value, 0xFFFFFFFF)
 				return
@@ -1294,7 +1314,97 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	const uart = self.uart
 	const timerDivisor = self.timerDivisor
 	local timerPhase = self.timerPhase
-	local devPhase = self.devPhase
+	local devPhase = self.devPhase -- steps since the last pass, the current one included
+	local batch = DEVICE_BATCH -- devPhase of the next pass
+	local passTsc = 0 -- cpu.tsc when devPhase was 1
+	local ticked = 0 -- of devPhase, steps the timers already have
+
+	-- Give the timers `count` more steps.
+	local function tick(count: number)
+		timerPhase += count
+		if timerPhase >= timerDivisor then
+			const ticks = timerPhase // timerDivisor
+			timerPhase -= ticks * timerDivisor
+			if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
+				speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
+			end
+			if pit then
+				if pit:advance(ticks) and pic then
+					pic:raise(0)
+				end
+			end
+			-- MC146818 clock and interrupt engine. The periodic tick is what
+			-- SeaBIOS INT 15h/AH=86h counts down; update/alarm events raise
+			-- IRQ8 through the same status C/IRQF path.
+			if cmos then
+				if cmos:advance(ticks) and pic then
+					pic:raise(8)
+				end
+			end
+			if fdc and fdc.busyCounts > 0 then
+				fdc:advance(ticks)
+			end
+			if sb16 then
+				advanceSb16(self, sb16, ticks)
+			end
+			for _, channel in channels do
+				if channel.playing then
+					channel:advanceAudio(ticks)
+				end
+			end
+		end
+		-- Retire pending PIO write completions (BSY -> DRDY + INTRQ) so guest
+		-- drivers observe the device-busy commit period of a real device.
+		for _, channel in channels do
+			for _ = 1, math.min(count, channel.writeDoneCycles) do
+				channel:advance()
+			end
+		end
+	end
+
+	-- Steps until a device may raise an interrupt by itself. Everything else that
+	-- changes a device is a port access, which calls onPort.
+	local function quietSteps(): number
+		if fdc and fdc.busyCounts > 0 then
+			return DEVICE_BATCH
+		end
+		for _, channel in channels do
+			if channel.writeDoneCycles > 0 then
+				return DEVICE_BATCH
+			end
+		end
+		local ticks = QUIET_BATCH
+		if pit then
+			ticks = math.min(ticks, pit:stepsToIrq0())
+		end
+		if cmos then
+			ticks = math.min(ticks, cmos:ticksToEvent())
+		end
+		if sb16 then
+			ticks = math.min(ticks, SB16_TICK - self.sb16Clock)
+		end
+		return math.clamp(ticks * timerDivisor - timerPhase, DEVICE_BATCH, QUIET_BATCH)
+	end
+
+	-- cpu.tsc counts retired instructions, so between passes it tells how far the
+	-- timers are behind. The display's index and data ports depend on no timer.
+	local function onPort(port: number)
+		if port >= 0x3C0 and port <= 0x3D9 then
+			return
+		end
+		const elapsed = cpu.tsc - passTsc
+		if elapsed > ticked and port ~= 0x1F0 and port ~= 0x170 then
+			const count = elapsed - ticked
+			ticked = elapsed
+			tick(count)
+		end
+		if batch > elapsed + DEVICE_BATCH then
+			batch = elapsed + DEVICE_BATCH
+			self.portTouched = true
+		end
+	end
+	self.onPort = onPort
+	self.portTouched = false
 	-- The step loop runs under one pcall instead of one per instruction: a
 	-- guest fault that must unwind a half-executed instruction (#GP/#PF raised
 	-- from a memory access) throws the CPU's abort token, which retires that
@@ -1311,50 +1421,13 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	local function stepLoop()
 		while steps < budget and not self.exitCode do
 			devPhase += 1
-			-- Devices are serviced every DEVICE_BATCH steps and on the first step of
-			-- each run() call; `pending` steps are accounted to the timers at once.
-			if devPhase >= DEVICE_BATCH or steps == 0 then
-				const pending = devPhase
+			-- Devices are serviced at the latest every QUIET_BATCH steps and on the
+			-- first step of each run() call; the steps since the last pass are
+			-- accounted to the timers at once.
+			if devPhase >= batch or steps == 0 then
+				tick(math.max(devPhase - ticked, 0))
 				devPhase = 0
-				timerPhase += pending
-				if timerPhase >= timerDivisor then
-					const ticks = timerPhase // timerDivisor
-					timerPhase -= ticks * timerDivisor
-					if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
-						speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
-					end
-					if pit then
-						if pit:advance(ticks) and pic then
-							pic:raise(0)
-						end
-					end
-					-- MC146818 clock and interrupt engine. The periodic tick is what
-					-- SeaBIOS INT 15h/AH=86h counts down; update/alarm events raise
-					-- IRQ8 through the same status C/IRQF path.
-					if cmos then
-						if cmos:advance(ticks) and pic then
-							pic:raise(8)
-						end
-					end
-					if fdc and fdc.busyCounts > 0 then
-						fdc:advance(ticks)
-					end
-					if sb16 then
-						advanceSb16(self, sb16, ticks)
-					end
-					for _, channel in channels do
-						if channel.playing then
-							channel:advanceAudio(ticks)
-						end
-					end
-				end
-				-- Retire pending PIO write completions (BSY -> DRDY + INTRQ) so guest
-				-- drivers observe the device-busy commit period of a real device.
-				for _, channel in channels do
-					for _ = 1, math.min(pending, channel.writeDoneCycles) do
-						channel:advance()
-					end
-				end
+				ticked = 0
 				if pic then
 					-- Each takeIrq is side-effect free unless its own pending/armed
 					-- field is set, so those fields are a cheap equivalent gate.
@@ -1387,6 +1460,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 						pic:raise(4)
 					end
 				end
+				batch = quietSteps()
 			end
 			if cpu.halted then
 				-- The TSC is a free-running counter. BIOS timer waits (notably
@@ -1396,13 +1470,27 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				if cpu.tsc then
 					cpu.tsc += 1
 				end
+				batch = math.min(batch, DEVICE_BATCH)
+				if devPhase > ticked then
+					const count = devPhase - ticked
+					ticked = devPhase
+					tick(count)
+				end
 				if not self:deliverInterrupt() then
 					idle += 1
 					-- Nothing can wake the CPU before the next timer edge: skip to
 					-- just before it in one go. Device service treats the skipped
 					-- steps as one pending batch, exactly as it does for a burst.
 					if pit then
-						local leap = math.min(pit:stepsToIrq0() - 1, budget - steps - 1, 65535)
+						local counts = pit:stepsToIrq0()
+						if cmos then
+							counts = math.min(counts, cmos:ticksToEvent())
+						end
+						local leap = math.min(
+							counts * timerDivisor - timerPhase - 1,
+							budget - steps - 1,
+							65535
+						)
 						if sb16 and sb16.active then
 							-- One sound tick at a time, so each block's IRQ is served.
 							leap = math.min(leap, SB16_TICK * timerDivisor)
@@ -1433,13 +1521,15 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				then
 					self:deliverInterrupt()
 				end
+				-- A faulting step counts in devPhase but not in the TSC.
+				passTsc = cpu.tsc + 1 - devPhase
 				if fastRun then
 					-- Run to the next device pass (or to the first instruction that
 					-- needs this loop: HLT, an unmasked interrupt, exit, reset
 					-- vector). The extra instructions are accounted exactly as full
 					-- loop iterations would account them.
 					fastActive = true
-					const ran = fastRun(math.min(DEVICE_BATCH - devPhase, budget - steps), self)
+					const ran = fastRun(math.min(batch - devPhase, budget - steps), self)
 					fastActive = false
 					steps += ran - 1
 					devPhase += ran - 1
@@ -1476,6 +1566,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			break
 		end
 		if err ~= abortToken then
+			self.onPort = nil
 			error(err, 0)
 		end
 		cpu.aborting = false
@@ -1492,32 +1583,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	end
 	-- Flush steps still pending since the last device pass so the timers stay
 	-- exact at every run() boundary (IRQs raised here deliver on the next step).
-	if devPhase > 0 then
-		timerPhase += devPhase
-		devPhase = 0
-		if timerPhase >= timerDivisor then
-			const ticks = timerPhase // timerDivisor
-			timerPhase -= ticks * timerDivisor
-			if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
-				speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
-			end
-			if pit and pit:advance(ticks) and pic then
-				pic:raise(0)
-			end
-			if cmos and cmos:advance(ticks) and pic then
-				pic:raise(8)
-			end
-			if fdc then
-				fdc:advance(ticks)
-			end
-			if sb16 then
-				advanceSb16(self, sb16, ticks)
-			end
-			for _, channel in channels do
-				channel:advanceAudio(ticks)
-			end
-		end
-	end
+	tick(math.max(devPhase - ticked, 0))
+	devPhase = 0
+	self.onPort = nil
 	self.timerPhase = timerPhase
 	self.devPhase = devPhase
 	return steps

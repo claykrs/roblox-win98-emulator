@@ -97,6 +97,7 @@ export type Cmos = typeof(setmetatable(
 		advance: (self: Cmos, steps: number) -> boolean,
 		advanceSeconds: (self: Cmos, seconds: number) -> boolean,
 		irqPending: (self: Cmos) -> boolean,
+		ticksToEvent: (self: Cmos) -> number,
 		setShutdown: (self: Cmos, value: number) -> (),
 	},
 	Cmos
@@ -680,6 +681,14 @@ function Cmos.advance(self: Cmos, steps: number): boolean
 		rtc.clockTicks = total
 	end
 	return irq
+end
+
+-- Counts until the periodic flag or the next second, the only times `advance` can
+-- ask for an interrupt.
+function Cmos.ticksToEvent(self: Cmos): number
+	const rtc = self.rtc
+	const second = self.stepsPerSecond - rtc.clockTicks
+	return if rtc.period > 0 then math.min(second, rtc.period - rtc.phase) else second
 end
 
 -- Advance exactly whole calendar seconds. Intended for tests, host time

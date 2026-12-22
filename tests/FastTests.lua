@@ -9,6 +9,7 @@ local Memory = require("../core/Memory")
 local Cpu = require("../core/Cpu")
 local Machine = require("../core/Machine")
 local Pic = require("../core/Pic")
+local Pit = require("../core/Pit")
 local Ide = require("../core/Ide")
 
 local CODE, SIZE = 0x10000, 0x400
@@ -384,7 +385,110 @@ local function paged(m, pages)
 	m.cpu.cr0 = 0x80000011
 end
 
+-- A program loads the timer, runs NOPs, reads the count and spins until IRQ0, all
+-- in one run(): the count must be exact although no device pass is due, and the
+-- interrupt on time although passes are far apart.
+local function timerOnTime(slow)
+	return function(expect)
+		local COUNT, NOPS = 3000, 300
+		local code = buffer.create(SIZE)
+		buffer.fill(code, 0, 0x90)
+		local function put(at, text)
+			for i, byte in hex(text) do
+				buffer.writeu8(code, at + i - 1, byte)
+			end
+		end
+		put(0, "B0 34 E6 43 B0 B8 E6 40 B0 0B E6 40") -- channel 0, mode 2, 0BB8h
+		put(12, "0F 31 66 A3 00 01") -- rdtsc; mov [100h],eax
+		local at = 18 + NOPS
+		put(at, "B0 00 E6 43 E4 40 A2 04 01 E4 40 A2 05 01") -- latch, [104h] = count
+		put(at + 14, "FB 40 EB FD") -- sti; spin
+		put(SIZE - 16, "0F 31 66 A3 08 01 F4") -- IRQ0: rdtsc; mov [108h],eax; hlt
+		local m = build(slow, { Memory = Memory, Cpu = Cpu, Pic = Pic, Pit = Pit })
+		seed(m, code, { 0, 0, 0, 0, 0x8000, 0, 0, 0 }, false, 2)
+		vector(m, 8, SIZE - 16)
+		m.pic.master.imr = 0
+		m:run(20000)
+		expect(m.irqCount == 1, "one interrupt, got " .. m.irqCount)
+		local start = m.mem:read32(REAL_DS + 0x100)
+		local count = m.mem:read16(REAL_DS + 0x104)
+		local wanted = COUNT - (NOPS + 4) / m.timerDivisor
+		expect(math.abs(count - wanted) <= 2, ("count %d, not %d"):format(count, wanted))
+		local late = m.mem:read32(REAL_DS + 0x108) - start - COUNT * m.timerDivisor
+		expect(late >= -4 and late <= 36, ("interrupt %d steps late"):format(late))
+	end
+end
+
 return {
+	{ name = "timer count and IRQ0 between device passes, cache", run = timerOnTime(false) },
+	{ name = "timer count and IRQ0 between device passes, interpreter", run = timerOnTime(true) },
+	{
+		name = "cache: protected-mode far calls, returns, IRET and a changed descriptor",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "B9 05 00 00 00", -- mov ecx,5
+				[0x05] = "9A 40 00 00 00 18 00", -- call 18:40
+				[0x0C] = "FF 1D 00 00 02 00", -- call far [20000h]
+				[0x12] = "9C 0E 68 1A 00 01 00 CF", -- pushfd; push cs; push 1001Ah; iretd
+				[0x1A] = "EA 21 00 01 00 08 00", -- jmp 8:10021
+				[0x21] = "E2 E2", -- loop 05
+				[0x23] = "FE 05 1A 08 00 00", -- inc byte [81Ah]: base + 1
+				[0x29] = "9A 3F 00 00 00 18 00", -- call 18:3F, the same code
+				[0x30] = "F4",
+				[0x40] = "43 CB", -- inc ebx; retf
+				[0x48] = "42 CA 04 00", -- inc edx; retf 4
+			},
+			setup = function(m)
+				m.mem:write32(0x818, 0x0000FFFF)
+				m.mem:write32(0x81C, 0x00CF9B01)
+				m.cpu.gdtr = { base = 0x800, limit = 0x1F }
+				m.mem:write32(0x20000, 0x48)
+				m.mem:write16(0x20004, 0x18)
+			end,
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x44 + 6, "six calls to 18:40")
+				expect(buffer.readu32(m.cpu.regs, 8) == 0x33 + 5, "five calls to 18:48")
+			end,
+			slowMax = 4, -- CS = 18 and 8 seen first, the changed descriptor, HLT
+		}),
+	},
+	{
+		name = "cache: V86 far calls, returns and IRET at IOPL 3",
+		run = program({
+			protected = true,
+			code = {
+				[0x00] = "9A 20 00 00 10", -- call 1000:0020
+				[0x05] = "FF 1E 40 00", -- call far [40h]
+				[0x09] = "9C 0E 68 0F 00 CF", -- pushf; push cs; push 0Fh; iret
+				[0x0F] = "66 9A 30 00 00 00 00 10", -- call far 1000:00000030 (o32)
+				[0x17] = "EA 1C 00 00 10", -- jmp 1000:001C
+				[0x1C] = "F4", -- #GP: ring 0 halts at 600h
+				[0x20] = "43 CB",
+				[0x28] = "42 CA 02 00",
+				[0x30] = "41 66 CB",
+			},
+			setup = function(m)
+				far(m, REAL_DS + 0x40, 0x28, 0x1000)
+				local cpu = m.cpu
+				cpu.tr, cpu.trBase, cpu.trLimit, cpu.tr32 = 0x20, 0x1800, 0x67, true
+				m.mem:write32(0x1804, 0x60000)
+				m.mem:write32(0x1808, 0x10)
+				cpu.flags = 0x23002
+				cpu:loadSeg("cs", CODE / 16)
+				for _, name in { "ds", "es", "fs", "gs" } do
+					cpu:loadSeg(name, REAL_DS / 16)
+				end
+				cpu:loadSeg("ss", 0x3000)
+				cpu.ip = 0
+				buffer.writeu32(cpu.regs, 16, 0x8000)
+			end,
+			check = function(expect, m)
+				expect(m.mem:read32(0x60000 - 36) == 0x1C, "the V86 HLT trapped")
+			end,
+			slowMax = 2,
+		}),
+	},
 	{ name = "random 16-bit real mode", run = fuzz(false, 150, 20261) },
 	{ name = "random 32-bit protected mode", run = fuzz(true, 150, 777) },
 	{

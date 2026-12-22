@@ -19,11 +19,11 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | --- | --- | --- |
 | Busy Windows 98 kernel code (`win98_run --load cold.snap.100000m --bench 20000000 --bench-run 1`) | 0.79 M instructions/s | 5.1 M/s |
 | 16-bit protected-mode code (CAB unpacking during a driver install, `--bench 20000000 --bench-run 1`) | 1.9 M steps/s | 4.1 M/s |
-| MS-DOS mode at the prompt (real-mode DOS and BIOS, `--bench 40000000 --bench-run 1`) | 2.3 M steps/s | 4.7 M/s |
-| Windows drivers and system files loading (protected mode, `--bench 40000000 --bench-run 1`) | 3.2 M steps/s | 3.8 M/s |
+| MS-DOS mode at the prompt (real-mode DOS and BIOS, `--bench 40000000 --bench-run 1`) | 2.3 M steps/s | 5.1 M/s |
+| Windows drivers and system files loading (protected mode, `--bench 40000000 --bench-run 1`) | 3.2 M steps/s | 4.6 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
-| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk |
+| Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk; 2026-12-22: under 2 min on the Cirrus disk |
 
 Studio Play is bounded by the shell's frame budget (the emulator gets 30 ms of
 each 33 ms frame), so it gains less than the headless runs.
@@ -56,6 +56,10 @@ The hot spots, largest first, and what replaced them:
    copies up to a whole sector at once.
 11. **Jumps between code pages in protected mode** -> a code TLB remembers the
    decoded page of each linear page.
+12. **A device pass every 32 steps** -> the next pass is due at the next timer, RTC
+   or sound event (at most 1024 steps), or 32 steps after a port access.
+13. **Far calls, returns and IRET in protected mode and V86** -> done in the cache
+   while they stay in their privilege level, with the CS descriptor remembered.
 
 Every cache path is checked against the interpreter: `tests/FastTests.lua`
 runs small programs both ways at every chunk size, and `tools/lockstep.lua`
