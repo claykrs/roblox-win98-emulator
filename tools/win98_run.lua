@@ -16,7 +16,7 @@
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
--- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav and PATH.cd.wav (gaps left out).
+-- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav, PATH.cd.wav and PATH.speaker.wav (gaps left out).
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
@@ -40,6 +40,7 @@ local Fpu = require("../core/Fpu")
 local Dma = require("../core/Dma")
 local Sb16 = require("../core/Sb16")
 local Opl3 = require("../core/Opl3")
+local Speaker = require("../core/Speaker")
 local Fdc = require("../core/Fdc")
 local Ne2000 = require("../core/Ne2000")
 local Isp = require("../core/Isp")
@@ -139,6 +140,7 @@ local function build()
 		Dma = Dma,
 		Sb16 = Sb16,
 		Opl3 = Opl3,
+		Speaker = Speaker,
 		Fdc = Fdc,
 		Ne2000 = Ne2000,
 		Isp = Isp,

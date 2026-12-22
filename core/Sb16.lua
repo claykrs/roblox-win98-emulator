@@ -58,7 +58,7 @@ const FM_FRAMES = 512
 -- Samples are WAV-style: unsigned 8-bit or signed 16-bit little-endian,
 -- interleaved. The table is reused, so a sink must not keep it.
 export type Format = {
-	source: string, -- "dsp" or "fm"
+	source: string, -- "dsp" or "fm"; "cd" and "speaker" from Ide and Speaker
 	rate: number, -- frames per second; 0 when the guest set none
 	channels: number,
 	bits: number,

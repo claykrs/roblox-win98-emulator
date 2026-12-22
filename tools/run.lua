@@ -15,6 +15,7 @@ local Fpu = require("../core/Fpu")
 local Dma = require("../core/Dma")
 local Sb16 = require("../core/Sb16")
 local Opl3 = require("../core/Opl3")
+local Speaker = require("../core/Speaker")
 local Fdc = require("../core/Fdc")
 local Xms = require("../core/Xms")
 local Uart = require("../core/Uart")
@@ -45,6 +46,7 @@ local cirrusTests = require("../tests/CirrusTests")
 local dmaTests = require("../tests/DmaTests")
 local sb16Tests = require("../tests/Sb16Tests")
 local opl3Tests = require("../tests/Opl3Tests")
+local speakerTests = require("../tests/SpeakerTests")
 local fdcTests = require("../tests/FdcTests")
 local platformTests = require("../tests/PlatformTests")
 local vgaMode12Tests = require("../tests/VgaMode12Tests")
@@ -67,6 +69,7 @@ const deps = {
 	Dma = Dma,
 	Sb16 = Sb16,
 	Opl3 = Opl3,
+	Speaker = Speaker,
 	Fdc = Fdc,
 	Ne2000 = Ne2000,
 	Isp = Isp,
@@ -137,6 +140,7 @@ runDirectSuite("cirrus", cirrusTests)
 runDirectSuite("dma", dmaTests)
 runDirectSuite("sb16", sb16Tests)
 runDirectSuite("opl3", opl3Tests)
+runDirectSuite("speaker", speakerTests)
 runDirectSuite("fdc", fdcTests)
 runDirectSuite("platform", platformTests)
 runDirectSuite("vga12", vgaMode12Tests)

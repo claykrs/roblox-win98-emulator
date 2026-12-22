@@ -29,6 +29,7 @@ return function(Rvpc: any)
 		Dma = Rvpc.Dma,
 		Sb16 = Rvpc.Sb16,
 		Opl3 = Rvpc.Opl3,
+		Speaker = Rvpc.Speaker,
 		Fdc = Rvpc.Fdc,
 		Xms = Rvpc.Xms,
 		Uart = Rvpc.Uart,

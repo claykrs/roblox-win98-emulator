@@ -22,7 +22,7 @@ type Channel = {
 	flipFlop: number,
 	latched: number?,
 	statusLatched: number?, -- read-back status byte, returned before the count
-	output: boolean,
+	output: boolean, -- of the one-shot modes; Pit.output knows them all
 	-- One-shot modes (0, 1, 4, 5): false from a count write to its terminal
 	-- count, then true until the next one. nil in checkpoints from before the
 	-- field: those may hold mode 0 for a periodic channel (a counter latch used
@@ -36,10 +36,13 @@ export type Pit = typeof(setmetatable(
 		irqPending: boolean,
 		channel0Divisor: number,
 		channel0Phase: number,
+		gate2: boolean, -- channel 2's gate input, port 61h bit 0
 		in8: (self: Pit, port: number) -> number,
 		out8: (self: Pit, port: number, value: number) -> (),
 		advance: (self: Pit, cycles: number) -> boolean,
 		reset: (self: Pit) -> (),
+		output: (self: Pit, index: number) -> boolean,
+		setGate2: (self: Pit, high: boolean) -> (),
 	},
 	Pit
 ))
@@ -67,12 +70,43 @@ function Pit.new(): Pit
 	-- with timer IRQs far above real-time rate.
 	self.channel0Divisor = 1
 	self.channel0Phase = 0
+	-- High until the guest first writes port 61h.
+	self.gate2 = true
 	return self
 end
 
 function Pit.reset(self: Pit)
 	self.channels = { newChannel(), newChannel(), newChannel() }
 	self.irqPending = false
+	self.gate2 = true
+end
+
+-- The output pin of a channel. Mode 3 is high for the first half of a period,
+-- mode 2 until its last count, and a low gate holds both high.
+function Pit.output(self: Pit, index: number): boolean
+	const channel = self.channels[index + 1]
+	const mode = channel.mode
+	if mode == 2 or mode == 3 then
+		if index == 2 and not self.gate2 then
+			return true
+		end
+		const period = if channel.reload == 0 then 0x10000 else channel.reload
+		return channel.counter > (if mode == 3 then period // 2 else 1)
+	end
+	return channel.output
+end
+
+-- Channel 2's gate: low stops the count (modes 1 and 5 run on), and the rising
+-- edge restarts modes 2 and 3 and triggers modes 1 and 5.
+function Pit.setGate2(self: Pit, high: boolean)
+	const channel = self.channels[3]
+	const mode = channel.mode
+	if high and not self.gate2 and mode ~= 0 and mode ~= 4 then
+		channel.counter = if channel.reload == 0 then 0x10000 else channel.reload
+		channel.done = false
+		channel.output = mode ~= 1
+	end
+	self.gate2 = high
 end
 
 local function reloadValue(channel: Channel): number
@@ -96,19 +130,18 @@ function Pit.advance(self: Pit, cycles: number): boolean
 			continue
 		end
 		const channel = channels[index + 1]
+		if index == 2 and not self.gate2 and channel.mode ~= 1 and channel.mode ~= 5 then
+			continue
+		end
 		local remaining = channel.counter - ticks
 		if remaining <= 0 then
 			const mode = channel.mode
-			if mode == 2 or mode == 3 or mode > 5 or channel.done == nil then
+			if mode == 2 or mode == 3 or channel.done == nil then
 				-- Periodic: reload as often as the batch covers.
 				const period = if channel.reload == 0 then 0x10000 else channel.reload
 				const wraps = -remaining // period + 1
 				remaining += wraps * period
-				if mode == 0 then
-					channel.output = true
-				elseif wraps % 2 == 1 then
-					channel.output = not channel.output
-				end
+				channel.output = true
 				irq = irq or index == 0
 			else
 				-- One terminal count per load, then the counter runs on from
@@ -161,7 +194,7 @@ function Pit.out8(self: Pit, port: number, value: number)
 					end
 					if latchStatus and target.statusLatched == nil then
 						target.statusLatched = bor(
-							if target.output then 0x80 else 0,
+							if self:output(index) then 0x80 else 0,
 							lshift(target.access, 4),
 							lshift(target.mode, 1),
 							if target.bcd then 1 else 0
@@ -182,7 +215,9 @@ function Pit.out8(self: Pit, port: number, value: number)
 			return
 		end
 		channel.access = band(rshift(value, 4), 3)
-		channel.mode = band(rshift(value, 1), 7)
+		const mode = band(rshift(value, 1), 7)
+		channel.mode = if mode > 5 then mode - 4 else mode -- 6 and 7 are 2 and 3
+		channel.output = mode ~= 0
 		channel.bcd = band(value, 1) ~= 0
 		channel.flipFlop = 0
 		channel.latched = nil
@@ -204,8 +239,11 @@ function Pit.out8(self: Pit, port: number, value: number)
 				channel.flipFlop = 0
 			end
 		end
+		if channel.mode == 1 or channel.mode == 5 then
+			return -- a rising gate starts these, not the count
+		end
 		channel.counter = reloadValue(channel)
-		channel.output = false
+		channel.output = channel.mode ~= 0
 		channel.done = false
 	end
 end

@@ -40,6 +40,7 @@ export type Deps = {
 	Dma: any?,
 	Sb16: any?,
 	Opl3: any?, -- the FM chip of the Sound Blaster
+	Speaker: any?, -- needs Pit
 	Fdc: any?,
 	Ne2000: any?,
 	Isp: any?,
@@ -108,6 +109,7 @@ export type Machine = typeof(setmetatable(
 		fpu: any?,
 		dma: any?,
 		sb16: any?,
+		speaker: any?,
 		fdc: any?,
 		ne2000: any?,
 		isp: any?,
@@ -637,6 +639,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			sink = cfg.audioSink,
 		})
 	end
+	if deps.Speaker and deps.Pit then
+		self.speaker = deps.Speaker.new(cfg.audioSink)
+	end
 	if deps.Uart then
 		self.uart = deps.Uart.new(cfg.serial)
 	end
@@ -797,7 +802,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 				return bor(
 					band(self.ppi, 0x03),
 					if band(rshift(tsc, 4), 1) ~= 0 then 0x10 else 0,
-					if self.pit and self.pit.channels[3].output then 0x20 else 0
+					if self.pit and self.pit:output(2) then 0x20 else 0
 				)
 			end
 			if port >= PCI_ADDRESS and port <= PCI_ADDRESS + 3 then
@@ -1000,6 +1005,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if port == 0x61 then
 				self.ppi = band(value, 0x03)
+				if self.pit then
+					self.pit:setGate2(band(value, 0x01) ~= 0)
+				end
 				return
 			end
 			if port >= PCI_ADDRESS and port <= PCI_ADDRESS + 3 then
@@ -1163,6 +1171,9 @@ function Machine.reset(self: Machine)
 			self.sb16.fm:reset()
 		end
 	end
+	if self.speaker then
+		self.speaker:reset()
+	end
 	if self.uart then
 		self.uart:reset()
 	end
@@ -1232,6 +1243,7 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	end
 	const ne2000 = self.ne2000
 	const sb16 = self.sb16
+	const speaker = if self.speaker and self.speaker.sink then self.speaker else nil
 	const fdc = self.fdc
 	const cmos = self.cmos
 	const uart = self.uart
@@ -1263,6 +1275,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 				if timerPhase >= timerDivisor then
 					const ticks = timerPhase // timerDivisor
 					timerPhase -= ticks * timerDivisor
+					if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
+						speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
+					end
 					if pit then
 						if pit:advance(ticks) and pic then
 							pic:raise(0)
@@ -1438,6 +1453,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 		if timerPhase >= timerDivisor then
 			const ticks = timerPhase // timerDivisor
 			timerPhase -= ticks * timerDivisor
+			if speaker and (speaker.ringing or band(self.ppi, 0x02) ~= 0) then
+				speaker:advance(ticks, pit, band(self.ppi, 0x02) ~= 0)
+			end
 			if pit and pit:advance(ticks) and pic then
 				pic:raise(0)
 			end

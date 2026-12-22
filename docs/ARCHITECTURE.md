@@ -92,8 +92,11 @@ PCI/ACPI behavior.
   49716 Hz only while a note sounds and the host listens.
 - `Ide`: CD audio (play, pause, stop, position, per-channel volume) in guest
   time, one 1/75 s sector at a time.
-- `config.audioSink(samples, format)` gets all three as WAV samples; `format`
-  gives the source ("dsp", "fm" or "cd"), rate, channels and bits
+- `Speaker`: the PC speaker, driven by PIT channel 2 and port 61h bits 0 (the
+  counter's gate) and 1. Square waves, bit-banged and pulse-width sound, sampled
+  every 24 PIT counts (49716 Hz). It does not go through the SB16 mixer.
+- `config.audioSink(samples, format)` gets all four as WAV samples; `format`
+  gives the source ("dsp", "fm", "cd" or "speaker"), rate, channels and bits
   (`Sb16.Format`).
 
 ## Host interface
