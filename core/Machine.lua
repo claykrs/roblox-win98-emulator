@@ -811,6 +811,10 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		in8 = function(port: number): number
 			touch(port)
 			self.lastInPort = port
+			-- First: Windows' VGA driver and DOS games write these for every byte.
+			if port >= 0x3C0 and port <= 0x3DF and self.vga then
+				return self.vga:in8(port)
+			end
 			if self.fwcfg and (port == 0x510 or port == 0x511) then
 				return self.fwcfg:in8(port)
 			end
@@ -864,9 +868,6 @@ function Machine.new(deps: Deps, config: Config?): Machine
 				return self.ne2000:in8(port)
 			end
 			if self.vga and (port == 0x1CE or port == 0x1CF or port == 0x1D0) then
-				return self.vga:in8(port)
-			end
-			if self.vga and port >= 0x3C0 and port <= 0x3DF then
 				return self.vga:in8(port)
 			end
 			if port == 0x4D0 then
@@ -928,6 +929,10 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		end,
 		in16 = function(port: number): number
 			touch(port)
+			if port >= 0x3C0 and port < 0x3DF and self.vga then
+				self.lastInPort = port + 1
+				return self.vga:in16(port)
+			end
 			if self.fwcfg and port == 0x510 then
 				return self.fwcfg:in16(port)
 			end
@@ -1004,6 +1009,10 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			touch(port)
 			self.lastOutPort = port
 			self.lastOutValue = value
+			if port >= 0x3C0 and port <= 0x3DF and self.vga then
+				self.vga:out8(port, value)
+				return
+			end
 			if port == 0x402 then
 				-- QEMU/SeaBIOS debug console (CONFIG_DEBUG_PORT).
 				self.debugLog[#self.debugLog + 1] = string.char(band(value, 0xFF))
@@ -1084,10 +1093,6 @@ function Machine.new(deps: Deps, config: Config?): Machine
 				self.vga:out8(port, value)
 				return
 			end
-			if self.vga and port >= 0x3C0 and port <= 0x3DF then
-				self.vga:out8(port, value)
-				return
-			end
 			if port == 0x4D0 then
 				self.elcrMaster = band(value, 0xFF)
 				return
@@ -1164,6 +1169,12 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		end,
 		out16 = function(port: number, value: number)
 			touch(port)
+			if port >= 0x3C0 and port < 0x3DF and self.vga then
+				self.lastOutPort = port + 1
+				self.lastOutValue = band(rshift(value, 8), 0xFF)
+				self.vga:out16(port, value)
+				return
+			end
 			if self.fwcfg and port == 0x510 then
 				self.fwcfg:out16(port, value)
 				return
@@ -1459,9 +1470,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 	end
 
 	-- cpu.tsc counts retired instructions, so between passes it tells how far the
-	-- timers are behind. The display's index and data ports depend on no timer.
+	-- timers are behind. No port of the display depends on a timer.
 	local function onPort(port: number)
-		if port >= 0x3C0 and port <= 0x3D9 then
+		if port >= 0x3C0 and port <= 0x3DA then
 			return
 		end
 		const elapsed = cpu.tsc - passTsc

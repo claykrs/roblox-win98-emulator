@@ -34,6 +34,7 @@ const w8, w16, w32 = buffer.writeu8, buffer.writeu16, buffer.writeu32
 const rf64, wf64 = buffer.readf64, buffer.writef64
 
 const M32 = 0xFFFFFFFF
+const CARD = 8192 -- see the data TLBs
 const SEG_NAMES = { "es", "cs", "ss", "ds", "fs", "gs" }
 -- Segment ids are byte offsets of 24-byte records: base, lowest and highest
 -- valid offset.
@@ -93,9 +94,10 @@ function Fast.new(
 	const R: buffer = cpu.regs
 	const S = buffer.create(144)
 
-	-- Data TLBs: 1024 entries of { linear page, physical page base }.
-	const rtU, rtS = buffer.create(8192), buffer.create(8192)
-	const wtU, wtS = buffer.create(8192), buffer.create(8192)
+	-- Data TLBs: 1024 entries of { linear page, physical page base }, then the last
+	-- page of video memory where the card has to see each access (planar modes).
+	const rtU, rtS = buffer.create(CARD + 8), buffer.create(CARD + 8)
+	const wtU, wtS = buffer.create(CARD + 8), buffer.create(CARD + 8)
 	local RT, WT = rtS, wtS
 	-- Like the write TLB, for pages that hold decoded code: a hit is plain RAM
 	-- too, but codeHook has to see the store.
@@ -444,10 +446,13 @@ function Fast.new(
 	end
 
 	-- Where [lin, lin+size) of one page lies in the video card's memory and in
-	-- which buffer, or -1 when it does not or the card has to see each access.
+	-- which buffer, or -1 when it does not or the card has to see each access; in
+	-- that case `card` is the physical address, else -1.
+	local card = -1
 	local function videoAt(lin: number, size: number, write: boolean): (number, buffer)
 		const phys = translated(lin, write)
 		const aperture: any = mem.aperture
+		card = -1
 		if
 			phys < 0
 			or (phys < mem.size and (phys < 0xA0000 or phys >= 0xB0000))
@@ -456,7 +461,11 @@ function Fast.new(
 		then
 			return -1, MEM
 		end
-		return aperture:direct(phys, size, write)
+		const at, video = aperture:direct(phys, size, write)
+		if at < 0 then
+			card = phys
+		end
+		return at, video
 	end
 
 	-- How many bytes from `off` on lie in one page and inside the segment, and
@@ -469,7 +478,8 @@ function Fast.new(
 		const lin = rf64(S, seg) + off
 		return math.min(0x1000 - band(lin, 0xFFF), last - off + 1), lin
 	end
-	-- `reach` for video memory, with the offset in the buffer that holds it.
+	-- `reach` for video memory, with the offset in the buffer that holds it (-1 and
+	-- `card` set when the card has to see each access).
 	local function videoSpan(
 		seg: number,
 		off: number,
@@ -481,12 +491,31 @@ function Fast.new(
 			const at, video = videoAt(band(lin, M32), room, write)
 			if at >= 0 then
 				return room, at, video
+			elseif card >= 0 then
+				return room, -1, MEM
 			end
 		end
 		return 0, -1, MEM
 	end
 
 	local function rdSlow(seg: number, off: number, size: number): number
+		const page = r32(RT, CARD)
+		if page ~= M32 then
+			const lin = band(rf64(S, seg) + off, M32)
+			if
+				rshift(lin, 12) == page
+				and rshift(lin + size - 1, 12) == page
+				and off + size - 1 <= rf64(S, seg + 16)
+				and off >= rf64(S, seg + 8)
+			then
+				const aperture: any = mem.aperture
+				const at = r32(RT, CARD + 4) + band(lin, 0xFFF)
+				return if size == 1
+					then aperture:read8(at)
+					elseif size == 2 then aperture:read16(at)
+					else aperture:read32(at)
+			end
+		end
 		const phys = refill(seg, off, size, false)
 		if phys >= 0 then
 			return if size == 4
@@ -496,7 +525,17 @@ function Fast.new(
 		end
 		const room, at, video = videoSpan(seg, off, M32, false)
 		if room >= size then
-			mem.aperture:noteRead(at, size, video)
+			const aperture: any = mem.aperture
+			if at < 0 then
+				const lin = band(rf64(S, seg) + off, M32)
+				w32(RT, CARD, rshift(lin, 12))
+				w32(RT, CARD + 4, card - band(lin, 0xFFF))
+				return if size == 4
+					then aperture:read32(card)
+					elseif size == 2 then aperture:read16(card)
+					else aperture:read8(card)
+			end
+			aperture:noteRead(at, size, video)
 			return if size == 4
 				then r32(video, at)
 				elseif size == 2 then r16(video, at)
@@ -544,6 +583,27 @@ function Fast.new(
 	end
 
 	local function wrSlow(seg: number, off: number, v: number, size: number)
+		const page = r32(WT, CARD)
+		if page ~= M32 then
+			const lin = band(rf64(S, seg) + off, M32)
+			if
+				rshift(lin, 12) == page
+				and rshift(lin + size - 1, 12) == page
+				and off + size - 1 <= rf64(S, seg + 16)
+				and off >= rf64(S, seg + 8)
+			then
+				const aperture: any = mem.aperture
+				const at = r32(WT, CARD + 4) + band(lin, 0xFFF)
+				if size == 1 then
+					aperture:write8(at, band(v, 0xFF))
+				elseif size == 2 then
+					aperture:write16(at, band(v, 0xFFFF))
+				else
+					aperture:write32(at, v)
+				end
+				return
+			end
+		end
 		local phys = -1
 		if off + size - 1 <= rf64(S, seg + 16) and off >= rf64(S, seg + 8) then
 			const at = rf64(S, seg) + off
@@ -570,7 +630,20 @@ function Fast.new(
 			return
 		end
 		const room, to, video = videoSpan(seg, off, M32, true)
-		if room >= size then
+		if room >= size and to < 0 then
+			const aperture: any = mem.aperture
+			const lin = band(rf64(S, seg) + off, M32)
+			w32(WT, CARD, rshift(lin, 12))
+			w32(WT, CARD + 4, card - band(lin, 0xFFF))
+			if size == 4 then
+				aperture:write32(card, v)
+			elseif size == 2 then
+				aperture:write16(card, band(v, 0xFFFF))
+			else
+				aperture:write8(card, band(v, 0xFF))
+			end
+			return
+		elseif room >= size then
 			if size == 4 then
 				w32(video, to, v)
 			elseif size == 2 then
@@ -2577,7 +2650,8 @@ function Fast.new(
 	end
 
 	-- IN/OUT where IOPL allows them (no I/O bitmap). The device may raise an
-	-- interrupt or reset the machine, so the run picks up from the CPU after.
+	-- interrupt or reset the machine, so the run picks up from the CPU after; the
+	-- display's ports do neither.
 	local function portIO(start: number, op: number): Op?
 		const fixed = if op < 0xE8 then next8() else -1
 		const len = dp - start
@@ -2593,7 +2667,10 @@ function Fast.new(
 			end
 			const port = if fixed >= 0 then fixed else r16(R, 8)
 			const io = cpu.io
-			enter(ip + len)
+			const display = port >= 0x3C0 and port <= 0x3D9
+			if not display then
+				enter(ip + len)
+			end
 			if input then
 				if size == 1 then
 					w8(R, 0, io.in8(port))
@@ -2638,7 +2715,11 @@ function Fast.new(
 					end
 				end
 			end
-			leave()
+			if display then
+				ip += len
+			else
+				leave()
+			end
 		end
 	end
 	for op = 0xE4, 0xE7 do
@@ -4240,6 +4321,8 @@ function Fast.new(
 				return false
 			end
 		end
+		const cardTo = if dst < 0 then card else -1
+		local cardFrom = -1
 		local src = 0
 		if kind == 0 then
 			local sourceRoom
@@ -4249,6 +4332,9 @@ function Fast.new(
 				if sourceRoom == 0 then
 					return false
 				end
+				if src < 0 then
+					cardFrom = card
+				end
 			end
 			room = math.min(room, sourceRoom)
 		end
@@ -4257,7 +4343,29 @@ function Fast.new(
 			return false
 		end
 		const bytes = count * sz
-		if kind == 0 then
+		if cardTo >= 0 or cardFrom >= 0 then
+			const aperture: any = mem.aperture
+			local done = false
+			if kind ~= 0 then
+				done = aperture:cardFill(cardTo, r32(R, 0), bytes, sz)
+			elseif cardFrom < 0 then
+				done = from == MEM and aperture:cardWrite(cardTo, from, src, bytes)
+			elseif cardTo < 0 then
+				done = to == MEM and aperture:cardRead(cardFrom, to, dst, bytes)
+			else
+				done = aperture:cardMove(cardTo, cardFrom, bytes, sz)
+			end
+			if not done then
+				return false
+			end
+			if kind == 0 then
+				if wide then
+					w32(R, 24, band(si + bytes, M32))
+				else
+					w16(R, 24, band(si + bytes, 0xFFFF))
+				end
+			end
+		elseif kind == 0 then
 			-- A forward copy onto its own tail repeats the pattern, which
 			-- buffer.copy (a memmove) would not.
 			const near = if from == MEM then 0 else 4 -- the card's latches hold 4 bytes
@@ -4287,7 +4395,7 @@ function Fast.new(
 				end
 			end
 		end
-		if to ~= MEM then
+		if to ~= MEM and cardTo < 0 then
 			mem.aperture:noteWrite(dst, bytes, to)
 		end
 		if wide then

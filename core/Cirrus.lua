@@ -237,6 +237,12 @@ function Cirrus.install(vga: any)
 		end
 		return c:directLinearOffset(addr, length) or -1, v.vbeFramebuffer
 	end
+	for _, name in { "cardFill", "cardWrite", "cardRead", "cardMove" } do
+		const method = base[name]
+		vga[name] = function(v: any, ...: any): boolean
+			return not v.cirrus:extendedEnabled() and method(v, ...)
+		end
+	end
 	vga.noteWrite = function(v: any, offset: number, length: number, at: buffer)
 		if at == v.vbeFramebuffer then
 			v.cirrus:noteVramWrite(offset, length)
@@ -908,9 +914,24 @@ function Cirrus.memWrite8(
 	end
 end
 
--- VRAM offset for a plain multi-byte LFB access that needs no per-byte
--- handling (no address scaling, expansion, MMIO or pending blit source).
+-- VRAM offset for a plain multi-byte access to the LFB or a bank window that
+-- needs no per-byte handling (no address scaling, expansion, MMIO or pending
+-- blit source).
 function Cirrus.directLinearOffset(self: Cirrus, addr: number, length: number): number?
+	if addr >= 0xA0000 and addr < 0xB0000 then
+		const within = band(addr, 0x7FFF)
+		const bank = band(rshift(addr, 15), 1) + 1
+		if
+			not self:extendedEnabled()
+			or band(self.gr[0x0B], 0x16) ~= 0
+			or self.blitSourceActive
+			or within + length > math.min(self.bankLimit[bank], 0x8000)
+		then
+			return nil
+		end
+		const offset = within + self.bankBase[bank]
+		return if offset + length <= VRAM_SIZE then offset else nil
+	end
 	const offset = addr - self.bar0
 	if offset < 0 or offset + length > VRAM_SIZE then
 		return nil

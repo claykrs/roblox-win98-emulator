@@ -1808,11 +1808,12 @@ local function markPackedWrite(self: Vga, offset: number, length: number)
 	end
 	-- A span over several scanlines: the tail of the first, every row between
 	-- and the head of the last.
-	if x0 < width then
-		markRow(self, y0, x0, width)
+	const edge = math.min((pitch - 1) // unit + 1, width)
+	if x0 < edge then
+		markRow(self, y0, x0, edge)
 	end
 	for y = y0 + 1, y1 - 1 do
-		markRow(self, y, 0, width)
+		markRow(self, y, 0, edge)
 	end
 	markRow(self, y1, 0, x1)
 end
@@ -1898,21 +1899,11 @@ local function planarRead(self: Vga, offset: number, oddEven: boolean): number
 	return if plane == 0 then p0 elseif plane == 1 then p1 elseif plane == 2 then p2 else p3
 end
 
--- One host byte through the write pipeline, all four planes at once: plane p is
--- byte p of a 32-bit word.
-local function planarWrite(self: Vga, offset: number, value: number, oddEven: boolean)
+-- What one host byte becomes in the write pipeline, all four planes at once:
+-- plane p is byte p of a 32-bit word.
+local function pipeline(self: Vga, value: number): number
 	const gfx = self.gfx
 	const latches = self.latches
-	local mapMask = band(self.seq[2], 0x0F)
-	local address = offset
-	if oddEven then
-		mapMask = band(mapMask, if band(offset, 0x01) ~= 0 then 0x0A else 0x05)
-		address = band(offset, 0xFFFE)
-	end
-	if mapMask == 0 then
-		return
-	end
-
 	const latch = latches[0] + latches[1] * 0x100 + latches[2] * 0x10000 + latches[3] * 0x1000000
 	const writeMode = band(gfx[5], 0x03)
 	local written: number
@@ -1961,7 +1952,20 @@ local function planarWrite(self: Vga, offset: number, value: number, oddEven: bo
 			written = bxor(latch, band(bxor(written, latch), bitMask * 0x01010101))
 		end
 	end
+	return written
+end
 
+local function planarWrite(self: Vga, offset: number, value: number, oddEven: boolean)
+	local mapMask = band(self.seq[2], 0x0F)
+	local address = offset
+	if oddEven then
+		mapMask = band(mapMask, if band(offset, 0x01) ~= 0 then 0x0A else 0x05)
+		address = band(offset, 0xFFFE)
+	end
+	if mapMask == 0 then
+		return
+	end
+	const written = pipeline(self, value)
 	const planes = self.planes
 	if band(mapMask, 1) ~= 0 then
 		buffer.writeu8(planes[1], address, band(written, 0xFF))
@@ -2065,15 +2069,14 @@ function Vga.direct(self: Vga, addr: number, length: number, write: boolean): (n
 	return packedOffset(self, addr, length), self.vbeFramebuffer
 end
 
-function Vga.noteWrite(self: Vga, offset: number, length: number, at: buffer)
-	if at ~= self.chain4 then
-		markPackedWrite(self, offset, length)
-		return
-	end
+-- Dirty marking for `length` bytes of the window that were written in one go.
+local function markPlaneRun(self: Vga, offset: number, length: number)
 	const pitch = self.dispPitch
+	const unit = self.dispUnit
+	const width = self.widthPx
 	const relative = offset - self.dispStart
 	if
-		self.dispUnit == 1
+		unit > 0
 		and self.dispSplit >= self.heightPx
 		and self.dispPan == 0
 		and self.dispBytes <= 0x10000
@@ -2084,17 +2087,27 @@ function Vga.noteWrite(self: Vga, offset: number, length: number, at: buffer)
 		const stop = math.min(relative + length, self.dispBytes)
 		while from < stop do
 			const y = from // pitch
-			const x = from - y * pitch
-			const run = math.min(pitch - x, stop - from)
-			if x < self.widthPx then
-				markRow(self, y, x, math.min(x + run, self.widthPx))
+			const column = from - y * pitch
+			const run = math.min(pitch - column, stop - from)
+			const x = column * unit
+			if x < width then
+				-- Up to the end of the last byte on the line, as markPlaneByte does.
+				markRow(self, y, x, math.min(x + run * unit, width + -width % unit))
 			end
 			from += run
 		end
 		return
 	end
-	for byte = offset, offset + length - 1 do
+	for byte = offset, offset + (if unit == 0 then 1 else length) - 1 do
 		markPlaneByte(self, byte)
+	end
+end
+
+function Vga.noteWrite(self: Vga, offset: number, length: number, at: buffer)
+	if at == self.chain4 then
+		markPlaneRun(self, offset, length)
+	else
+		markPackedWrite(self, offset, length)
 	end
 end
 
@@ -2105,6 +2118,136 @@ function Vga.noteRead(self: Vga, offset: number, length: number, at: buffer)
 			self.latches[plane] = buffer.readu8(at, last + plane)
 		end
 	end
+end
+
+-- String instructions on planar memory (mode 12h, mode X) for core/Fast.lua: see
+-- Aperture in core/Memory.lua.
+local function planarDecode(self: Vga, addr: number): (boolean, boolean)
+	const decode = if self.decode == 0 then refreshDecode(self) else self.decode
+	return addr < TEXT_BASE and (decode == DECODE_PLANAR or decode == DECODE_ODD_EVEN),
+		decode == DECODE_ODD_EVEN
+end
+
+function Vga.cardFill(self: Vga, addr: number, value: number, bytes: number, size: number): boolean
+	const planar, oddEven = planarDecode(self, addr)
+	if not planar then
+		return false
+	end
+	const offset = band(addr, 0xFFFF)
+	const low = band(value, 0xFF)
+	if
+		not oddEven
+		and (
+			size == 1
+			or (size == 2 and band(value, 0xFFFF) == low * 0x101)
+			or (size == 4 and value == low * 0x1010101)
+		)
+	then
+		const mapMask = band(self.seq[2], 0x0F)
+		if mapMask ~= 0 then
+			const written = pipeline(self, low)
+			for plane = 0, 3 do
+				if band(rshift(mapMask, plane), 1) ~= 0 then
+					const data = band(rshift(written, plane * 8), 0xFF)
+					buffer.fill(self.planes[plane + 1], offset, data, bytes)
+				end
+			end
+			markPlaneRun(self, offset, bytes)
+		end
+		return true
+	end
+	for index = 0, bytes - 1 do
+		planarWrite(self, offset + index, rshift(value, index % size * 8), oddEven)
+	end
+	return true
+end
+
+function Vga.cardWrite(self: Vga, addr: number, from: buffer, at: number, bytes: number): boolean
+	const planar, oddEven = planarDecode(self, addr)
+	if not planar then
+		return false
+	end
+	const offset = band(addr, 0xFFFF)
+	const gfx = self.gfx
+	if
+		not oddEven
+		and band(gfx[5], 0x03) == 0
+		and band(gfx[3], 0x1F) == 0
+		and band(gfx[1], 0x0F) == 0
+		and band(gfx[8], 0xFF) == 0xFF
+	then
+		-- The bytes reach the planes as they are.
+		const mapMask = band(self.seq[2], 0x0F)
+		if mapMask ~= 0 then
+			for plane = 0, 3 do
+				if band(rshift(mapMask, plane), 1) ~= 0 then
+					buffer.copy(self.planes[plane + 1], offset, from, at, bytes)
+				end
+			end
+			markPlaneRun(self, offset, bytes)
+		end
+		return true
+	end
+	for index = 0, bytes - 1 do
+		planarWrite(self, offset + index, buffer.readu8(from, at + index), oddEven)
+	end
+	return true
+end
+
+function Vga.cardRead(self: Vga, addr: number, to: buffer, at: number, bytes: number): boolean
+	const planar, oddEven = planarDecode(self, addr)
+	if not planar then
+		return false
+	end
+	const offset = band(addr, 0xFFFF)
+	if oddEven or band(self.gfx[5], 0x08) ~= 0 then
+		for index = 0, bytes - 1 do
+			buffer.writeu8(to, at + index, planarRead(self, offset + index, oddEven))
+		end
+		return true
+	end
+	buffer.copy(to, at, self.planes[band(self.gfx[4], 0x03) + 1], offset, bytes)
+	planarRead(self, offset + bytes - 1, false) -- the latches keep the last byte
+	return true
+end
+
+function Vga.cardMove(self: Vga, addr: number, from: number, bytes: number, size: number): boolean
+	const planar, oddEven = planarDecode(self, addr)
+	if not planar or from >= TEXT_BASE then
+		return false
+	end
+	const target = band(addr, 0xFFFF)
+	const source = band(from, 0xFFFF)
+	if
+		size == 1
+		and not oddEven
+		and band(self.gfx[5], 0x03) == 1
+		and (target <= source or target >= source + bytes)
+	then
+		-- Write mode 1 copies all four planes through the latches.
+		planarRead(self, source + bytes - 1, false)
+		const mapMask = band(self.seq[2], 0x0F)
+		if mapMask ~= 0 then
+			for plane = 0, 3 do
+				if band(rshift(mapMask, plane), 1) ~= 0 then
+					const at = self.planes[plane + 1]
+					buffer.copy(at, target, at, source, bytes)
+				end
+			end
+			markPlaneRun(self, target, bytes)
+		end
+		return true
+	end
+	for index = 0, bytes - size, size do
+		local value = 0
+		for byte = 0, size - 1 do
+			value += planarRead(self, source + index + byte, oddEven) * 2 ^ (byte * 8)
+		end
+		for byte = 0, size - 1 do
+			planarWrite(self, target + index + byte, rshift(value, byte * 8), oddEven)
+		end
+	end
+	return true
 end
 
 function Vga.read16(self: Vga, addr: number): number
@@ -2372,8 +2515,11 @@ function Vga.out8(self: Vga, port: number, value: number)
 		const index = self.gfxIndex
 		const bits = GFX_BITS[index]
 		if bits then
+			const before = self.gfx[index]
 			self.gfx[index] = band(byte, bits)
-			if index == 5 or index == 6 then
+			-- Drivers switch the read and write mode (GC5 bits 0, 1 and 3) all the
+			-- time; only the shift mode reshapes the picture.
+			if index == 6 or (index == 5 and band(bxor(before, byte), 0x60) ~= 0) then
 				self:syncLegacyMode()
 			end
 		end

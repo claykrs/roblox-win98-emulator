@@ -3,7 +3,7 @@
 [![CI](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/claykrs/roblox-win98-emulator/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Language](https://img.shields.io/badge/language-Luau-orange)
-![Tests](https://img.shields.io/badge/assertions-8000%2B-brightgreen)
+![Tests](https://img.shields.io/badge/assertions-10000%2B-brightgreen)
 ![Code style](https://img.shields.io/badge/style-StyLua-purple)
 
 **A full Pentium-class PC — CPU, chipset, disks, VGA, FPU — emulated in Luau, the
@@ -133,7 +133,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 **Headless (Lune)**
 
 ```sh
-lune run tools/check.lua                     # the CI gate: format, lint, types, 8000+ assertions
+lune run tools/check.lua                     # the CI gate: format, lint, types, 10,000+ assertions
 lune run tools/harness.lua                   # boot SeaBIOS headless and watch the screen
 lune run tools/win98_run.lua --steps 4000 --save tools/out/w98.snap --save-every 200
 lune run tools/win98_run.lua --load tools/out/w98.snap.<N>m   # resume from a checkpoint
@@ -185,7 +185,7 @@ floppy set for FreeDOS). The hard-disk image is created on first run.
 core/     Machine, Cpu (Pentium MMX), Fpu, Mmx, Memory, Vga, Ide, CueSheet, Pic, Pit, Cmos, Kbc,
           Dma, Fdc, Sb16, Opl3, Speaker, Ne2000, Isp, Uart, Lpt, Xms, Snapshot
 roblox/   Studio shell: EditableImage presenter, input bridge, UI
-tests/    31 suites, 8000+ assertions, run by CI on every push
+tests/    31 suites, 10,000+ assertions, run by CI on every push
 tools/    build, CI gate, Win98 run/debug workbench
 docs/     architecture, Windows 98 notes, engineering log, milestone reports
 ```

@@ -68,6 +68,9 @@ PCI/ACPI behavior.
   planar and 256-colour modes.
 - B0000-BFFFF is plain RAM. Text and CGA pictures are drawn from it, and changes
   are found by comparing it with what was last shown.
+- `core/Fast.lua` reads and writes linear video memory as plain memory (`direct`)
+  and hands whole string instructions on the planes to the card (`cardFill`,
+  `cardWrite`, `cardRead`, `cardMove`).
 - Host: `EditableImage` via `VgaSink` with dirty rectangles.
 - Native 640x480/800x600 window, integer scaling where possible.
 

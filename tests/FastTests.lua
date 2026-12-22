@@ -170,6 +170,9 @@ local function screen(m): string
 	for plane = 0, 3 do
 		rows[#rows + 1] = tostring(m.vga.latches[plane])
 	end
+	for plane = 1, 4 do
+		rows[#rows + 1] = buffer.tostring(m.vga.planes[plane])
+	end
 	return buffer.readstring(m.vga.vbeFramebuffer, 0, 0x40000)
 		.. buffer.tostring(m.vga.chain4)
 		.. table.concat(rows, " ")
@@ -323,8 +326,9 @@ end
 
 -- `mode` adds paging, with data pages that are absent, read-only, ring 0's,
 -- swapped with their neighbour, already accessed or video memory, and runs the
--- stream there.
-local function fuzz(protected, rounds, seedValue, float, mode)
+-- stream there. `card` ("bochs" or "cirrus") puts the A0000 window there, set up
+-- at random: planar with any write mode, mode X, odd/even or a Cirrus bank.
+local function fuzz(protected, rounds, seedValue, float, mode, card)
 	return function(expect)
 		local state = seedValue
 		local function draw(n)
@@ -337,15 +341,54 @@ local function fuzz(protected, rounds, seedValue, float, mode)
 			Cpu = Cpu,
 			Fpu = if float then Fpu else nil,
 			Vga = if mode then Vga else nil,
+			Cirrus = if card == "cirrus" then Cirrus else nil,
 		}
-		local fast, slow = build(false, deps), build(true, deps)
+		local fast, slow = build(false, deps, nil, card), build(true, deps, nil, card)
 		-- V86 code gets the mode 13h window, the rest the linear framebuffer.
-		local videoBase = if mode == "v86" then 0xA0000 else Vga.FRAMEBUFFER_BASE
+		local videoBase = if mode == "v86" or card then 0xA0000 else Vga.FRAMEBUFFER_BASE
 		for _, m in if mode then { fast, slow } else {} do
 			if mode == "v86" then
 				m.vga:setMode(0x13)
-			else
+			elseif not card then
 				m.vga:setVbeMode(640, 480, 8, true)
+			end
+		end
+		local function randomWindow()
+			local mode13 = draw(3) == 0
+			local ports = {
+				{ 0x3C4, 2, if draw(2) == 0 then 15 else draw(16) },
+				{ 0x3C4, 4, if draw(5) == 0 then 0x02 else 0x06 },
+				{ 0x3C4, 7, if card == "cirrus" and draw(2) == 0 then 1 else 0 },
+				{ 0x3D4, 0x0D, if draw(4) == 0 then draw(256) else 0 },
+				{ 0x3D4, 0x18, if draw(6) == 0 then draw(256) else 0xFF },
+				{ 0x3CE, 9, draw(8) },
+				{ 0x3CE, 10, draw(8) },
+				{ 0x3CE, 11, if draw(3) == 0 then draw(64) else draw(2) * 33 },
+				{
+					0x3CE,
+					5,
+					(if mode13 then 0x40 else 0) + (if draw(5) == 0 then 8 else 0) + draw(4),
+				},
+			}
+			for index = 0, 4 do
+				ports[#ports + 1] = { 0x3CE, index, if draw(2) == 0 then 0 else draw(32) }
+			end
+			ports[#ports + 1] = { 0x3CE, 8, if draw(2) == 0 then 0xFF else draw(256) }
+			local latches = {}
+			for plane = 0, 3 do
+				latches[plane] = draw(256)
+			end
+			for _, m in { fast, slow } do
+				m.vga:setMode(if mode13 then 0x13 else 0x12)
+				for _, port in ports do
+					if card == "cirrus" or port[1] ~= 0x3CE or port[2] <= 8 then
+						m.vga:out8(port[1], port[2])
+						m.vga:out8(port[1] + 1, port[3])
+					end
+				end
+				for plane = 0, 3 do
+					m.vga.latches[plane] = latches[plane]
+				end
 			end
 		end
 		local plain = if float then PLAIN_FPU else PLAIN
@@ -424,6 +467,9 @@ local function fuzz(protected, rounds, seedValue, float, mode)
 			reseed(fast)
 			reseed(slow)
 			local same, where = true, ""
+			if card then
+				randomWindow()
+			end
 			for _ = 1, 12 do
 				local steps = 1 + draw(40)
 				local okFast, errFast = pcall(fast.run, fast, steps)
@@ -626,6 +672,50 @@ local VIDEO_CODE = {
 	[0x79] = "8A 1D 01 30 04 00 66 8B 15 03 30 04 00 8B 2D 07 30 04 00",
 	[0x8C] = "A3 FE 3F 04 00 8B 3D FE 3F 04 00 88 1D 32 7F 04 00 F4",
 }
+
+-- A real-mode program on the A0000 window: `registers` are port, index and value.
+-- `slowMax` 2 is the first instruction and HLT.
+local function windowProgram(card, mode, registers, check)
+	return program({
+		video = card,
+		setup = function(m)
+			m.mem.a20 = true
+			m.vga:setMode(mode)
+			m.cpu.es = 0xA000
+			for n = 0, 0xFFF do
+				m.mem:write8(REAL_DS + n, n * 7 % 251)
+			end
+			for n = 0, 0x3FF do
+				for plane = 1, 4 do
+					buffer.writeu8(m.vga.planes[plane], n, (n * 5 + plane * 31) % 256)
+				end
+			end
+			for _, register in registers do
+				m.vga:out8(register[1], register[2])
+				m.vga:out8(register[1] + 1, register[3])
+			end
+			m.vga:consumeDirtyRects()
+		end,
+		code = {
+			[0x00] = "BE 00 00 BF 3D 11 B9 00 01 FC F3 66 A5", -- 400h bytes from RAM
+			[0x0D] = "B0 5A BF F0 7F B9 20 00 F3 AA", -- across the middle of the window
+			[0x17] = "B8 34 12 BF 00 20 B9 40 00 F3 AB", -- words of two different bytes
+			[0x22] = "1E 06 1F BE 50 00 BF 00 00 B9 00 02 F3 A4", -- scroll by bytes,
+			[0x30] = "BE 00 01 BF 00 30 B9 40 00 F3 A5", -- by words
+			[0x3B] = "BE 00 00 BF 03 00 B9 20 00 F3 A4", -- and onto its own tail
+			[0x46] = "1F 1E 1E 07 90 90 90 90", -- es = ds = RAM
+			[0x4E] = "B8 00 A0 8E D8 BE 10 00 BF 00 08 B9 40 00 F3 A5", -- 80h bytes to RAM
+			[0x5E] = "8E C0 1F 26 88 05 26 A2 01 20 26 A3 03 20 26 66 A3 07 20", -- single stores
+			[0x71] = "26 8A 1E 02 20 26 8B 16 05 20 26 66 8B 2E 09 20", -- and loads
+			[0x81] = "BA CE 03 B8 08 0F EF 26 86 1E 11 20 B0 04 EE 42 EC F4", -- registers
+		},
+		check = function(expect, fast, slow)
+			expect(screen(fast) == screen(slow), "video memory, latches and dirty rectangles")
+			check(expect, fast.vga)
+		end,
+		slowMax = 6, -- also the segment loads
+	})
+end
 
 -- One instruction faults on page 22h (read-only, also for ring 0) or 23h (absent).
 -- `flags` is what the handler finds in its frame, `cr2` the address.
@@ -931,6 +1021,9 @@ return {
 	{ name = "random paged ring 3 code", run = fuzz(true, 150, 5502, false, "ring 3") },
 	{ name = "random paged 16-bit ring 3 code", run = fuzz(true, 150, 5505, false, "win16") },
 	{ name = "random paged V86 code", run = fuzz(true, 150, 5503, false, "v86") },
+	{ name = "random V86 code, planar", run = fuzz(true, 120, 6101, false, "v86", "bochs") },
+	{ name = "random ring 3 code, planar", run = fuzz(true, 120, 6102, false, "ring 3", "bochs") },
+	{ name = "random 16-bit code, Cirrus", run = fuzz(true, 120, 6103, false, "win16", "cirrus") },
 	{ name = "random x87 and MMX, paged ring 3", run = fuzz(true, 150, 5504, true, "ring 3") },
 	-- Round 57 has a page fault whose own delivery faults on the stack.
 	{ name = "random x87 and MMX, paged V86", run = fuzz(true, 60, 5, true, "v86") },
@@ -1503,5 +1596,78 @@ return {
 			end,
 			slowMax = 2, -- the first instruction and HLT
 		}),
+	},
+	{
+		name = "cache: mode 12h, all planes",
+		run = windowProgram("bochs", 0x12, {
+			{ 0x3C4, 2, 15 },
+		}, function(expect, vga)
+			expect(buffer.readu8(vga.planes[3], 0x113F) == 14, "copied")
+		end),
+	},
+	{
+		name = "cache: mode 12h, write mode 1 copies the latches",
+		run = windowProgram("bochs", 0x12, {
+			{ 0x3C4, 2, 0x0D },
+			{ 0x3CE, 5, 1 },
+		}, function(expect, vga)
+			expect(buffer.readu8(vga.planes[1], 0x100) == 0xAF, "scrolled")
+		end),
+	},
+	{
+		name = "cache: mode 12h, set/reset, rotate, XOR and a bit mask",
+		run = windowProgram("bochs", 0x12, {
+			{ 0x3C4, 2, 15 },
+			{ 0x3CE, 0, 5 },
+			{ 0x3CE, 1, 3 },
+			{ 0x3CE, 3, 0x1A },
+			{ 0x3CE, 8, 0x3C },
+		}, function(expect, vga)
+			expect(vga:readGfx(8) == 0x0F, "bit mask written")
+		end),
+	},
+	{
+		name = "cache: mode 12h, colour compare and write mode 3",
+		run = windowProgram("bochs", 0x12, {
+			{ 0x3C4, 2, 15 },
+			{ 0x3CE, 0, 9 },
+			{ 0x3CE, 2, 6 },
+			{ 0x3CE, 7, 14 },
+			{ 0x3CE, 5, 0x0B },
+		}, function(expect, vga)
+			expect(vga:readGfx(5) == 0x0B, "modes")
+		end),
+	},
+	{
+		name = "cache: mode X, two planes",
+		run = windowProgram("bochs", 0x13, {
+			{ 0x3C4, 4, 6 },
+			{ 0x3C4, 2, 6 },
+			{ 0x3CE, 4, 2 },
+		}, function(expect, vga)
+			expect(buffer.readu8(vga.planes[2], 0x7FF0) == 0x5A, "filled")
+		end),
+	},
+	{
+		name = "cache: odd/even addressing",
+		run = windowProgram("bochs", 0x12, {
+			{ 0x3C4, 4, 2 },
+			{ 0x3C4, 2, 15 },
+			{ 0x3CE, 4, 2 },
+		}, function(expect, vga)
+			expect(vga:isOddEven(), "odd/even")
+		end),
+	},
+	{
+		name = "cache: Cirrus bank windows",
+		run = windowProgram("cirrus", 0x13, {
+			{ 0x3C4, 6, 0x12 },
+			{ 0x3C4, 7, 1 },
+			{ 0x3CE, 9, 3 },
+			{ 0x3CE, 10, 0x18 },
+			{ 0x3CE, 11, 1 },
+		}, function(expect, vga)
+			expect(buffer.readu8(vga.vbeFramebuffer, 0x3000 + 0x7FF0) == 0x5A, "filled")
+		end),
 	},
 }

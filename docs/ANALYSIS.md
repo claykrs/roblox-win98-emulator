@@ -11,7 +11,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 - The same core under Lune (headless) and in Roblox Studio (Edit and Play), with
   the disk streamed from 127.0.0.1.
 - Snapshots: the whole machine saved as a delta, so any boot stage can be replayed.
-- 8000+ assertions; formatter, linter and strict type check pass locally and in CI.
+- 10,000+ assertions; formatter, linter and strict type check pass locally and in CI.
 
 ## Speed
 
@@ -24,6 +24,9 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | 3D Pipes screen saver (OpenGL in software, `--bench 8000000 --bench-run 1`) | 1.7 M steps/s | 3.5 M/s |
 | `REP MOVSD` from RAM to a 640×480×16 screen (test program, Cirrus) | 3.2 frames/s | 1,900 frames/s |
 | `REP MOVSD` from RAM to mode 13h (test program) | 23 frames/s | 47,000 frames/s |
+| Mode 12h (16 colours): filling the screen with `REP STOSB` (test program) | 13 frames/s | 36,000 frames/s |
+| Mode 12h: single pixels with a bit-mask write each (test program) | 1.0 M steps/s | 4.9 M/s |
+| Mode X: `REP MOVSW` from RAM to one plane set (test program) | 55 frames/s | 80,000 frames/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
 | Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk; 2026-12-22: under 2 min on the Cirrus disk, at ~2.8 M/s after the ring-change work |

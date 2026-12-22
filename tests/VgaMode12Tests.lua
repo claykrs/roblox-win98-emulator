@@ -1250,4 +1250,113 @@ T("dirty_rows_stay_separate", function(expect)
 	expect(#vga:consumeDirtyRects() == 0, "unchanged display registers do not repaint")
 end)
 
+T("string_runs_match_single_bytes", function(expect)
+	-- cardFill, cardWrite, cardRead and cardMove against the same accesses one
+	-- element at a time, under random registers.
+	local state = 4711
+	local function draw(n)
+		state = state * 48271 % 2147483647
+		return state // 7 % n
+	end
+	const whole, single = fresh(), fresh()
+	const ram, copy = buffer.create(0x400), buffer.create(0x400)
+	for at = 0, 0x3FF do
+		buffer.writeu8(ram, at, draw(256))
+	end
+	local bulk = 0
+	for round = 1, 600 do
+		if round % 60 == 1 then
+			const mode = if draw(2) == 0 then 0x12 else 0x13
+			whole:setMode(mode)
+			single:setMode(mode)
+		end
+		const setup = {
+			{ writeSeq, 4, if draw(5) == 0 then 0x02 else 0x06 },
+			{ writeSeq, 2, if draw(2) == 0 then 0x0F else draw(16) },
+			{ writeGfx, 0, draw(16) },
+			{ writeGfx, 1, if draw(2) == 0 then 0 else draw(16) },
+			{ writeGfx, 2, draw(16) },
+			{ writeGfx, 3, if draw(2) == 0 then 0 else draw(32) },
+			{ writeGfx, 4, draw(4) },
+			{
+				writeGfx,
+				5,
+				bit32.band(whole:readGfx(5), 0x60) + draw(4) + (if draw(4) == 0 then 8 else 0),
+			},
+			{ writeGfx, 7, draw(16) },
+			{ writeGfx, 8, if draw(2) == 0 then 0xFF else draw(256) },
+			{ writeCrtc, 0x0D, if draw(3) == 0 then draw(256) else 0 },
+			{ writeCrtc, 0x18, if draw(4) == 0 then draw(256) else 0xFF },
+			{ writeAttr, 0x13, if draw(4) == 0 then draw(8) else 0 },
+		}
+		for _, vga in { whole, single } do
+			for _, entry in setup do
+				entry[1](vga, entry[2], entry[3])
+			end
+			if round % 7 ~= 0 then
+				vga:consumeDirtyRects() -- else the register writes keep it all dirty
+			end
+		end
+		const size = 2 ^ draw(3)
+		const bytes = size * (2 + draw(0x3E0 // size - 1))
+		const target = 0xA0000 + (if draw(4) == 0 then 0x10000 - bytes else draw(0x9000))
+		const from = if draw(2) == 0
+			then math.max(0xA0000, math.min(target + draw(200) - 100, 0xB0000 - bytes))
+			else 0xA0000 + draw(0x9000)
+		const kind = draw(4)
+		if kind == 0 then
+			const value = if draw(2) == 0 then draw(256) * 0x01010101 else draw(65536) * 65537 + 77
+			bulk += if whole:cardFill(target, value, bytes, size) then 1 else 0
+			for at = 0, bytes - 1 do
+				single:write8(target + at, bit32.extract(value, at % size * 8, 8))
+			end
+		elseif kind == 1 then
+			bulk += if whole:cardWrite(target, ram, 0, bytes) then 1 else 0
+			for at = 0, bytes - 1 do
+				single:write8(target + at, buffer.readu8(ram, at))
+			end
+		elseif kind == 2 then
+			bulk += if whole:cardRead(target, copy, 0, bytes) then 1 else 0
+			local same = true
+			for at = 0, bytes - 1 do
+				same = single:read8(target + at) == buffer.readu8(copy, at) and same
+			end
+			expect(same, "read back, round " .. round)
+		else
+			bulk += if whole:cardMove(target, from, bytes, size) then 1 else 0
+			for at = 0, bytes - size, size do
+				const value = {}
+				for byte = 0, size - 1 do
+					value[byte] = single:read8(from + at + byte)
+				end
+				for byte = 0, size - 1 do
+					single:write8(target + at + byte, value[byte])
+				end
+			end
+		end
+		local same = true
+		for plane = 0, 3 do
+			same = same
+				and whole.latches[plane] == single.latches[plane]
+				and buffer.tostring(whole.planes[plane + 1])
+					== buffer.tostring(single.planes[plane + 1])
+		end
+		expect(same, ("planes and latches, round %d kind %d"):format(round, kind))
+		const a, b = whole:consumeDirtyRects(), single:consumeDirtyRects()
+		same = #a == #b
+		for index, rect in a do
+			const other = b[index]
+			same = same
+				and rect.x == other.x
+				and rect.y == other.y
+				and rect.width == other.width
+				and rect.height == other.height
+		end
+		expect(same, ("dirty rectangles, round %d kind %d"):format(round, kind))
+	end
+	expect(bulk == 600, "every run done by the card, " .. bulk)
+	whole:setMode(0x13)
+	expect(not whole:cardFill(0xA0000, 0, 16, 1), "chain-4 memory is not planar")
+end)
+
 return TESTS

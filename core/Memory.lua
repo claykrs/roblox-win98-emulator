@@ -56,6 +56,13 @@ export type Aperture = {
 	direct: (self: any, addr: number, length: number, write: boolean) -> (number, buffer),
 	noteWrite: (self: any, offset: number, length: number, at: buffer) -> (),
 	noteRead: (self: any, offset: number, length: number, at: buffer) -> (),
+	-- Whole string instructions on memory `direct` refuses, with elements of `size`
+	-- bytes: a fill, a copy from RAM, to RAM and inside the card. False when the
+	-- card cannot, and then nothing was done.
+	cardFill: (self: any, addr: number, value: number, bytes: number, size: number) -> boolean,
+	cardWrite: (self: any, addr: number, from: buffer, at: number, bytes: number) -> boolean,
+	cardRead: (self: any, addr: number, to: buffer, at: number, bytes: number) -> boolean,
+	cardMove: (self: any, addr: number, from: number, bytes: number, size: number) -> boolean,
 }
 
 export type Memory = typeof(setmetatable(
