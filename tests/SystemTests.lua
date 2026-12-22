@@ -693,6 +693,78 @@ T("task_switch_far_jmp", function(expect)
 	expect(m.mem:read8(0x3028 + 5) == 0x89, "A unbusies on a JMP switch")
 end)
 
+-- CWSDPMI starts its client with a far JMP to a TSS whose segments are in the
+-- LDT that the TSS names.
+T("task_switch_loads_ldt", function(expect)
+	const m = freshMachine()
+	const cpu = taskSwitchSetup(m)
+	writeDescriptor(m, 0x3030, 0x7800, 0x1F, 0x82, 0) -- 30: an LDT
+	writeDescriptor(m, 0x7808, 0x9000, 0xFFFF, 0x92, 0x40) -- 0C: data
+	writeDescriptor(m, 0x7810, 0, 0xFFFFF, 0x9A, 0xC0) -- 14: code
+	m.mem:write16(0x5000 + 0x60, 0x30)
+	m.mem:write32(0x5000 + 0x4C, 0x14)
+	m.mem:write32(0x5000 + 0x54, 0x0C)
+	putCode(m, 0x1005, { 0xEA, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0xF4 })
+	putCode(m, 0x2000, { 0xC6, 0x05, 0x10, 0, 0, 0, 0x5A, 0xF4 }) -- MOV byte [10h],5Ah; HLT
+	m:run(40)
+	expect(cpu.ldtr == 0x30, string.format("LDTR=%04X", cpu.ldtr))
+	expect(cpu.cs == 0x14, string.format("CS=%04X", cpu.cs))
+	expect(m.mem:read8(0x9010) == 0x5A, "DS from the new LDT")
+	expect(band(cpu.cr0, 8) ~= 0, "a task switch sets CR0.TS")
+end)
+
+T("task_switch_bad_ldt", function(expect)
+	const m = freshMachine()
+	const cpu = taskSwitchSetup(m)
+	m.mem:write16(0x5000 + 0x60, 0x10) -- a data segment
+	writeDescriptor(m, 0x6000 + 10 * 8, 8, 0x1800, 0x8E, 0) -- #TS handler
+	putCode(m, 0x1800, { 0x59, 0xF4 }) -- POP ECX; HLT
+	putCode(m, 0x1005, { 0xEA, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0xF4 })
+	m:run(40)
+	expect(cpu:rr32(1) == 0x10, string.format("#TS error code %X", cpu:rr32(1)))
+	expect(cpu.tr == 0x20, "the fault belongs to the new task")
+	expect(m.mem:read32(0x6FF4) == 0x2000, string.format("EIP=%X", m.mem:read32(0x6FF4)))
+end)
+
+T("task_switch_to_v86", function(expect)
+	const m = freshMachine()
+	const cpu = taskSwitchSetup(m)
+	m.mem:write32(0x5000 + 0x20, 0x10)
+	m.mem:write32(0x5000 + 0x24, 0x23002) -- VM, IOPL 3
+	m.mem:write32(0x5000 + 0x38, 0x100)
+	m.mem:write32(0x5000 + 0x4C, 0x200)
+	m.mem:write32(0x5000 + 0x50, 0x700)
+	m.mem:write32(0x5000 + 0x54, 0x900)
+	putCode(m, 0x1005, { 0xEA, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0xF4 })
+	putCode(m, 0x2010, { 0xC6, 0x06, 0x10, 0x00, 0x5A, 0xEB, 0xFE }) -- MOV byte [10h],5Ah; JMP $
+	m:run(40)
+	expect(cpu:isV86(), "VM taken from the TSS")
+	expect(m.mem:read8(0x9010) == 0x5A, "DS is a paragraph")
+end)
+
+T("task_gate_exception", function(expect)
+	const m = freshMachine()
+	const cpu = taskSwitchSetup(m)
+	-- #GP through a task gate: the error code goes on the new stack, and the
+	-- old task restarts at the instruction that faulted.
+	writeDescriptor(m, 0x6000 + 13 * 8, 0, 0x20, 0x85, 0)
+	m.mem:write16(0x6000 + 13 * 8 + 2, 0x20)
+	putCode(m, 0x1005, { 0xB8, 0x50, 0, 0, 0, 0x8E, 0xD8, 0xF4 }) -- MOV EAX,50h; MOV DS,AX; HLT
+	putCode(m, 0x2000, { 0x5B, 0xCF }) -- POP EBX; IRET
+	m.mem:write32(0x5000 + 0x24, 2)
+	local steps = 0
+	while cpu.tr ~= 0x20 and steps < 40 do
+		steps += m:run(1)
+	end
+	expect(cpu.tr == 0x20, "switched to the handler's task")
+	expect(m.mem:read32(0x4000 + 0x20) == 0x100A, "EIP of the MOV DS")
+	m:run(1)
+	expect(cpu:rr32(3) == 0x50, string.format("error code %X", cpu:rr32(3)))
+	m:run(1)
+	expect(cpu.tr == 0x28 and cpu.ip == 0x100A, string.format("back at %X", cpu.ip))
+	expect(band(m.mem:read32(0x5000 + 0x24), NT_FLAG) == 0, "IRET saves NT clear")
+end)
+
 T("ppi_timer2_output_drives_bit5", function(expect)
 	const m = freshMachine()
 	const pit = m.pit

@@ -1665,31 +1665,36 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 		return
 	end
 	const t = desc.base
+	const oldIp = band(if kind == "int" then self.faultIP or self.ip else self.ip, C_ipMask(self))
+	const oldCs = if kind == "int" then self.faultCS or self.cs else self.cs
+	const oldFlags = if kind == "iret" then band(self.flags, bnot(NT)) else self.flags
+	self.faultIP = nil
+	self.faultCS = nil
 
 	-- Save the current task. The old task's busy bit survives a nested switch
 	-- (it is suspended and still linked) and clears for JMP/IRET exits.
 	const oldTss = self.trBase
 	if self.tr32 then
 		C_write32(self, oldTss + 0x1C, self.cr3, true)
-		C_write32(self, oldTss + 0x20, band(self.ip, C_ipMask(self)), true)
-		C_write32(self, oldTss + 0x24, self.flags, true)
+		C_write32(self, oldTss + 0x20, oldIp, true)
+		C_write32(self, oldTss + 0x24, oldFlags, true)
 		for i = 0, 7 do
 			C_write32(self, oldTss + 0x28 + i * 4, C_rr32(self, i), true)
 		end
 		C_write32(self, oldTss + 0x48, self.es, true)
-		C_write32(self, oldTss + 0x4C, self.cs, true)
+		C_write32(self, oldTss + 0x4C, oldCs, true)
 		C_write32(self, oldTss + 0x50, self.ss, true)
 		C_write32(self, oldTss + 0x54, self.ds, true)
 		C_write32(self, oldTss + 0x58, self.fs, true)
 		C_write32(self, oldTss + 0x5C, self.gs, true)
 	else
-		C_write16(self, oldTss + 0x1A, band(self.ip, 0xFFFF), true)
-		C_write16(self, oldTss + 0x1C, band(self.flags, 0xFFFF), true)
+		C_write16(self, oldTss + 0x1A, band(oldIp, 0xFFFF), true)
+		C_write16(self, oldTss + 0x1C, band(oldFlags, 0xFFFF), true)
 		for i = 0, 7 do
 			C_write16(self, oldTss + 0x1E + i * 2, C_rr(self, i), true)
 		end
 		C_write16(self, oldTss + 0x2E, self.es, true)
-		C_write16(self, oldTss + 0x30, self.cs, true)
+		C_write16(self, oldTss + 0x30, oldCs, true)
 		C_write16(self, oldTss + 0x32, self.ss, true)
 		C_write16(self, oldTss + 0x34, self.ds, true)
 	end
@@ -1707,6 +1712,7 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 	local newFlags: number
 	local newCr3: number? = nil
 	local segs: { number }
+	const newLdt = C_read16(self, t + (if newIs32 then 0x60 else 0x2A), true)
 	if newIs32 then
 		newCr3 = band(C_read32(self, t + 0x1C, true), 0xFFFFF000)
 		newIp = C_read32(self, t + 0x20, true)
@@ -1754,27 +1760,48 @@ function Cpu.taskSwitch(self: Cpu, newSelector: number, kind: string)
 	self.trBase = t
 	self.trLimit = desc.limit
 	self.tr32 = newIs32
-	if newCr3 and self.cr3 ~= newCr3 then
+	if newCr3 and self.cr3 ~= newCr3 and band(self.cr0, CR0_PG) ~= 0 then
 		self.cr3 = newCr3
 		self.cr[3] = newCr3
 		self:flushTlb()
 	end
 
-	-- Segment loads: data segments first, then SS so the stored SP applies
-	-- with the new stack width, then CS last so ipMask follows the new D bit.
+	self.cr0 = bor(self.cr0, CR0_TS)
+	self.cr[0] = self.cr0
+
+	-- From here on a fault belongs to the new task: it saves the new CS:EIP. The
+	-- flags come first, for their VM bit decides what a selector means, and the
+	-- LDT before the segments, which may be in it.
+	self.flags = bor(band(newFlags, self.flagMask), self.fixedFlags)
+	self.ip = newIp
+	self.opIP = newIp
+	self.opCS = band(segs[2], 0xFFFF)
+	self.opSP = C_rr32(self, 4)
+	self.opFlags = self.flags
+	self.ldtr = newLdt
+	self.ldtrBase = 0
+	self.ldtrLimit = 0
+	if band(newLdt, 0xFFFC) ~= 0 then
+		const ldt = if band(newLdt, 4) == 0 then readDescriptor(self, newLdt) else nil
+		if not ldt or band(ldt.access, 0x9F) ~= 0x82 then
+			guestFault(
+				self,
+				10,
+				band(newLdt, 0xFFFC),
+				("#TS: %04X in the TSS is not an LDT"):format(newLdt)
+			)
+			return
+		end
+		self.ldtrBase = ldt.base
+		self.ldtrLimit = ldt.limit
+	end
+	C_loadSeg(self, "cs", segs[2])
+	self.ip = band(newIp, C_ipMask(self))
+	C_loadSeg(self, "ss", segs[3])
 	C_loadSeg(self, "es", segs[1])
 	C_loadSeg(self, "ds", segs[4])
 	C_loadSeg(self, "fs", segs[5])
 	C_loadSeg(self, "gs", segs[6])
-	C_loadSeg(self, "ss", segs[3])
-	if newIs32 then
-		C_setSP(self, C_read32(self, t + 0x38, true))
-	else
-		C_setSP(self, C_read16(self, t + 0x26, true))
-	end
-	C_loadSeg(self, "cs", segs[2])
-	self.flags = bor(band(newFlags, self.flagMask), self.fixedFlags)
-	self.ip = band(newIp, C_ipMask(self))
 end
 
 -- Protected-mode interrupt/trap gate delivery. INT n and exceptions use the
@@ -1834,7 +1861,14 @@ function Cpu.pmInterrupt(self: Cpu, n: number, errorCode: number?, software: boo
 	end
 	if gateType == 0x05 then
 		-- Task gate: a nested task switch to the gate's TSS selector.
+		if software then
+			self.faultIP = nil
+			self.faultCS = nil
+		end
 		self:taskSwitch(targetSelector, "int")
+		if errorCode ~= nil then
+			C_pushValue(self, errorCode, if self.tr32 then 4 else 2)
+		end
 		return
 	end
 	const gate32 = gateType == 0x0E or gateType == 0x0F
