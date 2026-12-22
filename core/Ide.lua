@@ -2041,6 +2041,46 @@ function Ide.in16(self: Ide, port: number): number
 	return bor(self:in8(port), lshift(self:in8(port + 1), 8))
 end
 
+-- `bytes` at the data port at once, straight between the current block and
+-- `ram` at `at`, as that many words or dwords (`size`) would move. Returns the
+-- bytes moved: at most up to the end of the block or, on a write, the sector.
+function Ide.block(
+	self: Ide,
+	input: boolean,
+	ram: buffer,
+	at: number,
+	bytes: number,
+	size: number
+): number
+	const transfer = self.transfer
+	if not transfer or transfer.write == input then
+		return 0
+	end
+	const pos = transfer.pos
+	const stop = if input
+		then transfer.blockEnd or transfer.length
+		else math.min((pos // 512 + 1) * 512, transfer.length)
+	const count = math.min(bytes, stop - pos) // size * size
+	if count <= 0 then
+		return 0
+	end
+	transfer.pos = pos + count
+	if input then
+		buffer.copy(ram, at, transfer.buffer, pos, count)
+		if transfer.pos >= stop then
+			endBlock(self, transfer)
+		end
+	else
+		buffer.copy(transfer.buffer, pos, ram, at, count)
+		if transfer.pos >= transfer.length then
+			completeWrite(self, transfer)
+		elseif transfer.pos >= stop then
+			self.irqPending = true
+		end
+	end
+	return count
+end
+
 function Ide.out16(self: Ide, port: number, value: number)
 	if port == self.base then
 		if self.transfer and self.transfer.write then

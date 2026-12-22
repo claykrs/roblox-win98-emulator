@@ -55,7 +55,7 @@ const EA16 = {
 }
 
 type Op = () -> ()
-type Page = { map: buffer, ops: { [number]: Op }, count: number }
+type Page = { map: buffer, ops: { [number]: Op }, count: number, base: number }
 type SegLoad = {
 	addr: number, -- of the descriptor
 	raw0: number,
@@ -98,6 +98,10 @@ function Fast.new(
 	-- too, but codeHook has to see the store.
 	const ctU, ctS = buffer.create(8192), buffer.create(8192)
 	local CT = ctS
+	-- Code TLBs: the linear page of each entry, 1024 for 16-bit code and 1024
+	-- for 32-bit code, and next to them its decoded page.
+	const xtU, xtS = buffer.create(8192), buffer.create(8192)
+	const codeU: { [number]: Page }, codeS: { [number]: Page } = {}, {}
 
 	-- Lazy flags. lk: 0 none (cpu.flags is current), 1 ADD/ADC, 2 SUB/CMP,
 	-- 3 logic, 4 INC, 5 DEC, 6 SBB. lraw is the unmasked result, lm the mask.
@@ -113,7 +117,7 @@ function Fast.new(
 	-- ip + delta of their page and at physical address ip + physDelta.
 	local map = buffer.create(8192)
 	local ops: { [number]: Op } = {}
-	local page: Page = { map = map, ops = ops, count = 0 }
+	local page: Page = { map = map, ops = ops, count = 0, base = 0 }
 	local lo, hi, delta, physDelta = 1, 0, 0, 0
 	local ipMask = 0xFFFF
 	local csLimit = M32
@@ -270,6 +274,8 @@ function Fast.new(
 		buffer.fill(wtS, 0, 0xFF)
 		buffer.fill(ctU, 0, 0xFF)
 		buffer.fill(ctS, 0, 0xFF)
+		buffer.fill(xtU, 0, 0xFF)
+		buffer.fill(xtS, 0, 0xFF)
 	end
 	flushData()
 
@@ -303,8 +309,15 @@ function Fast.new(
 			if band(entry, 0x800000) ~= 0 then
 				return -- 4 MiB pages stay on the slow path
 			end
-			if write and (band(entry, 1) == 0 or band(entry, 0x200000) == 0) then
-				return -- clean or read-only
+			if write and band(entry, 1) == 0 then
+				return -- clean
+			end
+			if
+				write
+				and band(entry, 0x200000) == 0
+				and (WT == wtU or band(cpu.cr0, 0x10000) ~= 0)
+			then
+				return -- read-only, which ring 0 may ignore while CR0.WP is clear
 			end
 			phys = lshift(band(entry, 0x1FFFFE), 11)
 		elseif not mem.a20 then
@@ -389,7 +402,9 @@ function Fast.new(
 				else
 					w8(MEM, phys, v)
 				end
-				dropCode(phys, size)
+				if r8(marks, rshift(phys, 4)) + r8(marks, rshift(phys + size - 1, 4)) ~= 0 then
+					dropCode(phys, size)
+				end
 				return
 			end
 		end
@@ -590,10 +605,16 @@ function Fast.new(
 		if cpu.segGen ~= seenSeg then
 			loadSegs()
 		end
+		-- One assignment each: `RT, WT, CT = a, b, c` now and then stores a stray
+		-- number in Lune 0.11.1 when the garbage collector is marking.
 		if band(cr0, 1) ~= 0 and (band(cpu.cs, 3) == 3 or band(cpu.flags, 0x20000) ~= 0) then
-			RT, WT, CT = rtU, wtU, ctU
+			RT = rtU
+			WT = wtU
+			CT = ctU
 		else
-			RT, WT, CT = rtS, wtS, ctS
+			RT = rtS
+			WT = wtS
+			CT = ctS
 		end
 	end
 
@@ -631,6 +652,41 @@ function Fast.new(
 		return true
 	end
 
+	-- seat() for a page whose translation is still in the code TLB. Nothing can
+	-- fault, so the CPU object need not be current.
+	local function seatCached(): boolean
+		const pe = band(cpu.cr0, 1) ~= 0
+		const mask = if pe and band(cpu.segFlags.cs, 0x40) ~= 0 then M32 else 0xFFFF
+		const limit = if pe then math.min(cpu.segLimit.cs, mask) else mask
+		if ip > limit or cpu.segSel.cs ~= cpu.cs or mem.protectStart ~= nil then
+			return false
+		end
+		const lin = band(rf64(S, SEG_CS) + ip, M32)
+		const wide = mask == M32
+		const slot = band(rshift(lin, 12), 0x3FF) + (if wide then 0x400 else 0)
+		if r32(if RT == rtU then xtU else xtS, slot * 4) ~= rshift(lin, 12) then
+			return false
+		end
+		const p = (if RT == rtU then codeU else codeS)[slot]
+		const off = band(lin, 0xFFF)
+		local last = ip + 0xFFF - off
+		if last >= limit and (last > limit or limit == mask) then
+			last = math.min(last, limit) - 15 -- as in seat()
+			if ip > last then
+				return false
+			end
+		end
+		physDelta = p.base + off - ip
+		ipMask = mask
+		D32 = wide
+		page = p
+		map = p.map
+		ops = p.ops
+		delta = off - ip
+		lo, hi = math.max(ip - off, 0), last
+		return true
+	end
+
 	-- Point the code window at the page holding `ip`. May raise the code fetch's
 	-- page fault.
 	local function seat(): boolean
@@ -652,7 +708,7 @@ function Fast.new(
 		const key = frame * 2 + (if D32 then 1 else 0)
 		local p = pages[key]
 		if not p then
-			p = { map = buffer.create(8192), ops = {}, count = 0 }
+			p = { map = buffer.create(8192), ops = {}, count = 0, base = frame * 4096 }
 			pages[key] = p
 			if not frames[frame] then
 				frames[frame] = true
@@ -666,6 +722,15 @@ function Fast.new(
 		ops = p.ops
 		delta = physDelta - frame * 4096
 		lo, hi = cpu.fwLo, cpu.fwHi
+		const linPage = rshift(rf64(S, SEG_CS) + ip, 12)
+		const slot = band(linPage, 0x3FF) + (if D32 then 0x400 else 0)
+		if RT == rtU then
+			w32(xtU, slot * 4, linPage)
+			codeU[slot] = p
+		else
+			w32(xtS, slot * 4, linPage)
+			codeS[slot] = p
+		end
 		if hi + delta < 0xFFF or hi == ipMask then
 			-- The segment ends in this page. Entries are shared by every segment
 			-- that maps it, so leave the instructions that may cross this one's
@@ -3363,6 +3428,85 @@ function Fast.new(
 		B[op + 1] = stringOp
 	end
 
+	-- REP INSW/INSD and OUTSW/OUTSD on a disk's data port move whole runs of a
+	-- sector at once. What cannot go that way is left to the interpreter, which
+	-- carries on from the registers.
+	local function diskString(start: number, op: number): Op?
+		if rep == 0 then
+			return nil
+		end
+		const input = op == 0x6D
+		const size = if O32 then 4 else 2
+		const sg = if input then 0 elseif segOverride >= 0 then segOverride else SEG_DS
+		const name = SEG_NAMES[sg / 24 + 1]
+		const wide = A32
+		const top = if wide then M32 else 0xFFFF
+		const index = if input then 28 else 24
+		const len = dp - start
+		return function()
+			const block = cpu.io.block :: ((number, boolean, number, number, number) -> number)?
+			const port = r16(R, 8)
+			local left = if wide then r32(R, 4) else r16(R, 4)
+			if not block or left == 0 or band(cpu.flags, 0x400) ~= 0 then
+				slow()
+				return
+			end
+			settle()
+			if not cpu:ioAllowed(port, size) then
+				slow() -- #GP
+				return
+			end
+			local seen = false
+			while left > 0 do
+				const at = if wide then r32(R, index) else r16(R, index)
+				const plain = if input then WT else RT
+				local room, phys = span(plain, sg, at, top)
+				const code = input and room == 0
+				if code then
+					room, phys = span(CT, sg, at, top)
+				end
+				if room == 0 and not seen then
+					-- First touch: translate before the port is read, so a page
+					-- fault loses no data.
+					seen = true
+					const lin = cpu:linear(name, at, size)
+					cpu:translatePage(band(lin, M32), input, RT == rtU, false)
+					if cpu.segGen ~= seenSeg then
+						loadSegs()
+					end
+					checkTlb()
+					remember(lin, input)
+					continue
+				end
+				const moved = if room < size
+					then 0
+					else block(port, input, phys, math.min(room // size, left) * size, size)
+				if moved == 0 then
+					break
+				end
+				if code then
+					dropCode(phys, moved)
+				end
+				seen = false
+				left -= moved // size
+				if wide then
+					w32(R, index, band(at + moved, M32))
+					w32(R, 4, left)
+				else
+					w16(R, index, band(at + moved, 0xFFFF))
+					w16(R, 4, left)
+				end
+			end
+			if left > 0 then
+				slow()
+				return
+			end
+			enter(ip + len)
+			leave()
+		end
+	end
+	B[0x6D], B[0x6F] = diskString, diskString
+
 	-- Decode the instruction at `ip`; nil leaves it to the interpreter.
 	local function decode(): Op?
 		const start = ip + physDelta
@@ -3417,7 +3561,7 @@ function Fast.new(
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
 	function miss()
 		if ip < lo or ip > hi then
-			if not seatReal() then
+			if not seatReal() and not seatCached() then
 				settle()
 				if not seat() then
 					slow()

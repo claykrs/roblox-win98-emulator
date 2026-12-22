@@ -859,6 +859,17 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			return bor(io.in8(port), lshift(io.in8(band(port + 1, 0xFFFF)), 8))
 		end,
+		-- REP INS/OUTS on a disk's data port; 0 when the port is another one.
+		block = function(
+			port: number,
+			input: boolean,
+			at: number,
+			bytes: number,
+			size: number
+		): number
+			const ide = if port == 0x1F0 then self.ide elseif port == 0x170 then self.ide2 else nil
+			return if ide then ide:block(input, self.mem.buf, at, bytes, size) else 0
+		end,
 		in32 = function(port: number): number
 			if port == PCI_ADDRESS then
 				return self.pciAddress

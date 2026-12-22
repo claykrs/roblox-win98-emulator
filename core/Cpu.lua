@@ -3874,6 +3874,8 @@ local function ioAllowed(cpu: any, port: number, width: number): boolean
 	return true
 end
 
+Cpu.ioAllowed = ioAllowed
+
 local function ioIn(cpu: any, port: number, width: number): number
 	if not ioAllowed(cpu, port, width) then
 		-- #GP(0) before any transfer; unwind so the instruction (and a REP
@@ -4590,6 +4592,12 @@ local function ioString(cpu: any, wide: boolean, input: boolean)
 		const si = if cpu.address32 then C_rr32(cpu, 6) else C_rr(cpu, 6)
 		if input then
 			const dst = C_linear(cpu, "es", di, size)
+			-- Translate first: a page fault after the read would lose its data.
+			C_translatePage(cpu, dst, true, isUser(cpu), false)
+			const last = band(dst + size - 1, 0xFFFFF000)
+			if last ~= band(dst, 0xFFFFF000) then
+				C_translatePage(cpu, last, true, isUser(cpu), false)
+			end
 			if size == 4 then
 				C_write32(cpu, dst, ioIn(cpu, port, 4))
 			elseif size == 2 then

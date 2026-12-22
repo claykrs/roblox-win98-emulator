@@ -9,6 +9,7 @@ local Memory = require("../core/Memory")
 local Cpu = require("../core/Cpu")
 local Machine = require("../core/Machine")
 local Pic = require("../core/Pic")
+local Ide = require("../core/Ide")
 
 local CODE, SIZE = 0x10000, 0x400
 local RAM = 0x200000
@@ -63,10 +64,11 @@ add(ESCAPED, 0xB2)
 add(ESCAPED, 0xB6, 0xB7)
 add(ESCAPED, 0xBA, 0xBF)
 
-local function build(slow, deps)
+local function build(slow, deps, hdd)
 	local m = Machine.new(deps or { Memory = Memory, Cpu = Cpu }, {
 		memorySize = RAM,
 		cpu = { cpuLevel = "486" },
+		hdd = hdd,
 	})
 	if slow then
 		local step = m.cpu.executeStep
@@ -256,7 +258,12 @@ local function hex(text)
 end
 local function program(spec)
 	return function(expect)
-		local deps = { Memory = Memory, Cpu = Cpu, Pic = if spec.irq then Pic else nil }
+		local deps = {
+			Memory = Memory,
+			Cpu = Cpu,
+			Pic = if spec.irq then Pic else nil,
+			Ide = if spec.disk then Ide else nil,
+		}
 		local code = buffer.create(SIZE)
 		buffer.fill(code, 0, 0xF4)
 		for at, text in spec.code do
@@ -269,7 +276,7 @@ local function program(spec)
 		for chunk = 1, 7 do
 			local machines = {}
 			for i, slow in { false, true } do
-				local m = build(slow, deps)
+				local m = build(slow, deps, if spec.disk then spec.disk() else nil)
 				seed(m, code, regs, spec.protected, spec.flags or 2)
 				if spec.setup then
 					spec.setup(m)
@@ -298,7 +305,7 @@ local function program(spec)
 			expect(same, ("chunk %d: %s"):format(chunk, where))
 			expect(fast.cpu.halted, ("chunk %d: did not reach HLT"):format(chunk))
 			if spec.check then
-				spec.check(expect, fast)
+				spec.check(expect, fast, slow)
 			end
 			local ran = fast.cpu.fastStats().slow
 			expect(
@@ -324,6 +331,57 @@ local function pendingTimer(m)
 	m.pic.master.imr = 0
 	m.pic:raise(0)
 	vector(m, 8, 0x80)
+end
+
+-- A disk whose bytes tell their sector and place, and a READ SECTORS from sector 1.
+local function disk()
+	local image = buffer.create(2048 * 512)
+	for i = 0, 32 * 512 - 1 do
+		buffer.writeu8(image, i, (i * 7 + i // 512 * 31) % 256)
+	end
+	return image
+end
+local function readSectors(m, count)
+	for i, value in { count, 1, 0, 0, 0xE0, 0x20 } do
+		m.ide:out8(0x1F1 + i, value)
+	end
+end
+-- Reads sectors 1 and 2 to ES:DI, then writes sector 3 from 2 bytes further on (`skip`).
+local function sectorCopy(di, skip, slowMax)
+	return program({
+		disk = disk,
+		setup = function(m)
+			readSectors(m, 2)
+		end,
+		code = {
+			[0x00] = "BA F0 01 B9 00 02 BF" .. ("%02X%02X"):format(di % 256, di // 256),
+			[0x09] = "F3 6D", -- rep insw
+			[0x0B] = "BA F2 01 B0 01 EE B0 03 42 EE 30 C0 42 EE 42 EE", -- one sector, LBA 3
+			[0x1B] = "42 B0 E0 EE 42 B0 30 EE", -- WRITE SECTORS
+			[0x23] = "BA F0 01 B9 80 00 BE" .. ("%02X%02X"):format((di + skip) % 256, di // 256),
+			[0x2C] = "1E 06 1F 66 F3 6F F4", -- ds = es; rep outsd
+		},
+		check = function(expect, m)
+			local image = m.ide.master.image
+			local ram = buffer.readstring(m.mem.buf, 0x50000 + di, 1024)
+			expect(ram == buffer.readstring(image, 512, 1024), "two sectors read")
+			expect(
+				buffer.readstring(image, 3 * 512, 512) == string.sub(ram, skip + 1, skip + 512),
+				"one sector written"
+			)
+		end,
+		slowMax = slowMax,
+	})
+end
+-- Identity paging for the first 2 MiB, tables at 60000h and 61000h.
+local function paged(m, pages)
+	m.mem:write32(0x60000, 0x61007)
+	for n = 0, 511 do
+		m.mem:write32(0x61000 + n * 4, pages[n] or n * 0x1000 + 7)
+	end
+	m.mem.a20 = true
+	m.cpu.cr3 = 0x60000
+	m.cpu.cr0 = 0x80000011
 end
 
 return {
@@ -583,5 +641,58 @@ return {
 			m:run(3 * 100)
 			expect(m.mem:read16(0xC8000) == 200, "unlocked again")
 		end,
+	},
+	{ name = "disk: REP INSW and OUTSD move whole runs", run = sectorCopy(0xE00, 0, 1) },
+	{ name = "disk: REP INSW and OUTSD across a page mid-word", run = sectorCopy(0xE01, 2, 3) },
+	{
+		-- 20000h is read-only, which ring 0 ignores; 21000h is not there.
+		name = "disk: REP INSW stops at a page fault without losing data",
+		run = program({
+			protected = true,
+			disk = disk,
+			setup = function(m)
+				readSectors(m, 8)
+				paged(m, { [0x20] = 0x20001, [0x21] = 0 })
+			end,
+			code = {
+				[0x00] = "BA F0 01 00 00 B9 00 08 00 00 BF 00 08 02 00 66 F3 6D F4",
+			},
+			check = function(expect, m, slow)
+				for _, each in { m, slow } do
+					expect(buffer.readu32(each.cpu.regs, 4) == 0x400, "1024 words left")
+					expect(buffer.readu32(each.cpu.regs, 28) == 0x21000, "EDI at the fault")
+					expect(each.cpu.cr[2] == 0x21000, "CR2")
+					expect(each.ide.transfer.pos == 0x800, "the disk is 1024 words on")
+				end
+				expect(
+					buffer.readstring(m.mem.buf, 0x20800, 0x800)
+						== buffer.readstring(m.ide.master.image, 512, 0x800),
+					"data up to the fault"
+				)
+			end,
+			slowMax = 2,
+		}),
+	},
+	{
+		name = "cache: a remapped code page is seen after CR3 is loaded",
+		run = program({
+			protected = true,
+			setup = function(m)
+				m.mem:write16(0x12000, 0xC343) -- inc ebx; ret
+				m.mem:write16(0x13000, 0xC346) -- inc esi; ret
+				paged(m, {})
+			end,
+			code = {
+				[0x00] = "B9 05 00 00 00 E8 F6 1F 00 00 49 75 F8", -- five calls to 12000h
+				[0x0D] = "C7 05 48 10 06 00 07 30 01 00", -- which now maps 13000h
+				[0x17] = "0F 20 D8 0F 22 D8", -- mov eax, cr3; mov cr3, eax
+				[0x1D] = "B9 05 00 00 00 E8 D9 1F 00 00 49 75 F8 F4",
+			},
+			check = function(expect, m)
+				expect(buffer.readu32(m.cpu.regs, 12) == 0x44 + 5, "five calls of the old page")
+				expect(buffer.readu32(m.cpu.regs, 24) == 0x66 + 5, "five calls of the new page")
+			end,
+			slowMax = 4,
+		}),
 	},
 }

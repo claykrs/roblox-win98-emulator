@@ -20,6 +20,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | Busy Windows 98 kernel code (`win98_run --load cold.snap.100000m --bench 20000000 --bench-run 1`) | 0.79 M instructions/s | 5.1 M/s |
 | 16-bit protected-mode code (CAB unpacking during a driver install, `--bench 20000000 --bench-run 1`) | 1.9 M steps/s | 4.1 M/s |
 | MS-DOS mode at the prompt (real-mode DOS and BIOS, `--bench 40000000 --bench-run 1`) | 2.3 M steps/s | 4.7 M/s |
+| Windows drivers and system files loading (protected mode, `--bench 40000000 --bench-run 1`) | 3.2 M steps/s | 3.8 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
 | Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk |
@@ -51,6 +52,10 @@ The hot spots, largest first, and what replaced them:
    stack in it use the data TLB, a store into a page with decoded code first
    looks up whether any instruction lies in those 16 bytes, and INT, far calls
    and returns reload only CS.
+10. **Disk sectors one word at a time** -> `REP INS/OUTS` on an IDE data port
+   copies up to a whole sector at once.
+11. **Jumps between code pages in protected mode** -> a code TLB remembers the
+   decoded page of each linear page.
 
 Every cache path is checked against the interpreter: `tests/FastTests.lua`
 runs small programs both ways at every chunk size, and `tools/lockstep.lua`
