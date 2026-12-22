@@ -79,9 +79,9 @@ export type Config = {
 	-- vgabios-cirrus.bin); anything else keeps the stdvga.
 	video: string?,
 	hdd: buffer?,
-	cdrom: buffer?,
+	cdrom: any?, -- a buffer (one data track) or an Ide.Disc
 	hdd2: buffer?,
-	cdrom2: buffer?,
+	cdrom2: any?,
 	floppy: FloppyConfig?,
 	floppy1: FloppyConfig?,
 	network: NetworkConfig?,
@@ -555,12 +555,14 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		self.ide = deps.Ide.new({
 			hdd = cfg.hdd,
 			cdrom = cfg.cdrom,
+			audioSink = cfg.audioSink,
 			mem = self.mem,
 			bmBase = 0xC000,
 		})
 		self.ide2 = deps.Ide.new({
 			hdd = cfg.hdd2,
 			cdrom = cfg.cdrom2,
+			audioSink = cfg.audioSink,
 			base = 0x170,
 			altBase = 0x376,
 			irq = deps.Ide.IRQ_SECONDARY or 15,
@@ -1271,6 +1273,11 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					if sb16 then
 						advanceSb16(self, sb16, ticks)
 					end
+					for _, channel in channels do
+						if channel.playing then
+							channel:advanceAudio(ticks)
+						end
+					end
 				end
 				-- Retire pending PIO write completions (BSY -> DRDY + INTRQ) so guest
 				-- drivers observe the device-busy commit period of a real device.
@@ -1433,6 +1440,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			end
 			if sb16 then
 				advanceSb16(self, sb16, ticks)
+			end
+			for _, channel in channels do
+				channel:advanceAudio(ticks)
 			end
 		end
 	end

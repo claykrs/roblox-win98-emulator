@@ -16,8 +16,9 @@
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
--- --wav PATH: write the sound the guest played to PATH.dsp.wav and PATH.fm.wav (gaps left out).
+-- --wav PATH: write the sound the guest played to PATH.dsp.wav, PATH.fm.wav and PATH.cd.wav (gaps left out).
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
+-- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
@@ -33,6 +34,7 @@ local Pit = require("../core/Pit")
 local Cmos = require("../core/Cmos")
 local FwCfg = require("../core/FwCfg")
 local Ide = require("../core/Ide")
+local CueSheet = require("../core/CueSheet")
 local Kbc = require("../core/Kbc")
 local Fpu = require("../core/Fpu")
 local Dma = require("../core/Dma")
@@ -107,6 +109,17 @@ local function modemReceive(value: number)
 	end
 end
 
+-- A CD image: an .iso as it is, or the disc a .cue sheet describes.
+local function readCd(path: string): any
+	if not string.find(string.lower(path), "%.cue$") then
+		return buffer.fromstring(fs.readFile(path))
+	end
+	local folder = string.match(path, "^(.*[/\\])") or ""
+	return CueSheet.parse(fs.readFile(path), function(name)
+		return buffer.fromstring(fs.readFile(folder .. name))
+	end)
+end
+
 local function build()
 	local bootImage = if fs.isFile(opts.boot)
 		then buffer.fromstring(fs.readFile(opts.boot))
@@ -145,7 +158,7 @@ local function build()
 			)
 		),
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
-		cdrom = buffer.fromstring(fs.readFile(opts.iso)),
+		cdrom = readCd(opts.iso),
 		floppy = if bootImage then { image = bootImage } else nil,
 		audioSink = function(samples: buffer, format: any)
 			audioBytes += buffer.len(samples)
@@ -323,6 +336,9 @@ if opts.load then
 		-- Into the existing buffer, so that a checkpoint saves it.
 		buffer.writestring(drive.image, 0, fs.readFile(tostring(opts.insertFloppy)))
 		drive.mediaChanged = true
+	end
+	if opts.insertCd then
+		m.ide:insertCd(readCd(tostring(opts.insertCd)))
 	end
 	-- --reset-after-load 1: press the reset button on the loaded state (disks keep their contents).
 	if opts.resetAfterLoad then

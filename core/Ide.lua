@@ -66,12 +66,33 @@ const MAX_BYTE_COUNT = 0xFFFE
 
 const SENSE_NOT_READY = 0x02
 const SENSE_ILLEGAL_REQUEST = 0x05
+const SENSE_UNIT_ATTENTION = 0x06
+const ASC_PARAMETER_LENGTH = 0x1A
 const ASC_INVALID_OPCODE = 0x20
 const ASC_LBA_OUT_OF_RANGE = 0x21
 const ASC_INVALID_FIELD = 0x24
+const ASC_MEDIUM_CHANGED = 0x28
+const ASC_COMMAND_SEQUENCE = 0x2C
+const ASC_SAVING_UNSUPPORTED = 0x39
 const ASC_MEDIUM_NOT_PRESENT = 0x3A
 const ASC_MEDIA_REMOVAL_PREVENTED = 0x53
+const ASC_WRONG_TRACK_MODE = 0x64
 const MAX_ATAPI_SECTORS = 2048
+
+-- An audio sector: 1/75 s of 44.1 kHz 16-bit stereo.
+const RAW_SECTOR = 2352
+const SECTORS_PER_COUNT = 75 / 1193182 -- per PIT input clock
+
+-- Audio status codes of READ SUB-CHANNEL.
+const AUDIO_PLAYING = 0x11
+const AUDIO_PAUSED = 0x12
+const AUDIO_COMPLETED = 0x13
+const AUDIO_NONE = 0x15
+
+-- Mode page 0Eh after power-on: Immed set, 75 sectors/s, channel 0 on output
+-- port 0 and channel 1 on port 1, both at full volume.
+const AUDIO_PAGE = { 0x04, 0, 0, 0, 0, 75, 1, 0xFF, 2, 0xFF, 0, 0, 0, 0 }
+const AUDIO_PAGE_MASK = { 0, 0, 0, 0, 0, 0, 3, 0xFF, 3, 0xFF, 0, 0, 0, 0 }
 
 -- A real device stays busy for a short period after the host hands over the
 -- last word of a PIO write (committing the sector) before signalling
@@ -90,6 +111,25 @@ export type Partition = {
 	sectors: number,
 }
 
+export type Track = {
+	lba: number, -- its index 1
+	audio: boolean,
+}
+
+-- A CD with an explicit table of contents (core/CueSheet.lua builds one). Data
+-- tracks sit in `image` at lba * 2048; `audio` holds the 2352-byte sectors from
+-- `audioStart` to the end of the last audio track.
+export type Disc = {
+	image: buffer?,
+	audio: buffer?,
+	audioStart: number,
+	sectors: number, -- the lead-out's LBA
+	tracks: { Track },
+}
+
+-- Sound the guest plays from the CD; same shape as Sb16's Format.
+export type AudioFormat = { source: string, rate: number, channels: number, bits: number }
+
 export type Drive = {
 	present: boolean,
 	kind: string, -- "hdd" | "cdrom"
@@ -104,6 +144,7 @@ export type Drive = {
 	-- CHS translation set by INITIALIZE DEVICE PARAMETERS (nil = default).
 	heads: number?,
 	sectors: number?,
+	disc: Disc?, -- the CD in the drive; its data tracks are also `image`
 }
 
 export type Transfer = {
@@ -126,12 +167,13 @@ export type DmaCommand = {
 	drive: Drive,
 	lba: number,
 	count: number,
-	data: buffer?, -- ATAPI reply; nil for a disk command
+	data: buffer?, -- ATAPI reply or parameter list; nil for a disk command
 }
 
 export type Config = {
 	hdd: buffer?,
-	cdrom: buffer?,
+	cdrom: (buffer | Disc)?, -- a buffer is a disc with one data track
+	audioSink: ((samples: buffer, format: AudioFormat) -> ())?,
 	base: number?,
 	altBase: number?,
 	irq: number?,
@@ -179,6 +221,17 @@ export type Ide = typeof(setmetatable(
 		senseAsc: number,
 		senseAscq: number,
 		mediaLocked: boolean,
+		audioSink: ((samples: buffer, format: AudioFormat) -> ())?,
+		audioFormat: AudioFormat,
+		audioPage: { number }, -- parameters of mode page 0Eh (routing, volume)
+		audioStatus: number,
+		playing: boolean,
+		playLba: number, -- the sector playing now, or where play stopped
+		playEnd: number,
+		playDue: number, -- sectors owed by the clock
+		discChanged: boolean, -- the next command reports a UNIT ATTENTION
+		insertCd: (self: Ide, disc: buffer | Disc) -> (),
+		advanceAudio: (self: Ide, counts: number) -> (),
 		commandCount: number,
 		lastCommand: number,
 		identifyCount: number,
@@ -220,6 +273,18 @@ local function newDrive(kind: string, image: buffer?, present: boolean): Drive
 	}
 end
 
+local function asDisc(disc: buffer | Disc): Disc
+	if typeof(disc) == "buffer" then
+		return {
+			image = disc,
+			audioStart = 0,
+			sectors = buffer.len(disc) // 2048,
+			tracks = { { lba = 0, audio = false } },
+		}
+	end
+	return disc :: Disc
+end
+
 -- Task-file signature bytes a device reports after reset: sector count 0x01,
 -- sector number 0x01, cylinder low/high 0x14/0xEB for ATAPI, 0x00/0x00 for ATA.
 local function sigRegister(drive: Drive, offset: number): number
@@ -240,7 +305,9 @@ function Ide.new(config: Config?): Ide
 	const cfg = (config or {}) :: Config
 	local self = setmetatable({}, Ide) :: any
 	self.master = newDrive("hdd", cfg.hdd, cfg.hdd ~= nil)
-	self.slave = newDrive("cdrom", cfg.cdrom, cfg.cdrom ~= nil)
+	const disc = if cfg.cdrom then asDisc(cfg.cdrom) else nil
+	self.slave = newDrive("cdrom", if disc then disc.image else nil, disc ~= nil)
+	self.slave.disc = disc
 	self.selected = self.master
 	self.selectedIndex = 0
 	self.base = cfg.base or DATA
@@ -271,6 +338,15 @@ function Ide.new(config: Config?): Ide
 	self.senseAsc = 0
 	self.senseAscq = 0
 	self.mediaLocked = false
+	self.audioSink = cfg.audioSink
+	self.audioFormat = { source = "cd", rate = 44100, channels = 2, bits = 16 }
+	self.audioPage = table.clone(AUDIO_PAGE)
+	self.audioStatus = AUDIO_NONE
+	self.playing = false
+	self.playLba = 0
+	self.playEnd = 0
+	self.playDue = 0
+	self.discChanged = false
 	self.commandCount = 0
 	self.lastCommand = 0
 	self.identifyCount = 0
@@ -280,6 +356,25 @@ function Ide.new(config: Config?): Ide
 	self.dirtyLastSector = nil
 	self.writeDoneCycles = 0
 	return self
+end
+
+local function stopAudio(self: Ide, status: number)
+	self.playing = false
+	self.audioStatus = status
+end
+
+-- Swaps the disc in the CD drive. The guest learns of it from the UNIT
+-- ATTENTION its next command gets.
+function Ide.insertCd(self: Ide, disc: buffer | Disc)
+	const drive = self.slave
+	assert(drive.present, "no CD drive on this channel")
+	const inserted = asDisc(disc)
+	drive.disc = inserted
+	drive.image = inserted.image
+	stopAudio(self, AUDIO_NONE)
+	self.playLba = 0
+	self.mediaLocked = false
+	self.discChanged = true
 end
 
 -- ATA SRST (device control bit 2) resets both devices on the channel. The
@@ -318,6 +413,8 @@ function Ide.reset(self: Ide)
 		drive.heads = nil
 		drive.sectors = nil
 	end
+	stopAudio(self, AUDIO_NONE)
+	self.audioPage = table.clone(AUDIO_PAGE)
 	self.bmCmd = 0
 	self.bmStatus = BM_STATUS_DMA_CAP
 	self.bmPrdt = 0
@@ -494,7 +591,13 @@ local function markDiskDirty(self: Ide, lba: number, sectors: number)
 	end
 end
 
+local modeSelect: (self: Ide, data: buffer) -> ()
+
 local function completeWrite(self: Ide, transfer: Transfer)
+	if self.packetPhase ~= 0 then
+		modeSelect(self, transfer.buffer) -- the one PACKET command that sends data
+		return
+	end
 	-- Only the hard disk accepts writes, and it is always device 0; the host
 	-- may have selected the other device since.
 	const drive = self.master
@@ -694,7 +797,14 @@ function runDmaCommand(self: Ide)
 	self.dmaCommand = nil
 	self.bmStatus =
 		bor(band(self.bmStatus, bit32.bnot(bor(BM_STATUS_ERROR, BM_STATUS_INT))), BM_STATUS_ACTIVE)
-	if pending.data then
+	if pending.data and not pending.read then
+		if dmaGuestToBuffer(self, pending.data) then
+			dmaFinish(self, true)
+			modeSelect(self, pending.data)
+		else
+			dmaFinish(self, false)
+		end
+	elseif pending.data then
 		dmaFinish(self, dmaBufferToGuest(self, pending.data))
 	elseif pending.read then
 		dmaRead(self, pending.drive, pending.lba, pending.count)
@@ -762,13 +872,19 @@ local function atapiReply(self: Ide, data: buffer, allocation: number)
 	beginRead(self, data, self.byteLimit)
 end
 
-local function atapiRange(self: Ide, lba: number, count: number): boolean
-	const drive = self.selected
-	if not drive.image then
-		failAtapi(self, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT)
-		return false
+-- The number of the track that holds `lba`.
+local function trackAt(disc: Disc, lba: number): number
+	local number = 1
+	for index, track in disc.tracks do
+		if track.lba <= lba then
+			number = index
+		end
 	end
-	const total = capacitySectors(drive, 2048)
+	return number
+end
+
+local function atapiRange(self: Ide, lba: number, count: number): boolean
+	const total = (self.selected.disc :: Disc).sectors
 	if lba < 0 or count > MAX_ATAPI_SECTORS or lba >= total or lba + count > total then
 		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE)
 		return false
@@ -776,16 +892,32 @@ local function atapiRange(self: Ide, lba: number, count: number): boolean
 	return true
 end
 
+-- Checks that a span is inside the disc and wholly of one kind of track.
+local function atapiTrackRange(self: Ide, lba: number, count: number, audio: boolean): boolean
+	if not atapiRange(self, lba, count) then
+		return false
+	end
+	const disc = self.selected.disc :: Disc
+	for track = trackAt(disc, lba), trackAt(disc, lba + count - 1) do
+		if disc.tracks[track].audio ~= audio then
+			failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_WRONG_TRACK_MODE)
+			return false
+		end
+	end
+	return true
+end
+
 local function atapiRead(self: Ide, lba: number, count: number)
-	const drive = self.selected
-	const image = drive.image
 	if count == 0 then
 		finish(self, bor(ST_DRDY, ST_DSC))
 		return
 	end
-	if not image or not atapiRange(self, lba, count) then
+	if not atapiTrackRange(self, lba, count, false) then
 		return
 	end
+	-- The one laser is needed elsewhere: a data read ends audio play.
+	stopAudio(self, AUDIO_NONE)
+	const image = self.selected.image :: buffer
 	const data = buffer.create(count * 2048)
 	buffer.copy(data, 0, image, lba * 2048, count * 2048)
 	self.packetPhase = 2
@@ -830,23 +962,29 @@ local function putTocEntry(
 	end
 end
 
+-- One 11-byte entry of the full TOC; `lba` nil leaves PMIN alone to carry a
+-- track number.
 local function putFullTocEntry(
 	buf: buffer,
 	offset: number,
+	control: number,
 	point: number,
-	pmin: number,
-	psec: number,
-	pframe: number
+	trackNumber: number,
+	lba: number?
 )
 	buffer.writeu8(buf, offset, 1) -- session number
-	buffer.writeu8(buf, offset + 1, 0x14) -- ADR=1, data track
-	buffer.writeu8(buf, offset + 2, 0) -- TNO
+	buffer.writeu8(buf, offset + 1, control)
 	buffer.writeu8(buf, offset + 3, point)
-	-- min/sec/frame of the POINT itself are zero for a single session.
-	buffer.writeu8(buf, offset + 7, 0)
-	buffer.writeu8(buf, offset + 8, pmin)
-	buffer.writeu8(buf, offset + 9, psec)
-	buffer.writeu8(buf, offset + 10, pframe)
+	if lba then
+		putMsf3(buf, offset + 8, lba)
+	else
+		buffer.writeu8(buf, offset + 8, trackNumber)
+	end
+end
+
+-- ADR 1 with the control nibble: 4 marks a data track.
+local function trackControl(track: Track): number
+	return if track.audio then 0x10 else 0x14
 end
 
 local function atapiReadToc(self: Ide, allocation: number)
@@ -857,46 +995,53 @@ local function atapiReadToc(self: Ide, allocation: number)
 		format = rshift(buffer.readu8(self.packet, 9), 6)
 	end
 	const startTrack = buffer.readu8(self.packet, 6)
-	const total = capacitySectors(self.selected, 2048)
+	const disc = self.selected.disc :: Disc
+	const tracks = disc.tracks
+	const last = #tracks
+	const lastControl = trackControl(tracks[last])
 	if format == 0 then
-		const tracks: { number } = {}
-		if startTrack <= 1 then
-			tracks[#tracks + 1] = 1
+		if startTrack > last and startTrack ~= 0xAA then
+			failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+			return
 		end
-		tracks[#tracks + 1] = 0xAA
-		const data = buffer.create(4 + 8 * #tracks)
-		putBE16(data, 0, 2 + 8 * #tracks)
+		const first = math.max(1, startTrack)
+		const count = math.max(0, last - first + 1)
+		const data = buffer.create(4 + 8 * (count + 1))
+		putBE16(data, 0, 2 + 8 * (count + 1))
 		buffer.writeu8(data, 2, 1)
-		buffer.writeu8(data, 3, 1)
-		for index, track in ipairs(tracks) do
-			putTocEntry(
-				data,
-				4 + (index - 1) * 8,
-				0x14,
-				track,
-				if track == 0xAA then total else 0,
-				msf
-			)
+		buffer.writeu8(data, 3, last)
+		for index = 1, count do
+			const track = tracks[first + index - 1]
+			const offset = 4 + (index - 1) * 8
+			putTocEntry(data, offset, trackControl(track), first + index - 1, track.lba, msf)
 		end
+		putTocEntry(data, 4 + count * 8, lastControl, 0xAA, disc.sectors, msf)
 		atapiReply(self, data, allocation)
 	elseif format == 1 then
 		const data = buffer.create(12)
 		putBE16(data, 0, 10)
 		buffer.writeu8(data, 2, 1) -- first complete session
 		buffer.writeu8(data, 3, 1) -- last complete session
-		buffer.writeu8(data, 5, 0x14) -- ADR=1, data track
+		buffer.writeu8(data, 5, trackControl(tracks[1]))
 		buffer.writeu8(data, 6, 1) -- first track in last session
+		if msf then
+			putMsf3(data, 9, tracks[1].lba)
+		else
+			putBE32(data, 8, tracks[1].lba)
+		end
 		atapiReply(self, data, allocation)
 	elseif format == 2 then
-		const data = buffer.create(4 + 11 * 4)
-		putBE16(data, 0, 2 + 11 * 4)
+		const length = 4 + 11 * (3 + last)
+		const data = buffer.create(length)
+		putBE16(data, 0, length - 2)
 		buffer.writeu8(data, 2, 1)
 		buffer.writeu8(data, 3, 1)
-		putFullTocEntry(data, 4, 0xA0, 1, 0, 0)
-		putFullTocEntry(data, 15, 0xA1, 1, 0, 0)
-		const minute, second, frame = msfParts(total)
-		putFullTocEntry(data, 26, 0xA2, minute, second, frame)
-		putFullTocEntry(data, 37, 0x01, 0, 2, 0)
+		putFullTocEntry(data, 4, trackControl(tracks[1]), 0xA0, 1)
+		putFullTocEntry(data, 15, lastControl, 0xA1, last)
+		putFullTocEntry(data, 26, lastControl, 0xA2, 0, disc.sectors)
+		for index, track in tracks do
+			putFullTocEntry(data, 26 + 11 * index, trackControl(track), index, 0, track.lba)
+		end
 		atapiReply(self, data, allocation)
 	else
 		-- PMA/ATIP are not populated; return a valid empty response.
@@ -930,88 +1075,65 @@ local function concatPages(pages: { buffer }): buffer
 	return data
 end
 
-local function modeSensePages(code: number): buffer?
-	if code == 0x3F then
-		return concatPages({
-			makeModePage(0x01, { 0x00, 0x05, 0x00, 0x00, 0x00, 0x00 }),
-			makeModePage(0x0E, {
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-			}),
-			makeModePage(0x2A, {
-				0x3B,
-				0x00,
-				0x71,
-				0x60,
-				0x29,
-				0x00,
-				0x02,
-				0xC0,
-				0x00,
-				0x02,
-				0x02,
-				0x00,
-				0x02,
-				0xC0,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-				0x00,
-			}),
-		})
-	elseif code == 0x01 then
-		return makeModePage(0x01, { 0x00, 0x05, 0x00, 0x00, 0x00, 0x00 })
-	elseif code == 0x0E then
-		return makeModePage(0x0E, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 })
-	elseif code == 0x2A then
-		return makeModePage(0x2A, {
-			0x3B,
-			0x00,
-			0x71,
-			0x60,
-			0x29,
-			0x00,
-			0x02,
-			0xC0,
-			0x00,
-			0x02,
-			0x02,
-			0x00,
-			0x02,
-			0xC0,
-			0x00,
-			0x00,
-			0x00,
-			0x00,
-			0x00,
-			0x00,
-		})
+const MODE_PAGE_ORDER = { 0x01, 0x0E, 0x2A }
+const MODE_PAGES: { [number]: { number } } = {
+	[0x01] = { 0x00, 0x05, 0x00, 0x00, 0x00, 0x00 },
+	-- Capabilities: plays audio, CD-DA through READ CD with an exact position,
+	-- separate volume (256 levels) and mute per channel, 4x speed.
+	[0x2A] = {
+		0x3B,
+		0x00,
+		0x71,
+		0x63,
+		0x29,
+		0x03,
+		0x02,
+		0xC0,
+		0x01,
+		0x00,
+		0x02,
+		0x00,
+		0x02,
+		0xC0,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+	},
+}
+
+-- What the page control field asks for: 0 current values, 1 a mask of the
+-- changeable bits, 2 defaults. Only the audio page can be changed.
+local function modePageValues(self: Ide, page: number, control: number): { number }
+	if page == 0x0E then
+		return if control == 0
+			then self.audioPage
+			elseif control == 1 then AUDIO_PAGE_MASK
+			else AUDIO_PAGE
 	end
-	return nil
+	return if control == 1 then table.create(#MODE_PAGES[page], 0) else MODE_PAGES[page]
+end
+
+local function modeSensePages(self: Ide, code: number, control: number): buffer?
+	const pages: { buffer } = {}
+	for _, page in MODE_PAGE_ORDER do
+		if code == page or code == 0x3F then
+			pages[#pages + 1] = makeModePage(page, modePageValues(self, page, control))
+		end
+	end
+	return if #pages > 0 then concatPages(pages) else nil
 end
 
 local function atapiModeSense(self: Ide, ten: boolean, allocation: number)
-	const action = rshift(buffer.readu8(self.packet, 2), 6)
-	if action ~= 0 then
-		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+	const control = rshift(buffer.readu8(self.packet, 2), 6)
+	if control == 3 then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_SAVING_UNSUPPORTED)
 		return
 	end
 	const code = band(buffer.readu8(self.packet, 2), 0x3F)
-	const pages = modeSensePages(code)
+	const pages = modeSensePages(self, code, control)
 	if not pages then
 		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
 		return
@@ -1025,6 +1147,55 @@ local function atapiModeSense(self: Ide, ten: boolean, allocation: number)
 	end
 	buffer.copy(data, header, pages, 0, buffer.len(pages))
 	atapiReply(self, data, allocation)
+end
+
+-- MODE SELECT: asks the host for the parameter list.
+local function atapiModeSelect(self: Ide, length: number)
+	if length == 0 then
+		finish(self, bor(ST_DRDY, ST_DSC))
+		return
+	end
+	if self.atapiDma then
+		self.atapiDma = false
+		self.dmaCommand = {
+			read = false,
+			drive = self.selected,
+			lba = 0,
+			count = 0,
+			data = buffer.create(length),
+		}
+		runDmaCommand(self)
+		return
+	end
+	beginWrite(self, 0, length)
+	self.irqPending = true
+end
+
+-- Takes the parameter list of a MODE SELECT. Only the audio page has anything
+-- to change; the others are accepted.
+function modeSelect(self: Ide, data: buffer)
+	const length = buffer.len(data)
+	const ten = buffer.readu8(self.packet, 0) == 0x55
+	local offset = if ten then 8 else 4
+	if length >= offset then
+		-- Block descriptors, which a CD-ROM ignores.
+		offset += if ten then readBE16(data, 6) else buffer.readu8(data, 3)
+	end
+	while offset + 2 <= length do
+		const code = band(buffer.readu8(data, offset), 0x3F)
+		const size = buffer.readu8(data, offset + 1)
+		if offset + 2 + size > length then
+			failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_PARAMETER_LENGTH)
+			return
+		end
+		if code == 0x0E then
+			for index = 7, math.min(size, 10) do
+				self.audioPage[index] = buffer.readu8(data, offset + 1 + index)
+			end
+		end
+		offset += 2 + size
+	end
+	finish(self, bor(ST_DRDY, ST_DSC))
 end
 
 local function atapiGetConfiguration(self: Ide, allocation: number)
@@ -1083,6 +1254,221 @@ local function atapiReadHeader(self: Ide, allocation: number)
 	atapiReply(self, data, allocation)
 end
 
+-- PLAY AUDIO of the sectors from `first` up to `last` (exclusive).
+local function atapiPlay(self: Ide, first: number, last: number)
+	const disc = self.selected.disc :: Disc
+	if first > last then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+		return
+	end
+	if first < last then
+		if not atapiRange(self, first, 1) then
+			return
+		end
+		if not disc.tracks[trackAt(disc, first)].audio then
+			failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_WRONG_TRACK_MODE)
+			return
+		end
+		self.playLba = first
+		self.playEnd = math.min(last, disc.sectors)
+		self.playDue = 0
+		self.playing = true
+		self.audioStatus = AUDIO_PLAYING
+	end
+	finish(self, bor(ST_DRDY, ST_DSC))
+end
+
+-- An M:S:F address in the packet; FF:FF:FF is the current position.
+local function packetMsf(self: Ide, offset: number): number
+	const minute = buffer.readu8(self.packet, offset)
+	const second = buffer.readu8(self.packet, offset + 1)
+	const frame = buffer.readu8(self.packet, offset + 2)
+	if minute == 0xFF and second == 0xFF and frame == 0xFF then
+		return self.playLba
+	end
+	return (minute * 60 + second) * 75 + frame - 150
+end
+
+local function atapiPlayLba(self: Ide, count: number)
+	const lba = readBE32(self.packet, 2)
+	const first = if lba == 0xFFFFFFFF then self.playLba else lba
+	atapiPlay(self, first, first + count)
+end
+
+local function atapiPlayTracks(self: Ide)
+	const disc = self.selected.disc :: Disc
+	const first = disc.tracks[buffer.readu8(self.packet, 4)]
+	const after = disc.tracks[buffer.readu8(self.packet, 7) + 1]
+	if not first then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+		return
+	end
+	atapiPlay(self, first.lba, if after then after.lba else disc.sectors)
+end
+
+local function atapiPauseResume(self: Ide)
+	const resume = band(buffer.readu8(self.packet, 8), 0x01) ~= 0
+	if self.audioStatus ~= AUDIO_PLAYING and self.audioStatus ~= AUDIO_PAUSED then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_COMMAND_SEQUENCE)
+		return
+	end
+	self.playing = resume
+	self.audioStatus = if resume then AUDIO_PLAYING else AUDIO_PAUSED
+	finish(self, bor(ST_DRDY, ST_DSC))
+end
+
+local function atapiReadSubChannel(self: Ide, allocation: number)
+	const msf = band(buffer.readu8(self.packet, 1), 0x02) ~= 0
+	const wantsQ = band(buffer.readu8(self.packet, 2), 0x40) ~= 0
+	const format = buffer.readu8(self.packet, 3)
+	if wantsQ and (format < 1 or format > 3) then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+		return
+	end
+	const data = buffer.create(if not wantsQ then 4 elseif format == 1 then 16 else 24)
+	buffer.writeu8(data, 1, self.audioStatus)
+	putBE16(data, 2, buffer.len(data) - 4)
+	if self.audioStatus == AUDIO_COMPLETED then
+		self.audioStatus = AUDIO_NONE -- completion is reported once
+	end
+	if wantsQ then
+		buffer.writeu8(data, 4, format)
+	end
+	-- Formats 2 and 3 (catalogue number, ISRC) stay zero: not recorded.
+	if wantsQ and format == 1 then
+		const disc = self.selected.disc :: Disc
+		const number = trackAt(disc, self.playLba)
+		const track = disc.tracks[number]
+		buffer.writeu8(data, 5, trackControl(track))
+		buffer.writeu8(data, 6, number)
+		buffer.writeu8(data, 7, 1) -- index
+		const relative = self.playLba - track.lba
+		if msf then
+			putMsf3(data, 9, self.playLba)
+			putMsf3(data, 13, relative - 150) -- no 2-second lead-in offset
+		else
+			putBE32(data, 8, self.playLba)
+			putBE32(data, 12, relative)
+		end
+	end
+	atapiReply(self, data, allocation)
+end
+
+-- READ CD: raw sectors, how a program copies an audio track. A data sector is
+-- put together from the parts the flags ask for; its EDC/ECC bytes read 0.
+local function atapiReadCd(self: Ide, lba: number, count: number)
+	const expected = band(rshift(buffer.readu8(self.packet, 1), 2), 0x07)
+	const flags = band(buffer.readu8(self.packet, 9), 0xF8)
+	if band(buffer.readu8(self.packet, 10), 0x07) ~= 0 then -- sub-channel data
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD)
+		return
+	end
+	if count == 0 or flags == 0 then
+		finish(self, bor(ST_DRDY, ST_DSC))
+		return
+	end
+	if not atapiRange(self, lba, count) then
+		return
+	end
+	const disc = self.selected.disc :: Disc
+	const audio = disc.tracks[trackAt(disc, lba)].audio
+	if (expected == 1 and not audio) or (expected > 1 and audio) then
+		failAtapi(self, SENSE_ILLEGAL_REQUEST, ASC_WRONG_TRACK_MODE)
+		return
+	end
+	if not atapiTrackRange(self, lba, count, audio) then
+		return
+	end
+	stopAudio(self, AUDIO_NONE)
+	local data: buffer
+	if audio then
+		const length = count * RAW_SECTOR
+		data = buffer.create(length)
+		const from = (lba - disc.audioStart) * RAW_SECTOR
+		buffer.copy(data, 0, disc.audio :: buffer, from, length)
+	else
+		const sync = if band(flags, 0x80) ~= 0 then 12 else 0
+		const header = if band(flags, 0x20) ~= 0 then 4 else 0
+		const user = if band(flags, 0x10) ~= 0 then 2048 else 0
+		const size = sync + header + user + (if band(flags, 0x08) ~= 0 then 288 else 0)
+		data = buffer.create(count * size)
+		for index = 0, count - 1 do
+			local offset = index * size
+			if sync > 0 then
+				buffer.fill(data, offset + 1, 0xFF, 10)
+				offset += sync
+			end
+			if header > 0 then
+				const minute, second, frame = msfParts(lba + index)
+				for part, value in { minute, second, frame } do
+					buffer.writeu8(data, offset + part - 1, value // 10 * 16 + value % 10) -- BCD
+				end
+				buffer.writeu8(data, offset + 3, 1) -- mode 1
+				offset += header
+			end
+			if user > 0 then
+				const image = self.selected.image :: buffer
+				buffer.copy(data, offset, image, (lba + index) * 2048, 2048)
+			end
+		end
+	end
+	self.packetPhase = 2
+	beginRead(self, data, self.byteLimit)
+end
+
+-- Gain of an output port for each input channel (mode page 0Eh).
+local function portGain(self: Ide, port: number): (number, number)
+	const select = self.audioPage[7 + port * 2]
+	const gain = self.audioPage[8 + port * 2] / 255
+	return if band(select, 1) ~= 0 then gain else 0, if band(select, 2) ~= 0 then gain else 0
+end
+
+local function mix(left: number, right: number): number
+	return math.clamp(math.round(left + right), -32768, 32767)
+end
+
+local function playSectors(self: Ide, sink: (buffer, AudioFormat) -> (), count: number)
+	const disc = self.slave.disc :: Disc
+	const audio = disc.audio
+	const length = count * RAW_SECTOR
+	const samples = buffer.create(length)
+	const from = (self.playLba - disc.audioStart) * RAW_SECTOR
+	-- A data track inside the span has no sound to give.
+	if audio and from >= 0 and from + length <= buffer.len(audio) then
+		buffer.copy(samples, 0, audio, from, length)
+	end
+	const ll, lr = portGain(self, 0)
+	const rl, rr = portGain(self, 1)
+	if ll ~= 1 or lr ~= 0 or rl ~= 0 or rr ~= 1 then
+		for offset = 0, length - 4, 4 do
+			const left = buffer.readi16(samples, offset)
+			const right = buffer.readi16(samples, offset + 2)
+			buffer.writei16(samples, offset, mix(left * ll, right * lr))
+			buffer.writei16(samples, offset + 2, mix(left * rl, right * rr))
+		end
+	end
+	sink(samples, self.audioFormat)
+end
+
+-- Plays the CD for `counts` PIT input clocks of guest time.
+function Ide.advanceAudio(self: Ide, counts: number)
+	if not self.playing then
+		return
+	end
+	self.playDue += counts * SECTORS_PER_COUNT
+	const count = math.min(math.floor(self.playDue), self.playEnd - self.playLba)
+	if count > 0 then
+		self.playDue -= count
+		if self.audioSink then
+			playSectors(self, self.audioSink, count)
+		end
+		self.playLba += count
+	end
+	if self.playLba >= self.playEnd then
+		stopAudio(self, AUDIO_COMPLETED)
+	end
+end
+
 local function atapiPacket(self: Ide)
 	const drive = self.selected
 	self.pktCdb = false
@@ -1109,8 +1495,14 @@ local function atapiPacket(self: Ide)
 		atapiReply(self, data, allocation)
 		return
 	end
-	if not drive.image then
+	const disc = drive.disc
+	if not disc then
 		failAtapi(self, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT)
+		return
+	end
+	if self.discChanged and op ~= 0x12 then
+		self.discChanged = false
+		failAtapi(self, SENSE_UNIT_ATTENTION, ASC_MEDIUM_CHANGED)
 		return
 	end
 	if op == 0x00 or op == 0xBB then -- TEST UNIT READY / SET CD SPEED
@@ -1121,6 +1513,10 @@ local function atapiPacket(self: Ide)
 		atapiModeSense(self, false, buffer.readu8(self.packet, 4))
 	elseif op == 0x5A then -- MODE SENSE(10)
 		atapiModeSense(self, true, readBE16(self.packet, 7))
+	elseif op == 0x15 then -- MODE SELECT(6)
+		atapiModeSelect(self, buffer.readu8(self.packet, 4))
+	elseif op == 0x55 then -- MODE SELECT(10)
+		atapiModeSelect(self, readBE16(self.packet, 7))
 	elseif op == 0x1B then -- START STOP UNIT
 		const start = band(buffer.readu8(self.packet, 4), 0x01) ~= 0
 		const loej = band(buffer.readu8(self.packet, 4), 0x02) ~= 0
@@ -1128,26 +1524,23 @@ local function atapiPacket(self: Ide)
 		if powerCondition == 0 and loej and not start and self.mediaLocked then
 			failAtapi(self, SENSE_NOT_READY, ASC_MEDIA_REMOVAL_PREVENTED)
 		else
+			if powerCondition == 0 and not start then
+				stopAudio(self, AUDIO_NONE)
+			end
 			finish(self, bor(ST_DRDY, ST_DSC))
 		end
 	elseif op == 0x1E then -- PREVENT/ALLOW MEDIUM REMOVAL
 		self.mediaLocked = band(buffer.readu8(self.packet, 4), 0x01) ~= 0
 		finish(self, bor(ST_DRDY, ST_DSC))
 	elseif op == 0x25 then -- READ CAPACITY(10)
-		const total = capacitySectors(drive, 2048)
 		const data = buffer.create(8)
-		putBE32(data, 0, math.max(0, total - 1))
+		putBE32(data, 0, math.max(0, disc.sectors - 1))
 		putBE32(data, 4, 2048)
 		atapiReply(self, data, 8)
 	elseif op == 0x28 then -- READ(10)
 		atapiRead(self, readBE32(self.packet, 2), readBE16(self.packet, 7))
 	elseif op == 0xA8 then -- READ(12)
-		const count = bor(
-			lshift(buffer.readu8(self.packet, 6), 16),
-			lshift(buffer.readu8(self.packet, 7), 8),
-			buffer.readu8(self.packet, 8)
-		)
-		atapiRead(self, readBE32(self.packet, 2), count)
+		atapiRead(self, readBE32(self.packet, 2), readBE32(self.packet, 6))
 	elseif op == 0x88 then -- READ(16)
 		const high = readBE32(self.packet, 2)
 		const low = readBE32(self.packet, 6)
@@ -1162,8 +1555,30 @@ local function atapiPacket(self: Ide)
 	elseif op == 0x2B then -- SEEK(10)
 		const lba = readBE32(self.packet, 2)
 		if atapiRange(self, lba, 1) then
+			stopAudio(self, AUDIO_NONE)
 			finish(self, bor(ST_DRDY, ST_DSC))
 		end
+	elseif op == 0x42 then -- READ SUB-CHANNEL
+		atapiReadSubChannel(self, readBE16(self.packet, 7))
+	elseif op == 0x45 then -- PLAY AUDIO(10)
+		atapiPlayLba(self, readBE16(self.packet, 7))
+	elseif op == 0xA5 then -- PLAY AUDIO(12)
+		atapiPlayLba(self, readBE32(self.packet, 6))
+	elseif op == 0x47 then -- PLAY AUDIO MSF
+		atapiPlay(self, packetMsf(self, 3), packetMsf(self, 6))
+	elseif op == 0x48 then -- PLAY AUDIO TRACK INDEX
+		atapiPlayTracks(self)
+	elseif op == 0x4B then -- PAUSE / RESUME
+		atapiPauseResume(self)
+	elseif op == 0x4E then -- STOP PLAY / SCAN
+		stopAudio(self, AUDIO_NONE)
+		finish(self, bor(ST_DRDY, ST_DSC))
+	elseif op == 0xBE then -- READ CD
+		const count = band(readBE32(self.packet, 5), 0xFFFFFF)
+		atapiReadCd(self, readBE32(self.packet, 2), count)
+	elseif op == 0xB9 then -- READ CD MSF
+		const first = packetMsf(self, 3)
+		atapiReadCd(self, first, packetMsf(self, 6) - first)
 	elseif op == 0x43 then -- READ TOC/PMA/ATIP
 		atapiReadToc(self, readBE16(self.packet, 7))
 	elseif op == 0x44 then -- READ HEADER
@@ -1178,7 +1593,7 @@ local function atapiPacket(self: Ide)
 		buffer.writeu8(data, 3, 1)
 		buffer.writeu8(data, 4, 1)
 		buffer.writeu8(data, 5, 1)
-		buffer.writeu8(data, 6, 1)
+		buffer.writeu8(data, 6, #disc.tracks)
 		buffer.writeu8(data, 7, 0x20)
 		atapiReply(self, data, allocation)
 	else

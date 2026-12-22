@@ -61,7 +61,7 @@ See [status](#status) for what is left.
 | FPU | 80-bit x87 (190/190 precision-control vectors), CR0.ET/TS lazy switching |
 | Firmware | Real SeaBIOS + VGA BIOS images (QEMU builds), PCI BIOS, CMOS disk types |
 | Chipset | Dual 8259 PIC, 8254 PIT, MC146818 RTC (alarm + periodic IRQ8, configurable date), 8237 DMA, i440FX/PIIX3 PCI |
-| Storage | IDE/ATAPI with PIO, bus-master DMA and packet commands; floppy controller |
+| Storage | IDE/ATAPI with PIO, bus-master DMA and packet commands; CDs from ISO images or CUE sheets, with audio tracks; floppy controller |
 | Video | VGA text, planar 16-colour, mode 13h, unchained mode X, VBE/Bochs SVGA; optional Cirrus CL-GD5446 (PCI 1013:00B8, banked + linear VRAM, 8/15/16/24/32 bpp, BitBLT engine, hardware cursor) |
 | Input / I/O | PS/2 keyboard and mouse (8042), 16550A COM1 (IRQ4, receive queue resets on FIFO mode changes, internal loopback isolated from host I/O), LPT1 with ACK handshake |
 | Network / audio | NE2000 Ethernet with a host-side virtual ISP (DHCP/DNS/TCP/HTTP), Sound Blaster 16 with OPL3 FM synthesis |
@@ -108,8 +108,9 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers the Bochs card) and Intel 82371SB bus-master IDE installed |
 | Windows 98 high colour | ✅ with `video = "cirrus"` Plug and Play installs "Cirrus Logic 5446 PCI" from the CD, and Display Properties switches to 800×600, 1024×768 and 1280×1024 High Color, and True Color (24 bit), without a restart (`docs/images/win98-cirrus-800x600.png`, `win98-cirrus-1024x768.png`); text, icons and windows are drawn by the emulated BitBLT engine. Studio Play boots the same disk to the 800×600 desktop in ~1G steps (`docs/images/roblox-studio-cirrus.jpg`, `mkplace.py win98 --cirrus`, with the driver already installed on the disk) |
-| Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 K samples reach the host sink), and Media Player plays MIDI files through the emulated OPL3 FM synthesizer (`docs/images/win98-midi.png`; `win98_run --wav PATH` records both). The Studio shell is still silent: Roblox has documented `AudioStreamWriter` for generated samples, but Studio answers "AudioStreamWriter is not enabled" |
+| Windows 98 sound | ✅ the Windows 98 Sound Blaster 16 driver plays WAV files: `sndrec32 /play` of TADA.WAV streams 22 kHz 16-bit stereo through DMA 5 and IRQ5 (88 K samples reach the host sink), and Media Player plays MIDI files through the emulated OPL3 FM synthesizer (`docs/images/win98-midi.png`; `win98_run --wav PATH` records both, and CD audio). The Studio shell is still silent: Roblox has documented `AudioStreamWriter` for generated samples, but Studio answers "AudioStreamWriter is not enabled" |
 | Windows 98 network | ✅ the built-in NE2000 driver gets a DHCP lease (10.0.2.15) from the virtual ISP, `ping rvpc.local` answers, and Internet Explorer loads `http://rvpc.local/` (`docs/images/win98-ie-network.png`) |
+| Windows 98 CD-ROM | ✅ Explorer lists the disc in `D:`, a CAB copied from it compares equal (`fc /b`), and a disc change is noticed: an audio CD (`win98_run --insert-cd disc.cue`) opens in CD Player by itself, plays all its tracks through the audio sink, and shows up as `Track01`–`Track03` in Explorer (`docs/images/win98-cd-audio.png`) |
 | Windows 98 floppy | ✅ Explorer opens `3½ Floppy (A:)`, and `copy` in an MS-DOS Prompt writes a file to A: and back without a difference (`fc /b`), through Windows' own protected-mode floppy driver |
 | Windows 98 COM1 / LPT1 | ✅ `echo hello>com1` and `copy file lpt1` from an MS-DOS Prompt reach the host byte for byte, the Modems wizard sends its `AT` probes through the Windows serial driver and IRQ4, a stand-in modem on the host side (`win98_run --com1-modem 1`) answers them and Windows finds a "Standard Modem" (`docs/images/win98-modem.png`), and Device Manager lists both ports without a warning (`docs/images/win98-ports.png`). With the CD's Generic / Text Only driver installed through Add Printer, the Windows test page and `notepad /p` print through the spooler and arrive on LPT1 as readable text |
 | Windows 98 cold boot | ✅ power-on to desktop with no prompts or wizards |
@@ -171,10 +172,10 @@ floppy set for FreeDOS). The hard-disk image is created on first run.
 ## Layout
 
 ```
-core/     Machine, Cpu (486), Fpu, Memory, Vga, Ide, Pic, Pit, Cmos, Kbc,
+core/     Machine, Cpu (486), Fpu, Memory, Vga, Ide, CueSheet, Pic, Pit, Cmos, Kbc,
           Dma, Fdc, Sb16, Opl3, Ne2000, Isp, Uart, Lpt, Xms, Snapshot
 roblox/   Studio shell: EditableImage presenter, input bridge, UI
-tests/    28 suites, 4000+ assertions, run by CI on every push
+tests/    29 suites, 4000+ assertions, run by CI on every push
 tools/    build, CI gate, Win98 run/debug workbench
 docs/     architecture, Windows 98 notes, engineering log, milestone reports
 ```

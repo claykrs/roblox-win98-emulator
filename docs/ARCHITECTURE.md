@@ -52,8 +52,11 @@ PCI/ACPI behavior.
 
 - IDE primary: ports 0x1F0–0x1F7, IRQ14.
 - Master: virtual HDD (persistent image).
-- Slave: ATAPI CD-ROM (Win98 SE ISO).
-- PIO mode first; DMA later.
+- Slave: ATAPI CD-ROM. `config.cdrom` is an ISO image or an `Ide.Disc` with a
+  track list; `CueSheet.parse` builds one from a CUE sheet with BINARY or WAVE
+  files. `Ide.insertCd` changes the disc, which the guest sees as a UNIT
+  ATTENTION.
+- PIO and bus-master DMA.
 - MBR/partition table, FAT16/FAT32 handled by the guest OS, not the emulator.
 - Floppy: optional, 1.44 MB image for diagnostics.
 
@@ -87,8 +90,11 @@ PCI/ACPI behavior.
   comes when it has played. No microphone: recording returns silence.
 - `Opl3`: YMF262 FM synthesizer at 220h-223h, 228h and 388h-38Bh, rendered at
   49716 Hz only while a note sounds and the host listens.
-- `config.audioSink(samples, format)` gets both as WAV samples; `format` gives
-  the source ("dsp" or "fm"), rate, channels and bits (`Sb16.Format`).
+- `Ide`: CD audio (play, pause, stop, position, per-channel volume) in guest
+  time, one 1/75 s sector at a time.
+- `config.audioSink(samples, format)` gets all three as WAV samples; `format`
+  gives the source ("dsp", "fm" or "cd"), rate, channels and bits
+  (`Sb16.Format`).
 
 ## Host interface
 
