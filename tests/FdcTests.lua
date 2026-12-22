@@ -9,6 +9,7 @@ const Machine = require("../core/Machine")
 const Cpu = require("../core/Cpu")
 const Pic = require("../core/Pic")
 const Cmos = require("../core/Cmos")
+const Snapshot = require("../core/Snapshot")
 
 const TESTS = {}
 const BASE = 0x3F0
@@ -429,6 +430,218 @@ T("units_without_a_drive_and_random_writes_never_throw", function(expect)
 	expect(ok, tostring(err))
 end)
 
+-- An image whose every sector starts with its own number.
+local function numbered(sectors)
+	const image = buffer.create(sectors * 160 * 512)
+	for lba = 0, sectors * 160 - 1 do
+		buffer.writeu16(image, lba * 512, lba)
+	end
+	return image
+end
+
+-- READ through DMA: the seven result bytes and the first word of each sector.
+local function readSectors(fdc, dma, memory, command, c, h, r, eot, count)
+	programChannel(dma, 0x4000, count * 512, 0x46)
+	send(fdc, command, h * 4, c, h, r, 2, eot, 0x1B, 0xFF)
+	fdc:takeIrq()
+	const words = {}
+	for index = 0, count - 1 do
+		words[index + 1] = memory:read16(0x4000 + index * 512)
+	end
+	return result(fdc, 7), words
+end
+
+T("disk_formats_have_their_own_track_length_and_data_rate", function(expect)
+	-- { sectors per track, its data rate code, a rate it cannot be read at }
+	for _, format in { { 9, 2, 0 }, { 18, 0, 2 }, { 21, 0, 1 } } do
+		const spt, rate, wrongRate = format[1], format[2], format[3]
+		const name = spt .. " sectors: "
+		const fdc, dma, memory = fresh({ floppy = numbered(spt) })
+		resetController(fdc)
+		wr(fdc, 2, 0x1C)
+
+		wr(fdc, 7, wrongRate)
+		send(fdc, 0x4A, 0x04)
+		local status = result(fdc, 7)
+		expect(status[1] == 0x44 and status[2] == 0x01, name .. "READ ID at the wrong rate")
+		status = readSectors(fdc, dma, memory, 0x46, 0, 0, 1, spt, 1)
+		expect(status[1] == 0x40 and status[2] == 0x01, name .. "READ at the wrong rate")
+
+		wr(fdc, 7, rate)
+		for id = 1, spt + 1 do
+			send(fdc, 0x4A, 0x00)
+			status = result(fdc, 7)
+			expect(status[1] == 0 and status[6] == (id - 1) % spt + 1, name .. "header " .. id)
+		end
+
+		-- With MT the sector after the last one is on side 1.
+		local words
+		status, words = readSectors(fdc, dma, memory, 0xC6, 3, 0, spt, spt, 2)
+		expect(status[1] == 0x04 and status[5] == 1 and status[6] == 2, name .. "MT status")
+		expect(words[1] == 7 * spt - 1 and words[2] == 7 * spt, name .. "MT data")
+
+		-- The last sector of the disk; the one after it does not exist.
+		status, words = readSectors(fdc, dma, memory, 0x46, 79, 1, spt, spt, 1)
+		expect(status[1] == 0x04 and words[1] == spt * 160 - 1, name .. "last sector")
+		status = readSectors(fdc, dma, memory, 0x46, 0, 0, spt + 1, spt + 1, 1)
+		expect(status[1] == 0x40 and status[2] == 0x04, name .. "a sector past the track")
+
+		send(fdc, 0x4A, 0x00)
+		expect(result(fdc, 7)[6] == 1, name .. "READ ID after a missing sector")
+
+		-- A transfer past the end moves the sectors that are there, then fails.
+		memory:write16(0x4400, 0xBEEF)
+		status, words = readSectors(fdc, dma, memory, 0xC6, 2, 0, spt - 1, spt + 3, 5)
+		expect(status[1] == 0x40 and status[2] == 0x04, name .. "track end on side 0")
+		expect(status[4] == 2 and status[6] == spt + 1, name .. "the missing sector")
+		expect(words[1] == 5 * spt - 2 and words[2] == 5 * spt - 1, name .. "its data")
+		expect(words[3] == 0xBEEF, name .. "data after the track's end")
+	end
+end)
+
+local function formatTrack(fdc, dma, memory, c, h, sectors)
+	for r = 1, sectors do
+		const at = 0x3000 + (r - 1) * 4
+		memory:write8(at, c)
+		memory:write8(at + 1, h)
+		memory:write8(at + 2, r)
+		memory:write8(at + 3, 2)
+	end
+	programChannel(dma, 0x3000, sectors * 4, 0x4A)
+	send(fdc, 0x0F, h * 4, c)
+	send(fdc, 0x08)
+	result(fdc, 2)
+	send(fdc, 0x4D, h * 4, 2, sectors, 0x54, 0xF6)
+	fdc:takeIrq()
+	return result(fdc, 7)
+end
+
+T("formatting_the_first_track_sets_the_disk_format", function(expect)
+	const fdc, dma, memory = fresh({ floppy = numbered(18) })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	expect(#fdc:floppyImage(0) == 1474560, "1.44 MB image size")
+
+	wr(fdc, 7, 2)
+	expect(formatTrack(fdc, dma, memory, 5, 0, 9)[1] == 0x40, "another format in mid-disk")
+	expect(#fdc:floppyImage(0) == 1474560, "a refused track changed the format")
+	for c = 0, 1 do
+		for h = 0, 1 do
+			expect(formatTrack(fdc, dma, memory, c, h, 9)[1] == h * 4, "720 KB track")
+		end
+	end
+	const image = fdc:floppyImage(0)
+	expect(#image == 737280, "720 KB image size")
+	expect(string.sub(image, 1, 36 * 512) == string.rep(string.char(0xF6), 36 * 512), "720 KB fill")
+	expect(string.byte(image, 36 * 512 + 1) == 36, "a track that was not formatted")
+	expect(readSectors(fdc, dma, memory, 0x46, 1, 0, 9, 9, 1)[1] == 0, "720 KB read")
+	expect(fdc:driveDirty(0), "formatting did not dirty the disk")
+
+	wr(fdc, 7, 0)
+	expect(formatTrack(fdc, dma, memory, 0, 0, 18)[1] == 0, "back to 1.44 MB")
+	expect(#fdc:floppyImage(0) == 1474560, "size after formatting back")
+
+	-- A 720 KB disk cannot hold 1.44 MB.
+	fdc:insertFloppy(0, numbered(9))
+	expect(formatTrack(fdc, dma, memory, 0, 0, 18)[1] == 0x40, "1.44 MB on a 720 KB disk")
+	expect(#fdc:floppyImage(0) == 737280, "the 720 KB disk changed")
+end)
+
+T("disks_go_in_and_out_of_the_drive", function(expect)
+	const fdc, dma, memory = fresh({ floppy = numbered(18) })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	send(fdc, 0x0F, 0x00, 1)
+	expect(rd(fdc, 7) == 0x00, "a step clears disk change")
+
+	fdc:ejectFloppy(0)
+	send(fdc, 0x0F, 0x00, 2)
+	expect(rd(fdc, 7) == 0x80, "disk change stays on while the drive is empty")
+	expect(fdc:floppyImage(0) == nil, "an empty drive has an image")
+	expect(readSectors(fdc, dma, memory, 0x46, 0, 0, 1, 18, 1)[1] == 0x40, "read without a disk")
+
+	fdc:insertFloppy(0, numbered(9), true)
+	expect(rd(fdc, 7) == 0x80, "disk change after inserting")
+	send(fdc, 0x0F, 0x00, 0)
+	expect(rd(fdc, 7) == 0x00, "a step clears it again")
+	send(fdc, 0x04, 0x00)
+	expect(band(result(fdc, 1)[1], 0x40) ~= 0, "write protection in ST3")
+	wr(fdc, 7, 2)
+	send(fdc, 0x45, 0x00, 0, 0, 1, 2, 9, 0x1B, 0xFF)
+	expect(result(fdc, 7)[2] == 0x02, "a write to a protected disk")
+	expect(formatTrack(fdc, dma, memory, 0, 0, 9)[2] == 0x02, "formatting a protected disk")
+end)
+
+T("pio_writes_stop_at_the_end_of_the_track", function(expect)
+	const fdc = fresh({ floppy = numbered(9) })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	wr(fdc, 7, 2)
+	send(fdc, 0x03, 0xAF, 0x03) -- SPECIFY: no DMA
+	send(fdc, 0x45, 0x00, 0, 0, 8, 2, 11, 0x1B, 0xFF)
+	for _ = 1, 1024 do
+		wr(fdc, 5, 0x77)
+	end
+	const status = result(fdc, 7)
+	expect(status[1] == 0x40 and status[2] == 0x04 and status[6] == 10, "write past the track")
+	const image = fdc.drives[1].image
+	expect(buffer.readu8(image, 8 * 512) == 0x77, "the sector that is there")
+	expect(buffer.readu16(image, 9 * 512) == 9, "side 1 was overwritten")
+
+	-- The disk is taken out before the last byte: nothing reaches the next one.
+	send(fdc, 0x45, 0x00, 0, 0, 1, 2, 1, 0x1B, 0xFF)
+	wr(fdc, 5, 0x55)
+	const other = numbered(9)
+	fdc:insertFloppy(0, other)
+	for _ = 2, 512 do
+		wr(fdc, 5, 0x55)
+	end
+	expect(result(fdc, 7)[1] == 0x40, "a write to a disk that is gone")
+	expect(buffer.readu8(other, 4) == 0 and not fdc:driveDirty(0), "the next disk was written")
+end)
+
+T("a_format_that_gets_no_data_leaves_the_disk", function(expect)
+	const fdc, dma = fresh({ floppy = numbered(18) })
+	resetController(fdc)
+	wr(fdc, 2, 0x1C)
+	wr(fdc, 7, 2)
+	dma:out8(0x0A, 0x06) -- mask channel 2
+	send(fdc, 0x4D, 0x00, 2, 9, 0x54, 0xF6)
+	expect(result(fdc, 7)[2] == 0x10, "a format without DMA")
+	expect(#fdc:floppyImage(0) == 1474560, "the format changed")
+end)
+
+local function floppyMachine(floppy)
+	return Machine.new(
+		{ Memory = Memory, Cpu = Cpu, Pic = Pic, Dma = Dma, Fdc = Fdc, Cmos = Cmos },
+		{ memorySize = 1024 * 1024, floppy = floppy }
+	)
+end
+
+T("checkpoints_keep_the_disk_in_the_drive", function(expect)
+	local function boot()
+		return floppyMachine({ image = numbered(18) })
+	end
+	const live = boot()
+	live.fdc:insertFloppy(0, numbered(9), true)
+	const restored = boot()
+	Snapshot.apply(restored, Snapshot.capture(live, boot()))
+	const drive = restored.fdc.drives[1]
+	expect(drive.sectors == 9 and drive.writeProtected, "the disk's format")
+	expect(restored.fdc:floppyImage(0) == live.fdc:floppyImage(0), "the disk's contents")
+
+	live.fdc:ejectFloppy(0)
+	const empty = boot()
+	Snapshot.apply(empty, Snapshot.capture(live, boot()))
+	expect(empty.fdc.drives[1].image == nil, "the empty drive")
+end)
+
+T("an_empty_drive_is_in_the_cmos", function(expect)
+	const m = floppyMachine({})
+	m.cmos:out8(0x70, 0x10)
+	expect(m.cmos:in8(0x71) == 0x40, "drive A: is not a 1.44 MB drive")
+end)
+
 T("controller_reset_leaves_the_disk_change_line", function(expect)
 	const fdc = fresh({ floppy = makeImage() })
 	resetController(fdc)
@@ -473,6 +686,24 @@ T("clocked_commands_take_time", function(expect)
 	fdc:advance(4000)
 	expect(fdc:takeIrq() and memory:read8(0x2201) == 10, "the read never ended")
 	result(fdc, 7)
+
+	-- Two turns of the disk pass before the controller gives up.
+	wr(fdc, 7, 2)
+	send(fdc, 0x4A, 0x00)
+	fdc:advance(100000)
+	expect(not fdc:takeIrq(), "the search ended early")
+	fdc:advance(20000)
+	expect(fdc:takeIrq() and result(fdc, 7)[2] == 0x01, "the search never ended")
+
+	-- Without a disk no index hole comes by; only a reset ends the command.
+	const image = fdc.drives[1].image
+	fdc:ejectFloppy(0)
+	send(fdc, 0x4A, 0x00)
+	fdc:advance(100000000)
+	expect(rd(fdc, 4) == 0x10 and not fdc:takeIrq(), "a search ended in an empty drive")
+	expect(resetController(fdc) and rd(fdc, 4) == 0x80, "a reset did not end the search")
+	fdc:insertFloppy(0, image)
+	wr(fdc, 2, 0x1C)
 
 	send(fdc, 0x4A, 0x00)
 	wr(fdc, 2, 0x00) -- a reset drops the command

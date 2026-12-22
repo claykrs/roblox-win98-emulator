@@ -2,8 +2,9 @@
 -- Fdc.lua -- Intel 82077AA-style floppy disk controller.
 --
 -- The controller exposes the classic PC/AT ports 0x3F0-0x3F5 and 0x3F7,
--- two 3.5" 1.44 MiB drives (80 cylinders, 2 heads, 18 sectors), IRQ6 and
--- 8237 DMA channel 2. Drive images are host-provided buffers; write-back and
+-- two 3.5" 1.44 MB drives (80 cylinders, 2 heads), IRQ6 and 8237 DMA channel
+-- 2. The drives take 720 KB, 1.44 MB and DMF (1.68 MB) disks: the size of an
+-- image tells its sectors per track. Drive images are host-provided buffers; write-back and
 -- persistence remain the caller's job through the optional dirty callback.
 
 const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
@@ -16,9 +17,20 @@ Fdc.IRQ = 6
 Fdc.DMA_CHANNEL = 2
 Fdc.CYLINDERS = 80
 Fdc.HEADS = 2
-Fdc.SECTORS = 18
+Fdc.SECTORS = 18 -- per track of a 1.44 MB disk
 Fdc.SECTOR_SIZE = 512
 Fdc.DRIVE_SIZE = Fdc.CYLINDERS * Fdc.HEADS * Fdc.SECTORS * Fdc.SECTOR_SIZE
+
+-- Sectors per track by image size; any other size is laid out as a 1.44 MB disk.
+const SECTORS_BY_SIZE: { [number]: number } = {
+	[368640] = 9, -- a 360 KB disk's files copied to the first half of a 720 KB disk
+	[737280] = 9,
+	[1720320] = 21, -- DMF, Microsoft's distribution disks
+}
+-- Data rate codes (CCR and DSR bits 0-1): 9 sectors per track are recorded at
+-- 250 kbps, 18 and 21 at 500 kbps. At another rate the controller sees no marks.
+const RATE_500K = 0
+const RATE_250K = 2
 
 const REG_SRA = 0
 const REG_SRB = 1
@@ -85,6 +97,7 @@ const ST0_INVCMD = 0x80
 const ST0_RDYCHG = 0xC0
 const ST1_MA = 0x01
 const ST1_NW = 0x02
+const ST1_ND = 0x04 -- no data: the track has no such sector
 const ST1_OR = 0x10 -- overrun: DMA did not serve the request
 const CMD_MT = 0x80 -- multi-track bit of READ, WRITE and VERIFY
 const SPECIFY_ND = 0x01 -- non-DMA mode
@@ -94,6 +107,7 @@ const SPECIFY_ND = 0x01 -- non-DMA mode
 -- Windows 98's floppy driver starts waiting for it, and the driver gives up.
 const SECTOR_COUNTS = 3300
 const SEEK_COUNTS = 900
+const SEARCH_SECTORS = 2 * Fdc.SECTORS
 const MAX_SENSE = 4 -- the four drives' pending interrupts
 
 export type DirtyCallback = (drive: number, lba: number, count: number) -> ()
@@ -113,6 +127,7 @@ export type Config = {
 export type Drive = {
 	index: number,
 	image: buffer?,
+	sectors: number, -- per track, as the disk is formatted now
 	writeProtected: boolean,
 	dirtyCallback: DirtyCallback?,
 	track: number,
@@ -143,6 +158,9 @@ type Pending = {
 	formatSectors: number,
 	eot: number?,
 	multiTrack: boolean?,
+	format: number?, -- FORMAT TRACK: sectors per track the disk will have
+	diskGone: boolean?, -- the host took the disk out meanwhile
+	incomplete: boolean?, -- the track ended before the transfer did
 }
 
 export type Fdc = typeof(setmetatable(
@@ -184,11 +202,18 @@ export type Fdc = typeof(setmetatable(
 		out8: (self: Fdc, port: number, value: number) -> (),
 		advance: (self: Fdc, counts: number) -> (),
 		takeIrq: (self: Fdc) -> boolean,
+		insertFloppy: (self: Fdc, index: number, image: buffer, writeProtected: boolean?) -> (),
+		ejectFloppy: (self: Fdc, index: number) -> (),
+		floppyImage: (self: Fdc, index: number) -> string?,
 		driveDirty: (self: Fdc, index: number) -> boolean,
 		clearDriveDirty: (self: Fdc, index: number) -> (),
 	},
 	Fdc
 ))
+
+local function sectorsOf(image: buffer?): number
+	return image and SECTORS_BY_SIZE[buffer.len(image)] or Fdc.SECTORS
+end
 
 local function newDrive(
 	index: number,
@@ -199,6 +224,7 @@ local function newDrive(
 	return {
 		index = index,
 		image = image,
+		sectors = sectorsOf(image),
 		writeProtected = writeProtected == true,
 		dirtyCallback = callback,
 		track = 0,
@@ -431,7 +457,15 @@ function Fdc.advance(self: Fdc, counts: number)
 	end
 end
 
+-- The controller gives up a search when the index hole has come by twice. In
+-- an empty drive it never does: the driver has to time out and reset, which
+-- Windows 98 reports as "Not ready".
 local function failTransfer(self: Fdc, drive: Drive, st1: number)
+	if self.clocked and not drive.image then
+		self.phase = "busy"
+		self.busyCounts = math.huge
+		return
+	end
 	self.lastStatus = { 0, st1, 0 }
 	finishResult(self, {
 		bor(ST0_ABNTERM, band(drive.index, 0x03), if drive.head == 1 then 0x04 else 0),
@@ -441,7 +475,7 @@ local function failTransfer(self: Fdc, drive: Drive, st1: number)
 		drive.head,
 		drive.sector,
 		2,
-	}, true)
+	}, true, if st1 == ST1_MA or st1 == ST1_ND then SEARCH_SECTORS else 1)
 end
 
 local function successTransfer(self: Fdc, drive: Drive, sectors: number?)
@@ -457,8 +491,13 @@ local function successTransfer(self: Fdc, drive: Drive, sectors: number?)
 	}, true, sectors)
 end
 
-local function chsToLba(track: number, head: number, sector: number): number
-	return ((track * Fdc.HEADS) + head) * Fdc.SECTORS + (sector - 1)
+local function chsToLba(drive: Drive, track: number, head: number, sector: number): number
+	return ((track * Fdc.HEADS) + head) * drive.sectors + (sector - 1)
+end
+
+-- Whether the selected data rate is the one the disk was recorded at.
+local function rateMatches(self: Fdc, drive: Drive): boolean
+	return band(self.dsr, 0x03) == (if drive.sectors == 9 then RATE_250K else RATE_500K)
 end
 
 local function sectorCount(drive: Drive): number
@@ -532,10 +571,9 @@ end
 -- Sectors READ, WRITE or VERIFY reaches from (head, sector) without a terminal
 -- count: to EOT, and with MT on through side 1.
 local function sectorsToEnd(head: number, sector: number, eot: number, multiTrack: boolean): number
-	const last = math.min(eot, Fdc.SECTORS)
-	local count = math.max(1, last - sector + 1)
+	local count = math.max(1, eot - sector + 1)
 	if multiTrack and head == 0 then
-		count += last
+		count += eot
 	end
 	return count
 end
@@ -543,17 +581,18 @@ end
 -- Image sector of the index-th sector of a transfer. With MT the sector after
 -- EOT on side 0 is sector 1 of side 1.
 local function transferLba(
+	drive: Drive,
 	track: number,
 	head: number,
 	sector: number,
 	eot: number,
 	index: number
 ): number
-	const onFirstSide = math.max(1, math.min(eot, Fdc.SECTORS) - sector + 1)
+	const onFirstSide = math.max(1, eot - sector + 1)
 	if index < onFirstSide then
-		return chsToLba(track, head, sector + index)
+		return chsToLba(drive, track, head, sector + index)
 	end
-	return chsToLba(track, head + 1, index - onFirstSide + 1)
+	return chsToLba(drive, track, head + 1, index - onFirstSide + 1)
 end
 
 -- Leave the C/H/R a finished transfer reports: the sector after the last one,
@@ -568,10 +607,10 @@ local function successAfter(
 	multiTrack: boolean,
 	count: number
 )
-	const lba = transferLba(track, head, sector, eot, count - 1)
-	const lastHead = math.floor(lba / Fdc.SECTORS) % Fdc.HEADS
-	local c, h, r = track, lastHead, lba % Fdc.SECTORS + 2
-	if r > math.min(eot, Fdc.SECTORS) then
+	const lba = transferLba(drive, track, head, sector, eot, count - 1)
+	const lastHead = math.floor(lba / drive.sectors) % Fdc.HEADS
+	local c, h, r = track, lastHead, lba % drive.sectors + 2
+	if r > eot then
 		r = 1
 		if multiTrack and lastHead == 0 then
 			h = 1
@@ -602,7 +641,8 @@ local function locate(self: Fdc, write: boolean, limit: number?): Pending?
 	const multiTrack = band(self.command, CMD_MT) ~= 0
 	const drive = driveAt(self, driveIndex)
 	self.lastEot = eot
-	if not drive.image or track >= Fdc.CYLINDERS or sector < 1 or sector > Fdc.SECTORS then
+	drive.head = head
+	if not drive.image or track >= Fdc.CYLINDERS or not rateMatches(self, drive) then
 		failTransfer(self, drive, ST1_MA)
 		return nil
 	end
@@ -614,13 +654,28 @@ local function locate(self: Fdc, write: boolean, limit: number?): Pending?
 	if limit then
 		count = math.min(count, limit)
 	end
-	const lba = chsToLba(track, head, sector)
-	if transferLba(track, head, sector, eot, count - 1) >= sectorCount(drive) then
+	-- A transfer that runs past the end of a track moves the sectors that are
+	-- there first. Windows reads 18 sectors of any disk and sees by the missing
+	-- ones that it is a 720 KB one.
+	const onFirstSide = math.min(count, math.max(1, eot - sector + 1))
+	const onTrack = if sector < 1 then 0 else math.max(0, drive.sectors - sector + 1)
+	const asked = count
+	if onTrack < onFirstSide then
+		count = onTrack
+	else
+		count = math.min(count, onFirstSide + drive.sectors)
+	end
+	if count == 0 then
+		drive.sector = sector
+		failTransfer(self, drive, ST1_ND)
+		return nil
+	end
+	const lba = chsToLba(drive, track, head, sector)
+	if transferLba(drive, track, head, sector, eot, count - 1) >= sectorCount(drive) then
 		failTransfer(self, drive, ST1_MA)
 		return nil
 	end
 	drive.track = track
-	drive.head = head
 	drive.sector = sector
 	return {
 		kind = if write then "write" else "read",
@@ -635,28 +690,38 @@ local function locate(self: Fdc, write: boolean, limit: number?): Pending?
 		formatSectors = 0,
 		eot = eot,
 		multiTrack = multiTrack,
+		incomplete = count < asked,
 	}
 end
 
-local function pendingLba(pending: Pending, index: number): number
+local function pendingLba(drive: Drive, pending: Pending, index: number): number
 	return transferLba(
+		drive,
 		pending.track,
 		pending.head,
 		pending.sector,
-		pending.eot or Fdc.SECTORS,
+		pending.eot or drive.sectors,
 		index
 	)
 end
 
 local function finishTransfer(self: Fdc, pending: Pending)
+	const drive = driveAt(self, pending.driveIndex)
 	self.pending = nil
+	if pending.incomplete then
+		drive.head = math.floor(pendingLba(drive, pending, pending.count - 1) / drive.sectors)
+			% Fdc.HEADS
+		drive.sector = drive.sectors + 1
+		failTransfer(self, drive, ST1_ND)
+		return
+	end
 	successAfter(
 		self,
-		driveAt(self, pending.driveIndex),
+		drive,
 		pending.track,
 		pending.head,
 		pending.sector,
-		pending.eot or Fdc.SECTORS,
+		pending.eot or drive.sectors,
 		pending.multiTrack == true,
 		pending.count
 	)
@@ -670,7 +735,7 @@ local function storeSectors(self: Fdc, pending: Pending, data: buffer)
 		-- A terminal count inside a sector leaves the rest of it zero.
 		const size = math.min(Fdc.SECTOR_SIZE, buffer.len(data) - offset)
 		buffer.copy(piece, 0, data, offset, size)
-		const lba = pendingLba(pending, index)
+		const lba = pendingLba(drive, pending, index)
 		writeSector(drive, lba, piece)
 		markDirty(self, drive, lba, 1)
 	end
@@ -714,7 +779,7 @@ local function startReadWrite(self: Fdc, write: boolean)
 	const data = buffer.create(length)
 	for index = 0, pending.count - 1 do
 		const offset = index * Fdc.SECTOR_SIZE
-		const piece = readSector(drive, pendingLba(pending, index))
+		const piece = readSector(drive, pendingLba(drive, pending, index))
 		buffer.copy(data, offset, piece, 0, math.min(Fdc.SECTOR_SIZE, length - offset))
 	end
 	if not usesDma then
@@ -748,7 +813,13 @@ local function completePendingWrite(self: Fdc)
 		return
 	end
 	const drive = driveAt(self, pending.driveIndex)
+	if pending.diskGone then
+		self.pending = nil
+		failTransfer(self, drive, ST1_MA)
+		return
+	end
 	if pending.kind == "format" then
+		drive.sectors = pending.format or drive.sectors
 		local offset = 0
 		const fill = buffer.create(Fdc.SECTOR_SIZE)
 		buffer.fill(fill, 0, pending.fill, Fdc.SECTOR_SIZE)
@@ -757,8 +828,8 @@ local function completePendingWrite(self: Fdc)
 			const h = buffer.readu8(data, offset + 1)
 			const r = buffer.readu8(data, offset + 2)
 			offset += 4
-			if c < Fdc.CYLINDERS and h < Fdc.HEADS and r >= 1 and r <= Fdc.SECTORS then
-				const lba = chsToLba(c, h, r)
+			if c < Fdc.CYLINDERS and h < Fdc.HEADS and r >= 1 and r <= drive.sectors then
+				const lba = chsToLba(drive, c, h, r)
 				writeSector(drive, lba, fill)
 				markDirty(self, drive, lba, 1)
 			end
@@ -785,6 +856,22 @@ local function startFormat(self: Fdc)
 		failTransfer(self, drive, ST1_NW)
 		return
 	end
+	-- A disk is formatted from its first track, which sets the format of all of
+	-- them. An image of a 720 KB disk has no room for more: a real one has no
+	-- high-density coating.
+	const rate = band(self.dsr, 0x03)
+	const format = if rate == RATE_250K then 9 elseif sectors > Fdc.SECTORS then 21 else Fdc.SECTORS
+	if format ~= drive.sectors or not rateMatches(self, drive) then
+		const size = format * Fdc.HEADS * Fdc.CYLINDERS * Fdc.SECTOR_SIZE
+		if
+			(rate ~= RATE_250K and rate ~= RATE_500K)
+			or drive.track ~= 0
+			or size > buffer.len(drive.image)
+		then
+			failTransfer(self, drive, ST1_MA)
+			return
+		end
+	end
 	const length = sectors * 4
 	self.pending = {
 		kind = "format",
@@ -797,6 +884,7 @@ local function startFormat(self: Fdc)
 		sectorSize = Fdc.SECTOR_SIZE,
 		fill = fill,
 		formatSectors = sectors,
+		format = format,
 	}
 	if length == 0 then
 		self.pending = nil
@@ -880,14 +968,14 @@ local function executeCommand(self: Fdc)
 		const driveIndex = band(self.params[1], 0x03)
 		const head = band(rshift(self.params[1], 2), 0x01)
 		const drive = driveAt(self, driveIndex)
-		if not drive.image then
+		drive.head = head
+		if not drive.image or not rateMatches(self, drive) then
 			failTransfer(self, drive, ST1_MA)
 			return
 		end
-		drive.head = head
 		-- Each READ ID sees the next header pass under the head.
-		const id = drive.sector
-		drive.sector = id % Fdc.SECTORS + 1
+		const id = if drive.sector < 1 or drive.sector > drive.sectors then 1 else drive.sector
+		drive.sector = id % drive.sectors + 1
 		finishResult(self, {
 			bor(band(driveIndex, 0x03), if head == 1 then 0x04 else 0),
 			0,
@@ -1057,6 +1145,43 @@ function Fdc.takeIrq(self: Fdc): boolean
 	end
 	self.irqPending = false
 	return true
+end
+
+local function removeDisk(self: Fdc, index: number)
+	const pending = self.pending
+	if pending and pending.driveIndex == index then
+		pending.diskGone = true
+	end
+	self.drives[index + 1].image = nil
+	self:clearDriveDirty(index)
+end
+
+-- Puts a disk in the drive, in place of the one that is there. The controller
+-- reads and writes `image` itself.
+function Fdc.insertFloppy(self: Fdc, index: number, image: buffer, writeProtected: boolean?)
+	removeDisk(self, index)
+	const drive = self.drives[index + 1]
+	drive.image = image
+	drive.sectors = sectorsOf(image)
+	drive.writeProtected = writeProtected == true
+	drive.sector = 1
+	drive.mediaChanged = true
+end
+
+function Fdc.ejectFloppy(self: Fdc, index: number)
+	removeDisk(self, index)
+end
+
+-- The disk's contents for an image file. A 1.44 MB disk the guest formatted to
+-- 720 KB fills only the first half of its buffer.
+function Fdc.floppyImage(self: Fdc, index: number): string?
+	const drive = self.drives[index + 1]
+	const image = drive.image
+	if not image then
+		return nil
+	end
+	const size = drive.sectors * Fdc.HEADS * Fdc.CYLINDERS * Fdc.SECTOR_SIZE
+	return buffer.readstring(image, 0, math.min(size, buffer.len(image)))
 end
 
 function Fdc.driveDirty(self: Fdc, index: number): boolean

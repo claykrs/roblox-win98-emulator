@@ -23,7 +23,8 @@ min in Studio Play) and runs Explorer, the PS/2 mouse, the PCI VGA and PIIX IDE
 drivers, Sound Blaster 16 WAV and MIDI (OPL3) playback with working volume controls, Sound Blaster sound from DOS programs, MS-DOS mode and back, the PC speaker, data and audio CDs with eject, and the NE2000 network (DHCP lease,
 `ping`, Internet Explorer over HTTP from the virtual ISP), COM1 and LPT1
 from an MS-DOS Prompt, modem detection on COM1, printing from Windows
-applications, and a joystick on the gameport. See the README
+applications, a joystick on the gameport, floppies of every 3.5-inch
+format, ScanDisk and Disk Defragmenter. See the README
 status table; the sections below are the bring-up history.
 
 ## Bring-up history
@@ -153,11 +154,8 @@ Windows media is **not** committed. Supply it locally:
   `41c1608`. SeaBIOS's `INT 15h/AH=86h` uses the MC146818 periodic interrupt;
   the CMOS now exposes status A/B/C, sets PF and raises IRQ8 while PIE is
   enabled. The stock ISO proceeds to MSCDEX/Setup.
-- **Formatting/CAB copy:** formatting completes and the CAB copy writes files
-  through `COMM.DRV`; the next step fails in the guest CAB/file-write
-  completion path, leaving `GDI.EXE` zero-length and a short `AH=40`
-  completion count. `FF39` is resident IO.SYS, not an overlay. This is the
-  active Setup blocker.
+- **Formatting/CAB copy:** fixed in `63caa8b` (CMPS/SCAS flag width, see
+  above). The CAB copy had left `GDI.EXE` empty and reported a short write.
 - **Cold boot after partition restart:** fixed in `c5be06b`. `Ide.softReset`/
   SRST clears the stale OAKCDROM probe ERR and reloads signatures; Machine
   resets both IDE channels on an INT 19 attempt or a return to `F000:FFF0`.

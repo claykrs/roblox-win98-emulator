@@ -61,7 +61,7 @@ export type NetworkConfig = {
 }
 
 export type FloppyConfig = {
-	image: buffer?,
+	image: buffer?, -- nil: the drive is there, without a disk in it
 	writeProtected: boolean?,
 	dirty: ((drive: number, lba: number, count: number) -> ())?,
 }
@@ -533,10 +533,10 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	end
 	if deps.Cmos then
 		local floppyType = 0
-		if cfg.floppy and cfg.floppy.image then
+		if cfg.floppy then
 			floppyType = bor(floppyType, 0x40) -- drive A: 1.44M
 		end
-		if cfg.floppy1 and cfg.floppy1.image then
+		if cfg.floppy1 then
 			floppyType = bor(floppyType, 0x04) -- drive B: 1.44M
 		end
 		-- Primary master disk geometry as IDENTIFY reports it (16 heads, 63

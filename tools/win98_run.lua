@@ -18,7 +18,9 @@
 -- to a file when the run ends (the END line always prints both totals).
 -- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav, PATH.cd.wav and PATH.speaker.wav (gaps left out).
 -- Sound at another rate than the source's first goes to its own file, such as PATH.dsp-8000.wav.
--- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
+-- --insert-floppy PATH: put another disk image (720 KB, 1.44 MB or DMF) in drive A: after loading.
+-- --protect-floppy 1: slide its write-protect tab. --eject-floppy 1: leave drive A: empty.
+-- --floppy-out PATH: write the disk in drive A: to an image file when the run ends.
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --midi PATH: write what the guest sent to the MIDI port (MPU-401, 330h) to a standard MIDI file.
 -- --joystick X,Y,BUTTONS: plug in a joystick: positions in percent (-100 left or up, 100 right or down), button 1 is 1, 2 is 2, 3 is 4, 4 is 8. {JOY:X,Y,BUTTONS} in --keys moves it.
@@ -420,10 +422,11 @@ if opts.load then
 		print(("RTC set to %s"):format(tostring(opts.rtcDate)))
 	end
 	if opts.insertFloppy then
-		const drive = m.fdc.drives[1]
-		-- Into the existing buffer, so that a checkpoint saves it.
-		buffer.writestring(drive.image, 0, fs.readFile(tostring(opts.insertFloppy)))
-		drive.mediaChanged = true
+		const image = buffer.fromstring(fs.readFile(tostring(opts.insertFloppy)))
+		m.fdc:insertFloppy(0, image, opts.protectFloppy ~= nil)
+	end
+	if opts.ejectFloppy then
+		m.fdc:ejectFloppy(0)
 	end
 	if opts.insertCd then
 		m.ide:insertCd(readCd(tostring(opts.insertCd)))
@@ -2605,6 +2608,12 @@ end
 if opts.endText then
 	print("-- text screen at end --")
 	print(m:outputText())
+end
+if opts.floppyOut then
+	const disk = m.fdc:floppyImage(0)
+	assert(disk, "--floppy-out: no disk in drive A:")
+	fs.writeFile(tostring(opts.floppyOut), disk)
+	print(("FLOPPY: %d bytes"):format(#disk))
 end
 const com1Text, lptText = table.concat(com1Out), table.concat(lptOut)
 if opts.midi then

@@ -236,10 +236,8 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 			return "ERR bad key"
 		elseif verb == "swap" then
 			local image = machine.floppyDisks and machine.floppyDisks[a]
-			local drive = machine.fdc and machine.fdc.drives[1]
-			if image and drive then
-				drive.image = image
-				drive.mediaChanged = true
+			if image and machine.fdc then
+				machine.fdc:insertFloppy(0, image)
 				return "swap " .. a
 			end
 			return "ERR swap " .. tostring(a)
@@ -394,8 +392,7 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 					end
 					local drive = machine.fdc.drives[1]
 					if image and drive and drive.image ~= image then
-						drive.image = image
-						drive.mediaChanged = true
+						machine.fdc:insertFloppy(0, image)
 					end
 				end
 			end
