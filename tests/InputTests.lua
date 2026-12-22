@@ -38,7 +38,14 @@ const Enum = {
 		MouseButton3 = "MouseButton3",
 		MouseMovement = "MouseMovement",
 		Keyboard = "Keyboard",
+		Gamepad1 = "Gamepad1",
 	},
+	UserInputState = { Begin = "Begin", Change = "Change", End = "End" },
+	KeyCode = setmetatable({}, {
+		__index = function(_, name)
+			return name
+		end,
+	}),
 	MouseBehavior = { Default = "Default", LockCenter = "LockCenter" },
 }
 
@@ -59,6 +66,13 @@ local function setup()
 	end
 	function uis:IsMouseButtonPressed(inputType)
 		return self.pressed[inputType] == true
+	end
+	-- uis.pad: what GetGamepadState returns; nil while no gamepad is connected.
+	function uis:GetGamepadConnected()
+		return self.pad ~= nil
+	end
+	function uis:GetGamepadState()
+		return self.pad
 	end
 	function uis:GetFocusedTextBox()
 		return nil
@@ -236,6 +250,45 @@ T("capture_is_reasserted_after_a_camera_script", function(expect)
 	uis.MouseBehavior = "Default"
 	input:Step()
 	expect(uis.MouseBehavior == "LockCenter", "lock lost")
+end)
+
+T("gamepad_is_the_guest_joystick", function(expect)
+	const input, uis = setup()
+	const calls = {}
+	input.Machine.setJoystick = function(_, axes, held)
+		table.insert(calls, { axes = axes, held = held })
+	end
+	local function part(key, state, x, y)
+		const magnitude = math.sqrt((x or 0) ^ 2 + (y or 0) ^ 2)
+		const position = { X = x or 0, Y = y or 0, Magnitude = magnitude }
+		return { KeyCode = key, UserInputState = state, Position = position }
+	end
+	local function polled(...)
+		uis.pad = { ... }
+		input:Step()
+		const last = calls[#calls]
+		return table.concat(last.axes, " ") .. " / " .. last.held
+	end
+	input:Step()
+	expect(#calls == 0, "no gamepad, no joystick")
+	local got = polled(
+		part("Thumbstick1", "Change", 0.5, 0.75),
+		part("Thumbstick2", "Change", 0.05, 0.05),
+		part("ButtonA", "Begin"),
+		part("ButtonB", "End"),
+		part("ButtonY", "Begin")
+	)
+	expect(got == "0.5 -0.75 0 0 / 9", "stick: " .. got)
+	got = polled(
+		part("Thumbstick1", "End", 0, 0),
+		part("DPadLeft", "Begin"),
+		part("DPadDown", "Begin")
+	)
+	expect(got == "-1 1 0 0 / 0", "D-pad: " .. got)
+	uis.pad = nil
+	input:Step()
+	input:Step()
+	expect(#calls == 3 and calls[3].axes == nil, "unplugged once")
 end)
 
 return TESTS

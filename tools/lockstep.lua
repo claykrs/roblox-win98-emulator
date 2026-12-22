@@ -35,6 +35,7 @@ local modules = {
 	Xms = require("../core/Xms"),
 	Uart = require("../core/Uart"),
 	Lpt = require("../core/Lpt"),
+	Gameport = require("../core/Gameport"),
 }
 
 local snap = process.args[1]

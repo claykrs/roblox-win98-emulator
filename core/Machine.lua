@@ -47,6 +47,7 @@ export type Deps = {
 	Xms: any?,
 	Uart: any?,
 	Lpt: any?,
+	Gameport: any?,
 }
 
 export type NetworkConfig = {
@@ -120,6 +121,7 @@ export type Machine = typeof(setmetatable(
 		xms: any?,
 		uart: any?,
 		lpt: any?,
+		gameport: any?,
 		exitCode: number?,
 		config: Config,
 		pciAddress: number,
@@ -657,6 +659,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 	if deps.Lpt then
 		self.lpt = deps.Lpt.new(cfg.printer)
 	end
+	if deps.Gameport then
+		self.gameport = deps.Gameport.new()
+	end
 	self.pciAddress = 0
 	self.vgaBar = 0xE0000000
 	self.cirrusBar0 = 0
@@ -830,6 +835,9 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if self.lpt and port >= 0x378 and port <= 0x37A then
 				return self.lpt:in8(port)
+			end
+			if self.gameport and port >= 0x200 and port <= 0x207 then
+				return self.gameport:read(self.cpu.tsc / self.timerDivisor)
 			end
 			return 0xFF
 		end,
@@ -1059,6 +1067,10 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if self.lpt and port >= 0x378 and port <= 0x37A then
 				self.lpt:out8(port, value)
+				return
+			end
+			if self.gameport and port >= 0x200 and port <= 0x207 then
+				self.gameport:fire(self.cpu.tsc / self.timerDivisor)
 			end
 		end,
 		out16 = function(port: number, value: number)
@@ -1209,6 +1221,9 @@ function Machine.reset(self: Machine)
 	end
 	if self.lpt then
 		self.lpt:reset()
+	end
+	if self.gameport then
+		self.gameport:reset()
 	end
 	self.sb16Clock = 0
 	self.ppi = 0
@@ -1543,6 +1558,13 @@ end
 function Machine.mouseMove(self: Machine, dx: number, dy: number, buttons: number?)
 	if self.kbc then
 		self.kbc:mouseMove(dx, dy, buttons)
+	end
+end
+
+-- See Gameport.set: positions -1 to 1, or nil to unplug the joystick.
+function Machine.setJoystick(self: Machine, positions: { number }?, buttons: number?)
+	if self.gameport then
+		self.gameport:set(positions, buttons)
 	end
 end
 

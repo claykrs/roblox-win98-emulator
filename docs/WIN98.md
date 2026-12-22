@@ -22,8 +22,8 @@ Done: Windows 98 SE installs, cold-boots to the desktop (under 5 min headless, u
 min in Studio Play) and runs Explorer, the PS/2 mouse, the PCI VGA and PIIX IDE
 drivers, Sound Blaster 16 WAV and MIDI (OPL3) playback with working volume controls, Sound Blaster sound from DOS programs, MS-DOS mode and back, the PC speaker, data and audio CDs with eject, and the NE2000 network (DHCP lease,
 `ping`, Internet Explorer over HTTP from the virtual ISP), COM1 and LPT1
-from an MS-DOS Prompt, modem detection on COM1, and printing from Windows
-applications. See the README
+from an MS-DOS Prompt, modem detection on COM1, printing from Windows
+applications, and a joystick on the gameport. See the README
 status table; the sections below are the bring-up history.
 
 ## Bring-up history

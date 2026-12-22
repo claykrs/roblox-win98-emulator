@@ -28,6 +28,7 @@ const Isp = require("../core/Isp")
 const Xms = require("../core/Xms")
 const Uart = require("../core/Uart")
 const Lpt = require("../core/Lpt")
+const Gameport = require("../core/Gameport")
 const Machine = require("../core/Machine")
 
 const BIOS_PATH = "roms/bios-256k.bin"
@@ -107,6 +108,7 @@ const machine = Machine.new({
 	Xms = Xms,
 	Uart = Uart,
 	Lpt = Lpt,
+	Gameport = Gameport,
 }, {
 	memorySize = 32 * 1024 * 1024,
 	cpu = { cpuLevel = "486" },

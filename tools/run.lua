@@ -20,6 +20,7 @@ local Fdc = require("../core/Fdc")
 local Xms = require("../core/Xms")
 local Uart = require("../core/Uart")
 local Lpt = require("../core/Lpt")
+local Gameport = require("../core/Gameport")
 local Ne2000 = require("../core/Ne2000")
 local Isp = require("../core/Isp")
 local Machine = require("../core/Machine")
@@ -36,6 +37,7 @@ local cdAudioTests = require("../tests/CdAudioTests")
 local kbcTests = require("../tests/KbcTests")
 local uartTests = require("../tests/UartTests")
 local lptTests = require("../tests/LptTests")
+local gameportTests = require("../tests/GameportTests")
 local ne2000Tests = require("../tests/Ne2000Tests")
 local ispTests = require("../tests/IspTests")
 local vgaSinkTests = require("../tests/VgaSinkTests")
@@ -76,6 +78,7 @@ const deps = {
 	Xms = Xms,
 	Uart = Uart,
 	Lpt = Lpt,
+	Gameport = Gameport,
 }
 
 local passed, failures = 0, {}
@@ -130,6 +133,7 @@ runDirectSuite("cdaudio", cdAudioTests)
 runDirectSuite("kbc", kbcTests)
 runDirectSuite("uart", uartTests)
 runDirectSuite("lpt", lptTests)
+runDirectSuite("gameport", gameportTests)
 runDirectSuite("ne2000", ne2000Tests)
 runDirectSuite("isp", ispTests)
 runDirectSuite("vga", vgaSinkTests)

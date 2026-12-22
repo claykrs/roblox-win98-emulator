@@ -637,3 +637,9 @@ branch with natural lowercase messages.
 - **Disks installed before this** have the card without the port, and a cold boot alone does not add it. In Device Manager, Sound Blaster 16, Resources: clear "Use automatic settings" and choose "Basic configuration 6" (220h, 330h, 388h, IRQ 5, DMA 1 and 5). No restart is needed.
 - **Not checked:** whether a new Windows installation finds the port by itself; MIDI input is covered by unit tests only.
 - **OpenGL:** the 3D Pipes, 3D Maze and 3D Flying Objects screen savers run and look right. They needed no change.
+
+## Update (2026-12-22, joystick)
+- **Gameport at 200h-207h:** Windows had a "Gameport Joystick" device loaded, but nothing answered its port. `core/Gameport.lua` has the four one-shot axis timers and four buttons. The timers run on the CPU's instruction count, not on the 32-step device pass, so a program counting reads in a loop gets the same number each time.
+- **Host side:** `Machine:setJoystick`; the first gamepad in Roblox (left stick or D-pad, right stick as axes 3 and 4, A B X Y as buttons 1-4); `win98_run --joystick X,Y,BUTTONS` and `{JOY:X,Y,BUTTONS}` in `--keys`; `joy X Y BUTTONS` for the Studio shell's `RvpcCmd`.
+- **Checked in Windows 98:** Game Controllers accepts a "2-axis, 4-button joystick", and its Test page shows the centre, the bottom left corner and buttons 1 and 3 as the host sets them, without calibration. In an MS-DOS Prompt a loop on port 201h read X = 253 and Y = 6 (stick at 50%, -100%) eight times out of eight.
+- **Limits:** SeaBIOS has no INT 15h/84h, so programs that ask the BIOS for the joystick get "unsupported"; most read the port. Axes 3 and 4 are only unit-tested.

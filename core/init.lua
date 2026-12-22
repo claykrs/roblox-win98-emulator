@@ -27,6 +27,7 @@ Rvpc.Isp = require(script.Isp)
 Rvpc.Xms = require(script.Xms)
 Rvpc.Uart = require(script.Uart)
 Rvpc.Lpt = require(script.Lpt)
+Rvpc.Gameport = require(script.Gameport)
 Rvpc.Machine = require(script.Machine)
 
 return Rvpc

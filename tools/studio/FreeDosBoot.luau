@@ -34,6 +34,7 @@ return function(Rvpc: any)
 		Xms = Rvpc.Xms,
 		Uart = Rvpc.Uart,
 		Lpt = Rvpc.Lpt,
+		Gameport = Rvpc.Gameport,
 	}, {
 		memorySize = 16 * 1024 * 1024,
 		cpu = { cpuLevel = "486" },

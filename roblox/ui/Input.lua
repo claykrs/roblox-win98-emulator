@@ -20,6 +20,10 @@
 -- is not forwarded. While captured every press and release goes to the guest,
 -- and Step() also polls the button state so a dropped event cannot leave the
 -- guest without a click or with a stuck button.
+--
+-- The first gamepad is the joystick on the guest's gameport: the left stick or
+-- the D-pad is X and Y, the right stick the third and fourth axis, and A, B, X
+-- and Y are buttons 1 to 4.
 
 const UserInputService = game:GetService("UserInputService")
 
@@ -41,6 +45,15 @@ const MOUSE_BUTTONS = {
 	[Enum.UserInputType.MouseButton1] = BUTTON_LEFT,
 	[Enum.UserInputType.MouseButton2] = BUTTON_RIGHT,
 	[Enum.UserInputType.MouseButton3] = BUTTON_MIDDLE,
+}
+
+const GAMEPAD = Enum.UserInputType.Gamepad1
+const DEAD_ZONE = 0.12
+const PAD_BUTTONS = {
+	[Enum.KeyCode.ButtonA] = 1,
+	[Enum.KeyCode.ButtonB] = 2,
+	[Enum.KeyCode.ButtonX] = 4,
+	[Enum.KeyCode.ButtonY] = 8,
 }
 
 export type Options = {
@@ -114,6 +127,40 @@ local function polledButtons(): number
 	return mask
 end
 
+-- The four axes (right and down positive) and the buttons of the gamepad.
+local function readGamepad(): ({ number }, number)
+	const axes = { 0, 0, 0, 0 }
+	local buttons = 0
+	const pad = { 0, 0 }
+	for _, input in UserInputService:GetGamepadState(GAMEPAD) do
+		const key = input.KeyCode
+		const down = input.UserInputState ~= Enum.UserInputState.End
+		if key == Enum.KeyCode.Thumbstick1 or key == Enum.KeyCode.Thumbstick2 then
+			if input.Position.Magnitude > DEAD_ZONE then
+				const first = if key == Enum.KeyCode.Thumbstick1 then 1 else 3
+				axes[first] = input.Position.X
+				axes[first + 1] = -input.Position.Y
+			end
+		elseif down and PAD_BUTTONS[key] then
+			buttons += PAD_BUTTONS[key]
+		elseif down and key == Enum.KeyCode.DPadLeft then
+			pad[1] -= 1
+		elseif down and key == Enum.KeyCode.DPadRight then
+			pad[1] += 1
+		elseif down and key == Enum.KeyCode.DPadUp then
+			pad[2] -= 1
+		elseif down and key == Enum.KeyCode.DPadDown then
+			pad[2] += 1
+		end
+	end
+	for index = 1, 2 do
+		if pad[index] ~= 0 then
+			axes[index] = pad[index]
+		end
+	end
+	return axes, buttons
+end
+
 function Input.new(options: Options?): Input
 	const cfg = options or {}
 	const self = setmetatable({}, Input) :: any
@@ -132,6 +179,7 @@ function Input.new(options: Options?): Input
 	self._accX = 0
 	self._accY = 0
 	self._skipMouse = 0
+	self._gamepad = false
 	self._connections = {}
 	self._destroyed = false
 	self._savedBehavior = UserInputService.MouseBehavior
@@ -235,6 +283,7 @@ function Input.Step(self: Input)
 	if not self.Enabled or self._destroyed or not self.Machine then
 		return
 	end
+	self:_pollGamepad()
 	if not self.Captured then
 		self:_flushMotion(false)
 		return
@@ -370,6 +419,16 @@ function Input._key(self: any, scancode: number, down: boolean)
 			sendKey(self.Machine, scancode, false)
 		end
 	end
+end
+
+function Input._pollGamepad(self: any)
+	const connected = UserInputService:GetGamepadConnected(GAMEPAD)
+	if connected then
+		self.Machine:setJoystick(readGamepad())
+	elseif self._gamepad then
+		self.Machine:setJoystick(nil)
+	end
+	self._gamepad = connected
 end
 
 function Input._setButtons(self: any, buttons: number)

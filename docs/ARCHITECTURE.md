@@ -10,7 +10,7 @@ CPU (386/486)
 Memory (32–64 MB) + ROM (SeaBIOS)
   | ISA/PCI bus
 Chipset: 8259 PIC x2, 8254 PIT, 8237 DMA, CMOS/RTC, A20, PCI config
-Devices: VGA, IDE, ATAPI CD, PS/2, UART, LPT, SB16, NE2000
+Devices: VGA, IDE, ATAPI CD, PS/2, UART, LPT, gameport, SB16, NE2000
 ```
 
 Physical memory is a flat byte buffer up to the configured size. The first
@@ -105,12 +105,20 @@ PCI/ACPI behavior.
   gives the source ("dsp", "fm", "cd" or "speaker"), rate, channels and bits
   (`Sb16.Format`).
 
+## Joystick
+
+- `Gameport`: 200h-207h. A write starts one timer per axis, which runs for
+  24.2 us + 11 us per kOhm of guest time; unconnected axes never finish, so an
+  empty port reads FFh. The host calls `Machine:setJoystick({ x, y, x2, y2 },
+  buttons)` with positions from -1 to 1, or `setJoystick(nil)` to unplug it.
+  `roblox/ui/Input.lua` feeds it from the first gamepad.
+
 ## Host interface
 
 `Machine.new(deps, config)` receives:
 
 - `Memory`, `Cpu`, `Vga`, `Pic`, `Pit`, `Cmos`, `FwCfg`, `Ide`, `Ne2000`,
-  `Uart`, `Lpt`
+  `Uart`, `Lpt`, `Gameport`
 - `config.serial`, `config.printer`, `config.disk`, `config.network`,
   `config.audioSink`, `config.logger`, `config.rom`, `config.vgaRom`
 

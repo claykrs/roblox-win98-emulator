@@ -21,6 +21,7 @@
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --midi PATH: write what the guest sent to the MIDI port (MPU-401, 330h) to a standard MIDI file.
+-- --joystick X,Y,BUTTONS: plug in a joystick: positions in percent (-100 left or up, 100 right or down), button 1 is 1, 2 is 2, 3 is 4, 4 is 8. {JOY:X,Y,BUTTONS} in --keys moves it.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
@@ -50,6 +51,7 @@ local Isp = require("../core/Isp")
 local Xms = require("../core/Xms")
 local Uart = require("../core/Uart")
 local Lpt = require("../core/Lpt")
+local Gameport = require("../core/Gameport")
 local Machine = require("../core/Machine")
 local Snapshot = require("../core/Snapshot")
 
@@ -219,6 +221,7 @@ local function build()
 		Xms = Xms,
 		Uart = Uart,
 		Lpt = Lpt,
+		Gameport = Gameport,
 	}, {
 		memorySize = 32 * 1024 * 1024,
 		cpu = { cpuLevel = "486" },
@@ -818,6 +821,20 @@ local keyQueue: { { number } } = {}
 local keyMode: { [number]: string } = {}
 local mouseArgs: { [number]: { number } } = {}
 local mousePending: { { number } } = {}
+type Joystick = { axes: { number }, buttons: number }
+local joyArgs: { [number]: Joystick } = {}
+-- "X,Y" or "X,Y,BUTTONS", positions in percent.
+local function joystick(spec: string): Joystick
+	const x, y, buttons = string.match(spec, "^(%-?%d+),(%-?%d+),?(%d*)$")
+	return {
+		axes = { assert(tonumber(x)) / 100, assert(tonumber(y)) / 100 },
+		buttons = tonumber(buttons) or 0,
+	}
+end
+if opts.joystick then
+	const stick = joystick(tostring(opts.joystick))
+	m:setJoystick(stick.axes, stick.buttons)
+end
 if opts.keys then
 	local text = tostring(opts.keys)
 	local i = 1
@@ -833,7 +850,11 @@ if opts.keys then
 			-- set the buttons (1 left, 2 right); split into packets of at most 4. dx/dy are screen pixels: Windows 98 moves the pointer two
 			-- pixels per count at its default speed, so the runner sends half as many counts.
 			local mdx, mdy, mb = string.match(name, "^MOUSE:(%-?%d+),(%-?%d+),?(%d*)$")
-			if mdx then
+			local joy = string.match(name, "^JOY:(.+)$")
+			if joy then
+				table.insert(keyQueue, {})
+				joyArgs[#keyQueue] = joystick(joy)
+			elseif mdx then
 				table.insert(keyQueue, {})
 				keyMode[#keyQueue] = "MOUSE"
 				mouseArgs[#keyQueue] =
@@ -2355,6 +2376,10 @@ local function advance(limit)
 		if keyIndex <= #keyQueue and st.executed >= keysAt and #mousePending == 0 then
 			local combo = keyQueue[keyIndex]
 			const move = mouseArgs[keyIndex]
+			const stick = joyArgs[keyIndex]
+			if stick then
+				m:setJoystick(stick.axes, stick.buttons)
+			end
 			if move then
 				local dx, dy = move[1] // 2, move[2] // 2
 				repeat

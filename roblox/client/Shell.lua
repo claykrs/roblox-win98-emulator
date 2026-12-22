@@ -206,6 +206,13 @@ function Shell.start(Rvpc: any, RvpcUi: any, options: Options?): Shell?
 			input:_mouseDelta(tonumber(dx), tonumber(dy))
 			return "move " .. dx .. " " .. dy
 		end
+		-- joy X Y [BUTTONS]: hold the guest's joystick there (percent, 100 is
+		-- right or down), for a host without a gamepad.
+		const jx, jy, pressed = string.match(command, "^joy (%-?%d+) (%-?%d+) ?(%d*)$")
+		if jx and machine then
+			machine:setJoystick({ tonumber(jx) / 100, tonumber(jy) / 100 }, tonumber(pressed) or 0)
+			return "joy " .. jx .. " " .. jy
+		end
 		local verb, a = string.match(command, "^(%a+) (%S+)$")
 		if not verb then
 			verb = string.match(command, "^(%a+)$")
