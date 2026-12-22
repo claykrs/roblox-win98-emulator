@@ -290,7 +290,14 @@ local function walk(
 					end
 				else
 					local r = ref[k]
-					if typeof(r) == "buffer" and buffer.len(r) == buffer.len(v) then
+					-- A buffer the fresh machine shares with another field, such
+					-- as a floppy swapped for the one in the drive, is stored
+					-- whole: a diff would be written into both.
+					if
+						typeof(r) == "buffer"
+						and buffer.len(r) == buffer.len(v)
+						and canonRef[r].key == here
+					then
 						emitBufferDiff(path, v, r, out)
 					else
 						emitSet(path, v, out)

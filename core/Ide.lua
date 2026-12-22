@@ -1968,9 +1968,13 @@ function Ide.in8(self: Ide, port: number): number
 		-- alternate status) with 00h, so BSY reads clear. Floating 0xFF here
 		-- made SeaBIOS wait out BSY after probing the empty slave and fail
 		-- "could not read the boot disk" on a hard disk with no CD-ROM slave.
+		-- Nothing answers for an absent device 0, but the host's pull-down on
+		-- DD7 keeps BSY clear: 7Fh. With 00h Windows 98 took a CD-ROM alone as
+		-- the slave for two drives and waited for the missing one's IDENTIFY;
+		-- with FFh SeaBIOS waited out BSY.
 		const other = if self.selected == self.master then self.slave else self.master
 		if other.present and (port == self.base + 7 or port == self.altBase) then
-			return 0x00
+			return if other == self.master then 0x00 else 0x7F
 		end
 		return 0xFF
 	end

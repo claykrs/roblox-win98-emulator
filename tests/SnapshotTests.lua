@@ -105,6 +105,27 @@ return {
 		end,
 	},
 	{
+		-- Drive A: holds one of the disks on the shelf; the guest gets the other.
+		name = "swapped_buffers_keep_their_own_contents",
+		run = function(expect)
+			local function shelf()
+				local first, second = buffer.create(8192), buffer.create(8192)
+				buffer.fill(first, 0, 1)
+				buffer.fill(second, 0, 2)
+				return { drive = { image = first }, floppies = { a = first, b = second } }
+			end
+			local live = shelf()
+			live.drive.image = live.floppies.b
+			buffer.writeu8(live.floppies.b, 5000, 9)
+			local target = shelf()
+			Snapshot.apply(target, Snapshot.capture(live, shelf()))
+			expect(target.drive.image == target.floppies.b, "the drive holds the second disk")
+			expect(buffer.readu8(target.floppies.a, 5000) == 1, "the first disk is unchanged")
+			expect(buffer.readu8(target.floppies.b, 5000) == 9, "the second disk keeps its write")
+			expect(buffer.readu8(target.floppies.b, 0) == 2, "and its own contents")
+		end,
+	},
+	{
 		name = "unchanged_machine_produces_an_empty_delta",
 		run = function(expect)
 			local blob = Snapshot.capture(build(), build())

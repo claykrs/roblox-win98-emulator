@@ -21,6 +21,8 @@
 -- --hdd2 PATH: a second hard disk, alone on the secondary IDE channel. Like --hdd, it must be the image
 -- the checkpoint was taken on; added to one without it, it needs --reset-after-load 1 to be found.
 -- --hdd2-out PATH: write its contents to an image file when the run ends.
+-- --iso2 PATH: a second CD-ROM drive, the slave on the secondary IDE channel, with this .iso or .cue in it. Added to a
+-- checkpoint without it, it needs --reset-after-load 1 to be found.
 -- --insert-floppy PATH: put another disk image (720 KB, 1.44 MB or DMF) in drive A: after loading.
 -- --protect-floppy 1: slide its write-protect tab. --eject-floppy 1: leave drive A: empty.
 -- --floppy-out PATH: write the disk in drive A: to an image file when the run ends.
@@ -28,7 +30,8 @@
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --midi PATH: write what the guest sent to the MIDI port (MPU-401, 330h) to a standard MIDI file.
 -- --joystick X,Y,BUTTONS: plug in a joystick: positions in percent (-100 left or up, 100 right or down), button 1 is 1, 2 is 2, 3 is 4, 4 is 8. {JOY:X,Y,BUTTONS} in --keys moves it.
--- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
+-- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks. --insert-cd2 PATH: the one in
+-- the second drive.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
@@ -244,6 +247,7 @@ local function build()
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
 		hdd2 = if opts.hdd2 then buffer.fromstring(fs.readFile(tostring(opts.hdd2))) else nil,
 		cdrom = readCd(opts.iso),
+		cdrom2 = if opts.iso2 then readCd(tostring(opts.iso2)) else nil,
 		floppy = if bootImage then { image = bootImage } else nil,
 		audioSink = function(samples: buffer, format: any)
 			audioBytes += buffer.len(samples)
@@ -436,6 +440,9 @@ if opts.load then
 	end
 	if opts.insertCd then
 		m.ide:insertCd(readCd(tostring(opts.insertCd)))
+	end
+	if opts.insertCd2 then
+		m.ide2:insertCd(readCd(tostring(opts.insertCd2)))
 	end
 	-- --reset-after-load 1: press the reset button on the loaded state (disks keep their contents).
 	if opts.resetAfterLoad then
