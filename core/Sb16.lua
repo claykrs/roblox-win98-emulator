@@ -1,10 +1,11 @@
 --!strict
 -- Sb16.lua -- practical ISA Sound Blaster 16 subset.
 --
--- DSP reset/commands, mixer registers, FM register latches and 8- and 16-bit
--- DMA playback are modelled. FM synthesis and audio mixing are host concerns;
--- the injected sink receives each block as unsigned 8-bit samples. Playback is
--- pumped synchronously or by the machine's periodic tick.
+-- DSP commands, mixer registers, 8- and 16-bit DMA playback and the OPL3 FM
+-- chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
+-- samples with a Format saying where they come from; mixing the DSP and FM
+-- streams is left to the host. DMA moves in guest time, driven by the machine's
+-- periodic tick. There is no microphone: recording returns silence.
 
 const band, bor, lshift = bit32.band, bit32.bor, bit32.lshift
 
@@ -24,6 +25,7 @@ const PARAM_COUNTS: { [number]: number } = {
 	[0xF9] = 1, -- DSP internal RAM read
 	[0x10] = 1, -- direct DAC
 	[0x14] = 2, -- single-cycle 8-bit DMA
+	[0x24] = 2, -- single-cycle 8-bit recording
 	[0x80] = 2, -- silence
 	[0xE0] = 1, -- identification: answers the complement
 	[0xE4] = 1, -- write test register
@@ -44,13 +46,29 @@ end
 -- The machine calls tick() once per this many PIT input clocks.
 const TICK_SECONDS = 1024 / 1193182
 
+-- DMA is moved in slices of this length, short enough for the DMA counters to
+-- serve as a play position.
+const SLICE_SECONDS = 1 / 250
+-- FM is rendered at the latest after this many frames.
+const FM_FRAMES = 512
+
+-- Samples are WAV-style: unsigned 8-bit or signed 16-bit little-endian,
+-- interleaved. The table is reused, so a sink must not keep it.
+export type Format = {
+	source: string, -- "dsp" or "fm"
+	rate: number, -- frames per second; 0 when the guest set none
+	channels: number,
+	bits: number,
+}
+
 export type Config = {
+	fm: any?, -- an Opl3
 	base: number?,
 	irq: number?,
 	dma: any?,
 	dmaChannel: number?,
 	dma16Channel: number?,
-	sink: ((samples: buffer) -> ())?,
+	sink: ((samples: buffer, format: Format) -> ())?,
 }
 
 const Sb16 = {}
@@ -63,7 +81,11 @@ export type Sb16 = typeof(setmetatable(
 		dma: any?,
 		dmaChannel: number,
 		dma16Channel: number?, -- nil: 16-bit transfers use the 8-bit channel
-		sink: (samples: buffer) -> (),
+		sink: (samples: buffer, format: Format) -> (),
+		format: Format,
+		fmFormat: Format,
+		fm: any?,
+		fmFrames: number, -- FM frames due but not rendered yet
 		resetHeld: boolean,
 		readQueue: { number },
 		readHead: number,
@@ -74,11 +96,9 @@ export type Sb16 = typeof(setmetatable(
 		versionMinor: number,
 		mixerAddress: number,
 		mixerRegs: { [number]: number },
-		fmAddress: number,
-		fmRegs: { [number]: number },
 		speakerOn: boolean,
-		timeConstant: number,
 		sampleRate: number,
+		rateIsBytes: boolean, -- set by a time constant, which counts both channels
 		blockSize: number,
 		remaining: number,
 		active: boolean,
@@ -90,7 +110,9 @@ export type Sb16 = typeof(setmetatable(
 		sixteen: boolean, -- the current transfer moves 16-bit samples
 		signed: boolean,
 		frameBytes: number, -- bytes per sample frame of the current transfer
-		elapsed: number, -- seconds since the current block started
+		due: number, -- bytes the sample clock owes the current transfer
+		recording: boolean,
+		silent: boolean, -- 80h: a block without DMA
 		testRegister: number,
 		aspRegs: { [number]: number }, -- the DSP's ASP register file (0Eh/0Fh)
 		lastCommand: number,
@@ -100,11 +122,15 @@ export type Sb16 = typeof(setmetatable(
 		resetDsp: (self: Sb16) -> (),
 		executeCommand: (self: Sb16, command: number, params: { number }) -> (),
 		takeIrq: (self: Sb16) -> boolean,
-		pump: (self: Sb16) -> number,
+		pump: (self: Sb16, limit: number?) -> number,
 		tick: (self: Sb16) -> number,
 	},
 	Sb16
 ))
+
+local function word(low: number, high: number): number
+	return bor(low, lshift(high, 8))
+end
 
 local function clearQueue(self: Sb16)
 	self.readQueue = {}
@@ -149,8 +175,10 @@ function Sb16.new(config: Config?): Sb16
 	self.versionMinor = 5
 	self.mixerRegs = {}
 	self.mixerAddress = 0
-	self.fmRegs = {}
-	self.fmAddress = 0
+	self.fm = cfg.fm
+	self.fmFrames = 0
+	self.format = { source = "dsp", rate = 0, channels = 1, bits = 8 }
+	self.fmFormat = { source = "fm", rate = 0, channels = 2, bits = 16 }
 	self.lastCommand = 0
 	self.testRegister = 0
 	-- Power-on ASP registers as a DSP 4.05 reports them; a DSP reset keeps them.
@@ -167,8 +195,8 @@ function Sb16.resetDsp(self: Sb16)
 	self.pendingParams = {}
 	self.pendingNeeded = 0
 	self.speakerOn = false
-	self.timeConstant = 0
 	self.sampleRate = 0
+	self.rateIsBytes = false
 	self.blockSize = 0
 	self.remaining = 0
 	self.active = false
@@ -180,7 +208,9 @@ function Sb16.resetDsp(self: Sb16)
 	self.sixteen = false
 	self.signed = false
 	self.frameBytes = 1
-	self.elapsed = 0
+	self.due = 0
+	self.recording = false
+	self.silent = false
 	self.lastDac = 0
 	if self.dma then
 		self.dma:request(self.dmaChannel, false)
@@ -244,29 +274,42 @@ local function dspWrite(self: Sb16, value: number)
 	end
 end
 
-local function startPlayback(
+-- Mode byte (DSP 4 commands): bit 4 signed samples, bit 5 stereo. Without one
+-- the mixer's 0Eh bit 1 selects stereo, as on the Sound Blaster Pro.
+local function startTransfer(
 	self: Sb16,
 	blockSize: number,
 	autoinit: boolean,
 	sixteen: boolean?,
-	mode: number?
+	mode: number?,
+	recording: boolean?
 )
-	-- Mode byte (DSP 4 commands): bit 4 signed samples, bit 5 stereo.
-	const stereo = mode ~= nil and band(mode, 0x20) ~= 0
+	const stereo = if mode
+		then band(mode, 0x20) ~= 0
+		else band(self.mixerRegs[0x0E] or 0, 0x02) ~= 0
+	const channels = if stereo then 2 else 1
 	self.sixteen = sixteen == true
 	self.signed = mode ~= nil and band(mode, 0x10) ~= 0
-	self.frameBytes = (if self.sixteen then 2 else 1) * (if stereo then 2 else 1)
+	self.frameBytes = channels * (if self.sixteen then 2 else 1)
 	self.blockSize = blockSize
 	self.autoinit = autoinit
 	self.remaining = blockSize
 	self.active = true
 	self.paused = false
 	self.irqPending = false
-	self.elapsed = 0
+	self.recording = recording == true
+	self.silent = false
+	self.due = 0
+	const format = self.format
+	format.rate = if self.rateIsBytes then self.sampleRate / channels else self.sampleRate
+	format.channels = channels
+	format.bits = if self.sixteen then 16 else 8
 	if self.dma then
 		self.dma:request(transferChannel(self), true)
 	end
-	self:pump()
+	if self.sampleRate <= 0 then
+		self:pump() -- no sample clock to wait for
+	end
 end
 
 function Sb16.executeCommand(self: Sb16, command: number, params: { number })
@@ -277,7 +320,10 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		self.lastDac = params[1] or 0
 		const sample = buffer.create(1)
 		buffer.writeu8(sample, 0, self.lastDac)
-		self.sink(sample)
+		self.format.rate = 0
+		self.format.channels = 1
+		self.format.bits = 8
+		self.sink(sample, self.format)
 	elseif command == 0x0E then
 		self.aspRegs[params[1]] = params[2]
 	elseif command == 0x0F then
@@ -292,23 +338,29 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		end
 		queueByte(self, 0)
 	elseif command == 0x14 then
-		startPlayback(self, bor(params[1], lshift(params[2], 8)) + 1, false)
+		startTransfer(self, word(params[1], params[2]) + 1, false)
 	elseif command == 0x1C then
 		-- Auto-init takes no parameters; 48h set the block size.
-		startPlayback(self, math.max(1, self.blockSize), true)
-	elseif command >= 0xC0 and command <= 0xCF then
-		-- DSP 4 8-bit DMA: bit 3 of the command records, bit 2 is auto-init.
-		-- Recording is not modelled.
-		if band(command, 0x08) == 0 then
-			const length = bor(params[2], lshift(params[3], 8)) + 1
-			startPlayback(self, length, band(command, 0x04) ~= 0, false, params[1])
-		end
-	elseif command >= 0xB0 and command <= 0xBF then
-		-- DSP 4 16-bit DMA: the length counts 16-bit samples.
-		if band(command, 0x08) == 0 then
-			const length = bor(params[2], lshift(params[3], 8)) + 1
-			startPlayback(self, length * 2, band(command, 0x04) ~= 0, true, params[1])
-		end
+		startTransfer(self, math.max(1, self.blockSize), true)
+	elseif command == 0x90 or command == 0x91 then
+		-- The high-speed forms of 1Ch and 14h, sized by 48h.
+		startTransfer(self, math.max(1, self.blockSize), command == 0x90)
+	elseif command == 0x24 then
+		startTransfer(self, word(params[1], params[2]) + 1, false, false, nil, true)
+	elseif command == 0x2C or command == 0x98 or command == 0x99 then
+		startTransfer(self, math.max(1, self.blockSize), command ~= 0x99, false, nil, true)
+	elseif command == 0x20 then
+		queueByte(self, 0x80) -- direct ADC: silence
+	elseif command == 0x80 then
+		startTransfer(self, word(params[1], params[2]) + 1, false)
+		self.silent = true
+	elseif command >= 0xB0 and command <= 0xCF then
+		-- DSP 4 DMA: Bxh 16-bit, Cxh 8-bit; bit 3 records, bit 2 is auto-init.
+		-- The length counts samples.
+		const sixteen = command < 0xC0
+		const length = (word(params[2], params[3]) + 1) * (if sixteen then 2 else 1)
+		const autoinit = band(command, 0x04) ~= 0
+		startTransfer(self, length, autoinit, sixteen, params[1], band(command, 0x08) ~= 0)
 	elseif command == 0xD8 then
 		queueByte(self, if self.speakerOn then 0xFF else 0x00)
 	elseif command == 0xE0 then
@@ -322,16 +374,13 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	elseif command == 0xF3 then
 		raiseIrq(self, true)
 	elseif command == 0x40 then
-		self.timeConstant = params[1] or 0
-		if self.timeConstant < 256 then
-			self.sampleRate = math.floor(1000000 / (256 - self.timeConstant) + 0.5)
-		else
-			self.sampleRate = 0
-		end
-	elseif command == 0x41 then
-		self.sampleRate = bor(lshift(params[1] or 0, 8), params[2] or 0)
+		self.sampleRate = math.floor(1000000 / (256 - params[1]) + 0.5)
+		self.rateIsBytes = true
+	elseif command == 0x41 or command == 0x42 then
+		self.sampleRate = word(params[2], params[1])
+		self.rateIsBytes = false
 	elseif command == 0x48 then
-		self.blockSize = bor(params[1] or 0, lshift(params[2] or 0, 8)) + 1
+		self.blockSize = word(params[1], params[2]) + 1
 	elseif command == 0xD0 or command == 0xD5 then
 		self.paused = true
 	elseif command == 0xD1 then
@@ -345,66 +394,114 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	end
 end
 
--- The sink takes unsigned 8-bit samples: 16-bit samples keep their high
--- byte, and signed samples are re-biased.
-local function toUnsigned8(self: Sb16, samples: buffer): buffer
-	if not self.sixteen and not self.signed then
-		return samples
+-- To WAV signedness (8-bit unsigned, 16-bit signed), in place.
+local function toWav(self: Sb16, samples: buffer)
+	if self.sixteen == self.signed then
+		return
 	end
 	const step = if self.sixteen then 2 else 1
-	const out = buffer.create(buffer.len(samples) // step)
-	const bias = if self.signed then 0x80 else 0
-	for index = 0, buffer.len(out) - 1 do
-		const byte = buffer.readu8(samples, index * step + step - 1)
-		buffer.writeu8(out, index, bit32.bxor(byte, bias))
+	for index = step - 1, buffer.len(samples) - 1, step do
+		buffer.writeu8(samples, index, bit32.bxor(buffer.readu8(samples, index), 0x80))
 	end
-	return out
 end
 
-function Sb16.pump(self: Sb16): number
-	if not self.active or self.paused or not self.dma then
+-- Moves up to `limit` bytes (default: the rest of the block) between the DMA
+-- channel and the host. Returns the bytes moved; at the end of a block it
+-- raises the interrupt.
+function Sb16.pump(self: Sb16, limit: number?): number
+	if not self.active or self.paused or self.remaining <= 0 then
 		return 0
 	end
-	if self.remaining <= 0 then
-		return 0
-	end
+	const dma = self.dma
 	const channel = transferChannel(self)
-	const samples = self.dma:read(channel, self.remaining)
-	if not samples or buffer.len(samples) == 0 then
-		return 0 -- DREQ stays up until the driver unmasks the channel
+	const wanted = math.min(self.remaining, limit or self.remaining)
+	local count = wanted
+	if not self.silent then
+		if not dma then
+			return 0
+		end
+		-- When nothing moves, DREQ stays up until the driver unmasks the channel.
+		if self.recording then
+			const quiet = buffer.create(wanted)
+			if self.sixteen and not self.signed then
+				for index = 1, wanted - 1, 2 do
+					buffer.writeu8(quiet, index, 0x80)
+				end
+			elseif not self.sixteen and not self.signed then
+				buffer.fill(quiet, 0, 0x80)
+			end
+			count = dma:write(channel, quiet)
+			if count == 0 then
+				return 0
+			end
+		else
+			const samples = dma:read(channel, wanted)
+			if not samples then
+				return 0
+			end
+			count = buffer.len(samples)
+			-- A DSP 4 does not mute its output on D3h; D1h/D3h only change what
+			-- D8h reports. The Windows 98 driver never sends D1h.
+			toWav(self, samples)
+			self.sink(samples, self.format)
+		end
 	end
-	const count = buffer.len(samples)
-	-- A DSP 4 does not mute its output on D3h; D1h/D3h only change what D8h
-	-- reports. The Windows 98 driver never sends D1h.
-	self.sink(toUnsigned8(self, samples))
 	self.remaining -= count
 	if self.remaining <= 0 then
 		raiseIrq(self, self.sixteen)
 		if self.autoinit then
 			self.remaining = self.blockSize
-			self.dma:request(channel, true)
 		else
 			self.active = false
-			self.dma:request(channel, false)
+			if dma then
+				dma:request(channel, false)
+			end
 		end
 	end
 	return count
 end
 
+-- Renders the FM frames that are due, so a register write takes effect at its
+-- own time and not at the start of the next block.
+local function flushFm(self: Sb16)
+	const frames = math.floor(self.fmFrames)
+	if frames > 0 then
+		self.fmFrames -= frames
+		self.fmFormat.rate = self.fm.SAMPLE_RATE
+		self.sink(self.fm:render(frames), self.fmFormat)
+	end
+end
+
 function Sb16.tick(self: Sb16): number
+	const fm = self.fm
+	if fm then
+		fm:advance(TICK_SECONDS)
+		if fm:isActive() then
+			self.fmFrames += TICK_SECONDS * fm.SAMPLE_RATE
+			if self.fmFrames >= FM_FRAMES then
+				flushFm(self)
+			end
+		else
+			flushFm(self)
+		end
+	end
 	if not self.active or self.paused then
 		return 0
 	end
-	-- One block per block duration, not one per tick.
-	self.elapsed += TICK_SECONDS
-	if
-		self.sampleRate > 0
-		and self.elapsed < self.remaining / (self.sampleRate * self.frameBytes)
-	then
+	const rate = self.format.rate
+	if rate <= 0 then
+		return self:pump()
+	end
+	const bytesPerSecond = rate * self.frameBytes
+	-- A masked channel stalls the transfer; the clock does not save up for it.
+	self.due = math.min(self.due + TICK_SECONDS * bytesPerSecond, bytesPerSecond / 50 + 4)
+	const ready = math.floor(self.due / self.frameBytes) * self.frameBytes
+	if ready < math.min(self.remaining, bytesPerSecond * SLICE_SECONDS) then
 		return 0
 	end
-	self.elapsed = 0
-	return self:pump()
+	const moved = self:pump(ready)
+	self.due -= moved
+	return moved
 end
 
 -- Registers 80h/81h select the IRQ and the 8- and 16-bit DMA channels in the
@@ -455,7 +552,24 @@ local function mixerWrite(self: Sb16, value: number)
 	end
 end
 
+-- The OPL3 answers at 388h-38Bh and base+0 to base+3; base+8 and base+9 are its
+-- first register bank.
+local function fmOffset(self: Sb16, port: number): number?
+	if port >= 0x388 and port <= 0x38B then
+		return port - 0x388
+	elseif port >= self.base and port <= self.base + 3 then
+		return port - self.base
+	elseif port == self.base + 8 or port == self.base + 9 then
+		return port - self.base - 8
+	end
+	return nil
+end
+
 function Sb16.in8(self: Sb16, port: number): number
+	const offset = fmOffset(self, port)
+	if offset then
+		return if self.fm then self.fm:in8(offset) else 0xFF
+	end
 	if port == self.base + 4 then
 		return self.mixerAddress
 	elseif port == self.base + 5 then
@@ -464,10 +578,6 @@ function Sb16.in8(self: Sb16, port: number): number
 		return 0xFF
 	elseif port == self.base + 0x0C then
 		return 0x7F -- DSP write status: bit 7 clear, ready for a command/data byte
-	elseif port == self.base + 8 or port == 0x388 then
-		return 0 -- FM timer status: no expired timers
-	elseif port == self.base + 9 or port == 0x389 then
-		return self.fmRegs[self.fmAddress] or 0
 	elseif port == self.base + 0x0A then
 		return dspRead(self)
 	elseif port == self.base + 0x0E then
@@ -482,7 +592,13 @@ end
 
 function Sb16.out8(self: Sb16, port: number, value: number)
 	value = band(value, 0xFF)
-	if port == self.base + 4 then
+	const offset = fmOffset(self, port)
+	if offset then
+		if self.fm then
+			flushFm(self)
+			self.fm:out8(offset, value)
+		end
+	elseif port == self.base + 4 then
 		self.mixerAddress = value
 	elseif port == self.base + 5 then
 		mixerWrite(self, value)
@@ -500,10 +616,6 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 		elseif self.resetHeld then
 			self:resetDsp()
 		end
-	elseif port == self.base + 8 or port == 0x388 then
-		self.fmAddress = value
-	elseif port == self.base + 9 or port == 0x389 then
-		self.fmRegs[self.fmAddress] = value
 	elseif port == self.base + 0x0C then
 		dspWrite(self, value)
 	end

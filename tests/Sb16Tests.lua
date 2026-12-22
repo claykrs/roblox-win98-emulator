@@ -88,15 +88,61 @@ T("sb16_mixer", function(expect)
 	expect(sb:in8(0x225) == 0, "mixer reset register")
 end)
 
-T("sb16_fm_latches", function(expect)
-	const sb = Sb16.new()
-	sb:out8(0x388, 0x20)
-	sb:out8(0x389, 0x55)
-	expect(sb:in8(0x389) == 0x55, "FM data latch")
-	expect(sb:in8(0x388) == 0, "FM timer status")
-	sb:out8(0x228, 0x21)
-	sb:out8(0x229, 0x66)
-	expect(sb:in8(0x229) == 0x66, "base FM data latch")
+-- A stand-in OPL3 that records what reaches it.
+local function fakeFm()
+	const fm = { SAMPLE_RATE = 49716, writes = {}, active = false, seconds = 0 }
+	function fm:in8(offset)
+		return 0xC0 + offset
+	end
+	function fm:out8(offset, value)
+		self.writes[#self.writes + 1] = { offset, value }
+	end
+	function fm:advance(seconds)
+		self.seconds += seconds
+	end
+	function fm:isActive()
+		return self.active
+	end
+	function fm:render(frames)
+		return buffer.create(frames * 4)
+	end
+	return fm
+end
+
+T("fm_ports_reach_the_opl3", function(expect)
+	const fm = fakeFm()
+	const sb = Sb16.new({ fm = fm })
+	for index, port in { 0x388, 0x389, 0x38A, 0x38B, 0x220, 0x223, 0x228, 0x229 } do
+		const offset = ({ 0, 1, 2, 3, 0, 3, 0, 1 })[index]
+		sb:out8(port, index)
+		const write = fm.writes[index]
+		expect(write[1] == offset and write[2] == index, ("write to %Xh"):format(port))
+		expect(sb:in8(port) == 0xC0 + offset, ("read of %Xh"):format(port))
+	end
+	expect(Sb16.new():in8(0x388) == 0xFF, "no FM chip reads open bus")
+end)
+
+T("fm_renders_in_guest_time_and_before_register_writes", function(expect)
+	const fm = fakeFm()
+	local frames, format = 0, nil
+	const sb = Sb16.new({
+		fm = fm,
+		sink = function(samples, sampleFormat)
+			frames += buffer.len(samples) / 4
+			format = sampleFormat
+		end,
+	})
+	for _ = 1, 100 do
+		sb:tick()
+	end
+	expect(frames == 0 and fm.seconds > 0.085, "a silent chip rendered or its timers stood still")
+	fm.active = true
+	for _ = 1, 1165 do -- one second
+		sb:tick()
+	end
+	sb:out8(0x388, 0xB0)
+	expect(math.abs(frames - 49716) < 50, "frames in one second: " .. frames)
+	expect(format.source == "fm" and format.rate == 49716 and format.channels == 2, "format")
 end)
 
 T("sb16_single_cycle_dma", function(expect)
@@ -252,10 +298,10 @@ T("sixteen_bit_playback_uses_the_high_dma_channel", function(expect)
 	dma:out8(0xD4, 0x01) -- unmask channel 5
 	-- No D1h first: the Windows 98 driver never turns the speaker on.
 	writeCommand(sb, 0xB0, { 0x10, 0x01, 0x00 }) -- signed mono, two samples
-	expect(#frames == 1 and buffer.len(frames[1]) == 2, "16-bit block not played")
+	expect(#frames == 1 and buffer.len(frames[1]) == 4, "16-bit block not played")
 	expect(
-		buffer.readu8(frames[1], 0) == 0xFF and buffer.readu8(frames[1], 1) == 0x00,
-		"16-bit to u8"
+		buffer.readi16(frames[1], 0) == 0x7F00 and buffer.readi16(frames[1], 2) == -0x8000,
+		"signed 16-bit samples"
 	)
 	expect(sb:takeIrq(), "16-bit IRQ")
 	sb:out8(0x224, 0x82)
@@ -318,6 +364,81 @@ T("playback_waits_for_the_dma_channel", function(expect)
 	dma:out8(0x0A, 0x01)
 	sb:tick()
 	expect(sb:takeIrq(), "never finished after the channel was unmasked")
+end)
+
+T("a_block_takes_its_playing_time", function(expect)
+	const dma, memory = newDma()
+	local bytes, format = 0, nil
+	const sb = Sb16.new({
+		dma = dma,
+		sink = function(samples, sampleFormat)
+			bytes += buffer.len(samples)
+			format = sampleFormat
+		end,
+	})
+	resetDsp(sb)
+	buffer.fill(memory, 0x010000, 0x40, 0x4000)
+	programPlayback(dma, 0, 0x3FFF, 0x01, 0x49)
+	writeCommand(sb, 0x41, { 0x2B, 0x11 }) -- 11025 Hz
+	writeCommand(sb, 0xC0, { 0x20, 0xFF, 0x3F }) -- 8-bit stereo, 16384 samples
+	expect(bytes == 0 and not sb:takeIrq(), "the block ended as it started")
+	for _ = 1, 400 do
+		sb:tick()
+	end
+	expect(math.abs(bytes - 7571) < 100, "bytes after 0.343 s: " .. bytes)
+	expect(not sb:takeIrq(), "early interrupt")
+	const left = dma:getChannel(1).currentCount + 1
+	expect(left == 0x4000 - bytes, "the DMA count is not the play position")
+	for _ = 1, 480 do
+		sb:tick()
+	end
+	expect(bytes == 0x4000 and sb:takeIrq() and not sb.active, "the block did not finish")
+	expect(format.rate == 11025 and format.channels == 2 and format.bits == 8, "format")
+end)
+
+T("time_constant_counts_both_channels", function(expect)
+	const dma = newDma()
+	const _, sink = collectSink()
+	const sb = Sb16.new({ dma = dma, sink = sink })
+	resetDsp(sb)
+	sb:out8(0x224, 0x0E)
+	sb:out8(0x225, 0x02) -- Sound Blaster Pro stereo
+	programPlayback(dma, 0x0100, 1023, 0x01, 0x49)
+	writeCommand(sb, 0x40, { 0xE9 }) -- 43478 bytes per second
+	writeCommand(sb, 0x48, { 0xFF, 0x03 })
+	writeCommand(sb, 0x91) -- high-speed single cycle
+	expect(sb.active and sb.format.channels == 2, "91h did not start stereo playback")
+	expect(sb.format.rate == 21739, "rate " .. sb.format.rate)
+end)
+
+T("silence_block_interrupts_after_its_length", function(expect)
+	const frames, sink = collectSink()
+	const sb = Sb16.new({ sink = sink })
+	resetDsp(sb)
+	writeCommand(sb, 0x41, { 0x1F, 0x40 }) -- 8000 Hz
+	writeCommand(sb, 0x80, { 0x1F, 0x03 }) -- 800 samples: 0.1 s
+	for _ = 1, 110 do
+		sb:tick()
+	end
+	expect(not sb:takeIrq(), "80h ended early")
+	for _ = 1, 15 do
+		sb:tick()
+	end
+	expect(sb:takeIrq() and not sb.active and #frames == 0, "80h did not end")
+end)
+
+T("recording_returns_silence", function(expect)
+	const dma, memory = newDma()
+	const frames, sink = collectSink()
+	const sb = Sb16.new({ dma = dma, sink = sink })
+	resetDsp(sb)
+	buffer.fill(memory, 0x010100, 0x55, 8)
+	programPlayback(dma, 0x0100, 3, 0x01, 0x45) -- single, write to memory, channel 1
+	writeCommand(sb, 0xC8, { 0x00, 0x03, 0x00 }) -- unsigned mono
+	expect(sb:takeIrq() and not sb.active, "recording never finished")
+	expect(buffer.readu32(memory, 0x010100) == 0x80808080, "recorded bytes")
+	expect(buffer.readu8(memory, 0x010104) == 0x55, "recording ran past its block")
+	expect(#frames == 0, "recording was played")
 end)
 
 return TESTS

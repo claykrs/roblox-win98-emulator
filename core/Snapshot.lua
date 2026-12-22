@@ -355,6 +355,12 @@ function Snapshot.apply(target: any, data: string): any
 	local pos = #MAGIC + 1
 	local extra
 	extra, pos = decodeValue(data, pos)
+	-- Checkpoints from before the OPL3 hold the FM register latches the Sound
+	-- Blaster had then: give them a place to go, and drop them afterwards.
+	const sb16 = target.sb16
+	if sb16 then
+		sb16.fmRegs = {}
+	end
 	local size = #data
 	while pos <= size do
 		local tag = string.sub(data, pos, pos)
@@ -407,6 +413,9 @@ function Snapshot.apply(target: any, data: string): any
 		else
 			error("snapshot: bad op tag at " .. tostring(pos - 3))
 		end
+	end
+	if sb16 then
+		sb16.fmRegs = nil
 	end
 	return extra
 end

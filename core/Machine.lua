@@ -39,6 +39,7 @@ export type Deps = {
 	Fpu: any?,
 	Dma: any?,
 	Sb16: any?,
+	Opl3: any?, -- the FM chip of the Sound Blaster
 	Fdc: any?,
 	Ne2000: any?,
 	Isp: any?,
@@ -84,7 +85,8 @@ export type Config = {
 	floppy: FloppyConfig?,
 	floppy1: FloppyConfig?,
 	network: NetworkConfig?,
-	audioSink: ((samples: buffer) -> ())?,
+	-- See Sb16.Format for the second argument.
+	audioSink: ((samples: buffer, format: any) -> ())?,
 }
 
 export type Machine = typeof(setmetatable(
@@ -619,7 +621,8 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			dma = self.dma,
 			dmaChannel = 1,
 			irq = 5,
-			sink = cfg.audioSink or function(_samples: buffer) end,
+			fm = deps.Opl3 and deps.Opl3.new(),
+			sink = cfg.audioSink,
 		})
 	end
 	if deps.Uart then
@@ -713,7 +716,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if
 				self.sb16
-				and ((port >= 0x220 and port <= 0x22F) or port == 0x388 or port == 0x389)
+				and ((port >= 0x220 and port <= 0x22F) or (port >= 0x388 and port <= 0x38B))
 			then
 				return self.sb16:in8(port)
 			end
@@ -890,7 +893,7 @@ function Machine.new(deps: Deps, config: Config?): Machine
 			end
 			if
 				self.sb16
-				and ((port >= 0x220 and port <= 0x22F) or port == 0x388 or port == 0x389)
+				and ((port >= 0x220 and port <= 0x22F) or (port >= 0x388 and port <= 0x38B))
 			then
 				self.sb16:out8(port, value)
 				return
@@ -1181,6 +1184,17 @@ local function resetIdeChannels(self: Machine)
 	end
 end
 
+-- Sb16.tick runs once per this many PIT counts (its TICK_SECONDS).
+const SB16_TICK = 1024
+
+local function advanceSb16(self: Machine, sb16: any, ticks: number)
+	self.sb16Clock += ticks
+	while self.sb16Clock >= SB16_TICK do
+		self.sb16Clock -= SB16_TICK
+		sb16:tick()
+	end
+end
+
 function Machine.run(self: Machine, maxSteps: number?): number
 	local steps = 0
 	local idle = 0
@@ -1244,6 +1258,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 							pic:raise(8)
 						end
 					end
+					if sb16 then
+						advanceSb16(self, sb16, ticks)
+					end
 				end
 				-- Retire pending PIO write completions (BSY -> DRDY + INTRQ) so guest
 				-- drivers observe the device-busy commit period of a real device.
@@ -1283,10 +1300,6 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					if uart and uart.ier ~= 0 and uart:takeIrq() then
 						pic:raise(4)
 					end
-					self.sb16Clock += pending
-					if sb16 and self.sb16Clock % 1024 < pending then
-						sb16:tick()
-					end
 				end
 			end
 			if cpu.halted then
@@ -1303,7 +1316,11 @@ function Machine.run(self: Machine, maxSteps: number?): number
 					-- just before it in one go. Device service treats the skipped
 					-- steps as one pending batch, exactly as it does for a burst.
 					if pit then
-						const leap = math.min(pit:stepsToIrq0() - 1, budget - steps - 1, 65535)
+						local leap = math.min(pit:stepsToIrq0() - 1, budget - steps - 1, 65535)
+						if sb16 and sb16.active then
+							-- One sound tick at a time, so each block's IRQ is served.
+							leap = math.min(leap, SB16_TICK * timerDivisor)
+						end
 						if leap > 0 then
 							steps += leap
 							devPhase += leap
@@ -1400,6 +1417,9 @@ function Machine.run(self: Machine, maxSteps: number?): number
 			end
 			if cmos and cmos:advance(ticks) and pic then
 				pic:raise(8)
+			end
+			if sb16 then
+				advanceSb16(self, sb16, ticks)
 			end
 		end
 	end

@@ -16,6 +16,8 @@
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
+-- --wav PATH: write the sound the guest played to PATH.dsp.wav and PATH.fm.wav (gaps left out).
+-- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
 -- Paths: --iso, --hdd, --boot, --save, --load. The HDD/ISO/boot images are the
 -- same ones the probes use and must be the same ones a checkpoint was taken on.
@@ -71,6 +73,8 @@ end
 
 -- Bytes of sound the guest played through the SB16 (printed at the end).
 local audioBytes = 0
+-- --wav: the samples per source, with the format of its first block.
+local wavParts: { [string]: { any } } = {}
 -- Bytes the guest sent out of COM1 and LPT1 since the run started.
 local com1Out: { string } = {}
 local lptOut: { string } = {}
@@ -141,8 +145,16 @@ local function build()
 		hdd = buffer.fromstring(fs.readFile(opts.hdd)),
 		cdrom = buffer.fromstring(fs.readFile(opts.iso)),
 		floppy = if bootImage then { image = bootImage } else nil,
-		audioSink = function(samples: buffer)
+		audioSink = function(samples: buffer, format: any)
 			audioBytes += buffer.len(samples)
+			if opts.wav then
+				local part = wavParts[format.source]
+				if not part then
+					part = { rate = format.rate, channels = format.channels, bits = format.bits }
+					wavParts[format.source] = part
+				end
+				table.insert(part, buffer.tostring(samples))
+			end
 		end,
 		serial = {
 			writeByte = function(_, value: number)
@@ -303,6 +315,11 @@ if opts.load then
 		assert(y, "--rtc-date wants YYYY-MM-DD")
 		m.cmos:setDate(tonumber(y) :: number, tonumber(mo) :: number, tonumber(d) :: number)
 		print(("RTC set to %s"):format(tostring(opts.rtcDate)))
+	end
+	if opts.insertFloppy then
+		const drive = m.fdc.drives[1]
+		drive.image = buffer.fromstring(fs.readFile(tostring(opts.insertFloppy)))
+		drive.mediaChanged = true
 	end
 	-- --reset-after-load 1: press the reset button on the loaded state (disks keep their contents).
 	if opts.resetAfterLoad then
@@ -2423,6 +2440,26 @@ if opts.com1Log then
 end
 if opts.lptLog then
 	fs.writeFile(tostring(opts.lptLog), lptText)
+end
+for source, part in wavParts do
+	local data = table.concat(part :: any)
+	const rate, frame = math.floor(part.rate), part.channels * part.bits // 8
+	local header = "RIFF"
+		.. string.pack("<I4", 36 + #data)
+		.. "WAVEfmt "
+		.. string.pack(
+			"<I4I2I2I4I4I2I2",
+			16,
+			1,
+			part.channels,
+			rate,
+			rate * frame,
+			frame,
+			part.bits
+		)
+		.. "data"
+		.. string.pack("<I4", #data)
+	fs.writeFile(("%s.%s.wav"):format(tostring(opts.wav), source), header .. data)
 end
 print(
 	("END %s at %d steps pc=%s elapsed=%.0fs audio=%d com1=%d lpt=%d bytes"):format(
