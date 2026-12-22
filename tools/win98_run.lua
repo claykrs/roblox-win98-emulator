@@ -16,7 +16,7 @@
 -- --video cirrus: a CL-GD5446 (roms/vgabios-cirrus.bin) instead of the Bochs stdvga.
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
--- --wav PATH: write the sound the guest played to PATH.dsp.wav, PATH.fm.wav and PATH.cd.wav (gaps left out).
+-- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav and PATH.cd.wav (gaps left out).
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
 -- --com1-modem 1: a stand-in modem on COM1 that echoes commands and answers each AT line with OK.
@@ -76,7 +76,7 @@ end
 
 -- Bytes of sound the guest played through the SB16 (printed at the end).
 local audioBytes = 0
--- --wav: the samples per source, with the format of its first block.
+-- --wav: the samples per source, with the sample rate of its first block.
 local wavParts: { [string]: { any } } = {}
 -- Bytes the guest sent out of COM1 and LPT1 since the run started.
 local com1Out: { string } = {}
@@ -165,10 +165,10 @@ local function build()
 			if opts.wav then
 				local part = wavParts[format.source]
 				if not part then
-					part = { rate = format.rate, channels = format.channels, bits = format.bits }
+					part = { rate = format.rate }
 					wavParts[format.source] = part
 				end
-				table.insert(part, buffer.tostring(samples))
+				table.insert(part, buffer.tostring(Sb16.mixdown(samples, format)))
 			end
 		end,
 		serial = {
@@ -2462,20 +2462,11 @@ if opts.lptLog then
 end
 for source, part in wavParts do
 	local data = table.concat(part :: any)
-	const rate, frame = math.floor(part.rate), part.channels * part.bits // 8
+	const rate = math.floor(part.rate)
 	local header = "RIFF"
 		.. string.pack("<I4", 36 + #data)
 		.. "WAVEfmt "
-		.. string.pack(
-			"<I4I2I2I4I4I2I2",
-			16,
-			1,
-			part.channels,
-			rate,
-			rate * frame,
-			frame,
-			part.bits
-		)
+		.. string.pack("<I4I2I2I4I4I2I2", 16, 1, 2, rate, rate * 4, 4, 16)
 		.. "data"
 		.. string.pack("<I4", #data)
 	fs.writeFile(("%s.%s.wav"):format(tostring(opts.wav), source), header .. data)

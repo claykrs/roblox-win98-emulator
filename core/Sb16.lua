@@ -3,11 +3,12 @@
 --
 -- DSP commands, mixer registers, 8- and 16-bit DMA playback and the OPL3 FM
 -- chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
--- samples with a Format saying where they come from; mixing the DSP and FM
--- streams is left to the host. DMA moves in guest time, driven by the machine's
+-- samples with a Format saying where they come from and how loud the mixer sets
+-- them; Sb16.mixdown applies that, and adding the streams up is left to the
+-- host. DMA moves in guest time, driven by the machine's
 -- periodic tick. There is no microphone: recording returns silence.
 
-const band, bor, lshift = bit32.band, bit32.bor, bit32.lshift
+const band, bor, lshift, rshift = bit32.band, bit32.bor, bit32.lshift, bit32.rshift
 
 const DEFAULT_BASE = 0x220
 const DEFAULT_IRQ = 5
@@ -61,6 +62,8 @@ export type Format = {
 	rate: number, -- frames per second; 0 when the guest set none
 	channels: number,
 	bits: number,
+	left: number, -- gain the mixer gives it on each output; can exceed 1
+	right: number,
 }
 
 export type Config = {
@@ -129,6 +132,8 @@ export type Sb16 = typeof(setmetatable(
 		takeIrq: (self: Sb16) -> boolean,
 		pump: (self: Sb16, limit: number?) -> number,
 		tick: (self: Sb16) -> number,
+		reset: (self: Sb16) -> (),
+		gains: (self: Sb16, source: string) -> (number, number),
 	},
 	Sb16
 ))
@@ -162,6 +167,86 @@ local function dspRead(self: Sb16): number
 	return value
 end
 
+-- The CT1745 mixer. Volumes are 5 bits (D7-D3) in 2 dB steps, a left and a
+-- right register each. A CT1745 powers up at -14 dB with the CD muted, which
+-- its amplifier makes up for; the host has none, so everything starts at full
+-- volume. Tone controls (44h-47h) are stored but not modelled.
+const MASTER = 0x30
+const VOLUMES: { [string]: number } = { dsp = 0x32, fm = 0x34, cd = 0x36 }
+const OUTPUT_SWITCHES = 0x3C -- D2 CD left, D1 CD right
+const OUTPUT_GAIN = 0x41 -- D7-D6: x1, x2, x4, x8
+const MIXER_DEFAULTS: { [number]: number } = {
+	[0x30] = 0xF8,
+	[0x31] = 0xF8,
+	[0x32] = 0xF8,
+	[0x33] = 0xF8,
+	[0x34] = 0xF8,
+	[0x35] = 0xF8,
+	[0x36] = 0xF8,
+	[0x37] = 0xF8,
+	[0x3C] = 0x1F,
+	[0x3D] = 0x15,
+	[0x3E] = 0x0B,
+	[0x44] = 0x80,
+	[0x45] = 0x80,
+	[0x46] = 0x80,
+	[0x47] = 0x80,
+}
+-- Sound Blaster Pro volumes, left in the high nibble and right in the low one,
+-- are another view of the same settings.
+const PRO_VOLUMES: { [number]: number } =
+	{ [0x04] = 0x32, [0x22] = 0x30, [0x26] = 0x34, [0x28] = 0x36, [0x2E] = 0x38 }
+
+local function mixerRegister(self: Sb16, index: number): number
+	return self.mixerRegs[index] or MIXER_DEFAULTS[index] or 0
+end
+
+local function volumeGain(self: Sb16, index: number): number
+	const level = rshift(mixerRegister(self, index), 3)
+	return if level == 0 then 0 else 10 ^ ((level - 31) / 10)
+end
+
+-- Left and right gain of "dsp", "fm" or "cd" (the CD drive's analog cable goes
+-- to the sound card).
+function Sb16.gains(self: Sb16, source: string): (number, number)
+	const volume = VOLUMES[source]
+	local left = volumeGain(self, volume) * volumeGain(self, MASTER)
+	local right = volumeGain(self, volume + 1) * volumeGain(self, MASTER + 1)
+	if source == "cd" then
+		const switches = mixerRegister(self, OUTPUT_SWITCHES)
+		left = if band(switches, 0x04) ~= 0 then left else 0
+		right = if band(switches, 0x02) ~= 0 then right else 0
+	end
+	return left * 2 ^ rshift(mixerRegister(self, OUTPUT_GAIN), 6),
+		right * 2 ^ rshift(mixerRegister(self, OUTPUT_GAIN + 1), 6)
+end
+
+-- What a sink got, as the card would put it out: 16-bit stereo at the mixer's
+-- volume.
+function Sb16.mixdown(samples: buffer, format: Format): buffer
+	const wide = format.bits == 16
+	const channels = format.channels
+	const frames = buffer.len(samples) // (channels * (if wide then 2 else 1))
+	const out = buffer.create(frames * 4)
+	local function sample(index: number, gain: number): number
+		const value = if wide
+			then buffer.readi16(samples, index * 2)
+			else (buffer.readu8(samples, index) - 128) * 256
+		return math.clamp(math.round(value * gain), -32768, 32767)
+	end
+	for frame = 0, frames - 1 do
+		const first = frame * channels
+		buffer.writei16(out, frame * 4, sample(first, format.left))
+		buffer.writei16(out, frame * 4 + 2, sample(first + channels - 1, format.right))
+	end
+	return out
+end
+
+local function emit(self: Sb16, samples: buffer, format: Format)
+	format.left, format.right = self:gains(format.source)
+	self.sink(samples, format)
+end
+
 local function resetMixer(self: Sb16)
 	self.mixerRegs = {}
 	self.mixerAddress = 0
@@ -185,8 +270,8 @@ function Sb16.new(config: Config?): Sb16
 	self.fmFrames = 0
 	self.tickCounts = 0
 	self.fmCounts = 0
-	self.format = { source = "dsp", rate = 0, channels = 1, bits = 8 }
-	self.fmFormat = { source = "fm", rate = 0, channels = 2, bits = 16 }
+	self.format = { source = "dsp", rate = 0, channels = 1, bits = 8, left = 1, right = 1 }
+	self.fmFormat = { source = "fm", rate = 0, channels = 2, bits = 16, left = 1, right = 1 }
 	self.lastCommand = 0
 	self.testRegister = 0
 	-- Power-on ASP registers as a DSP 4.05 reports them; a DSP reset keeps them.
@@ -194,6 +279,12 @@ function Sb16.new(config: Config?): Sb16
 	self.lastDac = 0
 	self:resetDsp()
 	return self
+end
+
+-- The bus reset line: unlike a DSP reset it also reaches the mixer.
+function Sb16.reset(self: Sb16)
+	resetMixer(self)
+	self:resetDsp()
 end
 
 function Sb16.resetDsp(self: Sb16)
@@ -331,7 +422,7 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		self.format.rate = 0
 		self.format.channels = 1
 		self.format.bits = 8
-		self.sink(sample, self.format)
+		emit(self, sample, self.format)
 	elseif command == 0x0E then
 		self.aspRegs[params[1]] = params[2]
 	elseif command == 0x0F then
@@ -451,7 +542,7 @@ function Sb16.pump(self: Sb16, limit: number?): number
 			-- A DSP 4 does not mute its output on D3h; D1h/D3h only change what
 			-- D8h reports. The Windows 98 driver never sends D1h.
 			toWav(self, samples)
-			self.sink(samples, self.format)
+			emit(self, samples, self.format)
 		end
 	end
 	self.remaining -= count
@@ -479,7 +570,7 @@ local function flushFm(self: Sb16)
 			return
 		end
 		self.fmFormat.rate = self.fm.SAMPLE_RATE
-		self.sink(self.fm:render(frames), self.fmFormat)
+		emit(self, self.fm:render(frames), self.fmFormat)
 	end
 end
 
@@ -532,10 +623,21 @@ local function mixerRead(self: Sb16): number
 		-- Bit 5 marks a CT1745 (SB16) mixer.
 		return bor(0x20, if self.irqStatus8 then 0x01 else 0, if self.irqStatus16 then 0x02 else 0)
 	end
-	return self.mixerRegs[self.mixerAddress] or 0
+	const volume = PRO_VOLUMES[self.mixerAddress]
+	if volume then
+		const right = mixerRegister(self, volume + 1)
+		return bor(band(mixerRegister(self, volume), 0xF0), rshift(right, 4))
+	end
+	return mixerRegister(self, self.mixerAddress)
+end
+
+-- A 4-bit Pro level is the upper of the two 5-bit levels it stands for.
+local function proVolume(nibble: number): number
+	return if nibble == 0 then 0 else bor(lshift(nibble, 4), 0x08)
 end
 
 local function mixerWrite(self: Sb16, value: number)
+	const volume = PRO_VOLUMES[self.mixerAddress]
 	if self.mixerAddress == 0 then
 		resetMixer(self)
 	elseif self.mixerAddress == 0x80 then
@@ -559,6 +661,9 @@ local function mixerWrite(self: Sb16, value: number)
 				break
 			end
 		end
+	elseif volume then
+		self.mixerRegs[volume] = proVolume(rshift(value, 4))
+		self.mixerRegs[volume + 1] = proVolume(band(value, 0x0F))
 	else
 		self.mixerRegs[self.mixerAddress] = value
 	end
@@ -625,6 +730,9 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 	elseif port == self.base + 4 then
 		self.mixerAddress = value
 	elseif port == self.base + 5 then
+		if self.fm then
+			flushFm(self) -- due at the old volume
+		end
 		mixerWrite(self, value)
 	elseif port == self.base + 6 then
 		if band(value, 1) ~= 0 then

@@ -462,4 +462,79 @@ T("recording_returns_silence", function(expect)
 	expect(#frames == 0, "recording was played")
 end)
 
+local function mixer(sb, index, value)
+	sb:out8(0x224, index)
+	if value then
+		sb:out8(0x225, value)
+	end
+	return sb:in8(0x225)
+end
+
+T("pro_volumes_are_a_view_of_the_sb16_ones", function(expect)
+	const sb = Sb16.new()
+	expect(mixer(sb, 0x22) == 0xFF and mixer(sb, 0x30) == 0xF8, "power-on volume")
+	mixer(sb, 0x22, 0xC4)
+	expect(mixer(sb, 0x30) == 0xC8 and mixer(sb, 0x31) == 0x48, "22h sets 30h and 31h")
+	mixer(sb, 0x35, 0x70)
+	expect(mixer(sb, 0x26) == 0xF7, "35h shows in 26h")
+	mixer(sb, 0x00, 0)
+	expect(mixer(sb, 0x22) == 0xFF, "a mixer reset restores the volume")
+	mixer(sb, 0x22, 0)
+	resetDsp(sb)
+	expect(mixer(sb, 0x22) == 0, "a DSP reset keeps it")
+	sb:reset()
+	expect(mixer(sb, 0x22) == 0xFF, "a hardware reset restores it")
+end)
+
+T("mixer_volumes_set_the_gain_of_each_source", function(expect)
+	const sb = Sb16.new()
+	const function near(source, left, right)
+		const l, r = sb:gains(source)
+		expect(
+			math.abs(l - left) < 1e-6 and math.abs(r - right) < 1e-6,
+			("%s gain %f %f"):format(source, l, r)
+		)
+	end
+	near("dsp", 1, 1)
+	mixer(sb, 0x32, 21 * 8) -- -20 dB
+	near("dsp", 0.1, 1)
+	near("fm", 1, 1)
+	mixer(sb, 0x31, 26 * 8) -- master right: -10 dB
+	near("dsp", 0.1, 10 ^ -0.5)
+	near("cd", 1, 10 ^ -0.5)
+	mixer(sb, 0x3C, 0x1B) -- CD left off
+	near("cd", 0, 10 ^ -0.5)
+	mixer(sb, 0x35, 0)
+	near("fm", 1, 0)
+	mixer(sb, 0x41, 0x80) -- output gain x4 on the left
+	near("fm", 4, 0)
+end)
+
+T("the_sink_gets_the_volume_with_the_samples", function(expect)
+	const dma, memory = newDma()
+	local out = nil
+	const sb = Sb16.new({
+		dma = dma,
+		sink = function(samples, format)
+			out = Sb16.mixdown(samples, format)
+		end,
+	})
+	resetDsp(sb)
+	mixer(sb, 0x32, 21 * 8)
+	mixer(sb, 0x33, 0)
+	buffer.writeu8(memory, 0x010100, 0xC0)
+	buffer.writeu8(memory, 0x010101, 0x00)
+	programPlayback(dma, 0x0100, 1, 0x01, 0x49)
+	writeCommand(sb, 0x14, { 0x01, 0x00 })
+	expect(buffer.len(out) == 8, "8-bit mono becomes 16-bit stereo")
+	expect(buffer.readi16(out, 0) == 1638 and buffer.readi16(out, 4) == -3277, "left -20 dB")
+	expect(buffer.readi16(out, 2) == 0 and buffer.readi16(out, 6) == 0, "right muted")
+	const loud = buffer.create(4)
+	buffer.writei16(loud, 0, 20000)
+	buffer.writei16(loud, 2, -20000)
+	const clipped = Sb16.mixdown(loud, { bits = 16, channels = 2, left = 2, right = 2 })
+	expect(buffer.readi16(clipped, 0) == 32767, "clips high")
+	expect(buffer.readi16(clipped, 2) == -32768, "clips low")
+end)
+
 return TESTS

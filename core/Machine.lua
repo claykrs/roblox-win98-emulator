@@ -552,17 +552,26 @@ function Machine.new(deps: Deps, config: Config?): Machine
 		)
 	end
 	if deps.Ide then
+		-- The drives' analog audio runs through the sound card's mixer.
+		local cdSink = cfg.audioSink
+		if cdSink and deps.Sb16 then
+			const sink = cdSink
+			cdSink = function(samples: buffer, format: any)
+				format.left, format.right = self.sb16:gains("cd")
+				sink(samples, format)
+			end
+		end
 		self.ide = deps.Ide.new({
 			hdd = cfg.hdd,
 			cdrom = cfg.cdrom,
-			audioSink = cfg.audioSink,
+			audioSink = cdSink,
 			mem = self.mem,
 			bmBase = 0xC000,
 		})
 		self.ide2 = deps.Ide.new({
 			hdd = cfg.hdd2,
 			cdrom = cfg.cdrom2,
-			audioSink = cfg.audioSink,
+			audioSink = cdSink,
 			base = 0x170,
 			altBase = 0x376,
 			irq = deps.Ide.IRQ_SECONDARY or 15,
@@ -1147,7 +1156,7 @@ function Machine.reset(self: Machine)
 		self.fdc:reset()
 	end
 	if self.sb16 then
-		self.sb16:resetDsp()
+		self.sb16:reset()
 		self.sb16.tickCounts = 0
 		self.sb16.fmCounts = 0
 		if self.sb16.fm then

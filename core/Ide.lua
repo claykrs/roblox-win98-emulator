@@ -128,7 +128,14 @@ export type Disc = {
 }
 
 -- Sound the guest plays from the CD; same shape as Sb16's Format.
-export type AudioFormat = { source: string, rate: number, channels: number, bits: number }
+export type AudioFormat = {
+	source: string,
+	rate: number,
+	channels: number,
+	bits: number,
+	left: number,
+	right: number,
+}
 
 export type Drive = {
 	present: boolean,
@@ -229,6 +236,7 @@ export type Ide = typeof(setmetatable(
 		playLba: number, -- the sector playing now, or where play stopped
 		playEnd: number,
 		playDue: number, -- sectors owed by the clock
+		trayOpen: boolean, -- ejected: `disc` lies in the open tray
 		discChanged: boolean, -- the next command reports a UNIT ATTENTION
 		insertCd: (self: Ide, disc: buffer | Disc) -> (),
 		advanceAudio: (self: Ide, counts: number) -> (),
@@ -339,13 +347,14 @@ function Ide.new(config: Config?): Ide
 	self.senseAscq = 0
 	self.mediaLocked = false
 	self.audioSink = cfg.audioSink
-	self.audioFormat = { source = "cd", rate = 44100, channels = 2, bits = 16 }
+	self.audioFormat = { source = "cd", rate = 44100, channels = 2, bits = 16, left = 1, right = 1 }
 	self.audioPage = table.clone(AUDIO_PAGE)
 	self.audioStatus = AUDIO_NONE
 	self.playing = false
 	self.playLba = 0
 	self.playEnd = 0
 	self.playDue = 0
+	self.trayOpen = false
 	self.discChanged = false
 	self.commandCount = 0
 	self.lastCommand = 0
@@ -374,6 +383,7 @@ function Ide.insertCd(self: Ide, disc: buffer | Disc)
 	stopAudio(self, AUDIO_NONE)
 	self.playLba = 0
 	self.mediaLocked = false
+	self.trayOpen = false
 	self.discChanged = true
 end
 
@@ -1469,6 +1479,20 @@ function Ide.advanceAudio(self: Ide, counts: number)
 	end
 end
 
+-- What a drive answers without a disc: INQUIRY, MODE SELECT and SENSE, START
+-- STOP UNIT, PREVENT/ALLOW MEDIUM REMOVAL, GET CONFIGURATION, SET CD SPEED.
+const NO_DISC_COMMANDS: { [number]: boolean } = {
+	[0x12] = true,
+	[0x15] = true,
+	[0x1A] = true,
+	[0x1B] = true,
+	[0x1E] = true,
+	[0x46] = true,
+	[0x55] = true,
+	[0x5A] = true,
+	[0xBB] = true,
+}
+
 local function atapiPacket(self: Ide)
 	const drive = self.selected
 	self.pktCdb = false
@@ -1495,12 +1519,12 @@ local function atapiPacket(self: Ide)
 		atapiReply(self, data, allocation)
 		return
 	end
-	const disc = drive.disc
-	if not disc then
-		failAtapi(self, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT)
+	if (not drive.disc or self.trayOpen) and not NO_DISC_COMMANDS[op] then
+		failAtapi(self, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, if self.trayOpen then 2 else 1)
 		return
 	end
-	if self.discChanged and op ~= 0x12 then
+	const disc = drive.disc :: Disc -- nil only for NO_DISC_COMMANDS
+	if self.discChanged and not self.trayOpen and op ~= 0x12 then
 		self.discChanged = false
 		failAtapi(self, SENSE_UNIT_ATTENTION, ASC_MEDIUM_CHANGED)
 		return
@@ -1522,10 +1546,14 @@ local function atapiPacket(self: Ide)
 		const loej = band(buffer.readu8(self.packet, 4), 0x02) ~= 0
 		const powerCondition = band(buffer.readu8(self.packet, 4), 0xF0)
 		if powerCondition == 0 and loej and not start and self.mediaLocked then
-			failAtapi(self, SENSE_NOT_READY, ASC_MEDIA_REMOVAL_PREVENTED)
+			failAtapi(self, SENSE_NOT_READY, ASC_MEDIA_REMOVAL_PREVENTED, 2)
 		else
 			if powerCondition == 0 and not start then
 				stopAudio(self, AUDIO_NONE)
+			end
+			if powerCondition == 0 and loej and (self.trayOpen == true) == start then
+				self.trayOpen = not start
+				self.discChanged = start -- closing it loads the disc anew
 			end
 			finish(self, bor(ST_DRDY, ST_DSC))
 		end
