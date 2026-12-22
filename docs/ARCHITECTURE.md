@@ -5,7 +5,7 @@
 A 486/Pentium-class PC, not a Windows-specific host.
 
 ```
-CPU (386/486)
+CPU (Pentium MMX)
   | 32-bit address bus
 Memory (32–64 MB) + ROM (SeaBIOS)
   | ISA/PCI bus
@@ -27,11 +27,11 @@ are open bus (reads `0xFF`, writes dropped).
 
 ## CPU
 
-- 386/486 integer core: real mode, protected mode, V86, paging, TSS, GDT/LDT.
+- Pentium MMX integer core (CPUID, CMPXCHG8B, RDTSC, MSRs): real mode, protected mode, V86, paging, TSS, GDT/LDT.
 - 16/32-bit operands and addressing.
 - Exceptions: #DE, #UD, #GP, #PF, #DF, #TS, #NP, #SS, #BP, #OF.
-- No FPU in the first pass; add x87 after Win98 boot (98 works without it for
-  most setup/desktop paths, but some apps need it).
+- x87 with 80-bit precision (`core/Fpu.lua`), and MMX on the same registers
+  (`core/Mmx.lua`).
 
 The inherited `Cpu.lua` already has 286 protected mode, descriptor caches, call
 gates, IDT and 386 instruction subsets. RVPC keeps that as a reference but

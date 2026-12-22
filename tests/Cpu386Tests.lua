@@ -645,6 +645,55 @@ T("tlb_hit_rechecks_protection_bits", function(expect)
 	expect(cpu.lastPageFault ~= nil and cpu.lastPageFault.errorCode == 3, "write fault error code")
 end)
 
+-- Stores that run into a read-only page restart as if they had not begun. Both
+-- operands straddle 400FFFh, whose next page is read-only.
+T("faulting_stores_change_nothing", function(expect)
+	const cases = {
+		{ name = "ADC", code = { 0x11, 0x05, 0xFE, 0x0F, 0x40, 0x00 } }, -- ADC [400FFE],EAX
+		{ name = "CMPXCHG8B", code = { 0x0F, 0xC7, 0x0D, 0xFC, 0x0F, 0x40, 0x00 } }, -- [400FFC]
+	}
+	for _, case in cases do
+		const m = pagedMachine()
+		const cpu = m.cpu
+		m.mem:write32(0x5004, 0x00901005) -- read-only
+		installGate(m, 14, 0x6000, 8, 0x8E)
+		m.mem:write32(0x900FFC, 0x11111111)
+		m.mem:write32(0x901000, 0x22222222)
+		cpu.cr0 = bor(cpu.cr0, 0x10000) -- WP
+		cpu:wr32(0, 0x11111111)
+		cpu:wr32(2, 0x22222222)
+		cpu:wr32(3, 0x33333333)
+		cpu:wr32(1, 0x44444444)
+		cpu.flags = 0x003 -- CF
+		putCode(m, 0x10000, case.code)
+		cpu.ip = 0x10000
+		cpu:step()
+		expect(cpu.pageFaults == 1 and cpu.ip == 0x6000, case.name .. ": one #PF")
+		const flags = cpu:read32(cpu:rr32(4) + 12)
+		expect(band(flags, 0x8D5) == 1, ("%s: pushed flags %X"):format(case.name, flags))
+		expect(m.mem:read32(0x900FFC) == 0x11111111, case.name .. ": first half unchanged")
+	end
+end)
+
+T("rdtsc_at_ring_3_with_tsd", function(expect)
+	const m = freshMachine()
+	const cpu = m.cpu
+	flat32(m)
+	putCode(m, 0x10000, { 0x0F, 0x31 })
+	for _, case in { { 0, 0 }, { 4, 1 } } do
+		cpu.cr[4] = case[1]
+		cpu.cs = 0x0B
+		cpu.segSel.cs = 0x0B
+		cpu.ip = 0x10000
+		local faults = 0
+		cpu.fault = function()
+			faults += 1
+		end
+		cpu:step()
+		expect(faults == case[2], ("CR4 %X: %d faults"):format(case[1], faults))
+	end
+end)
+
 T("tlb_walk_sets_accessed_and_dirty_bits", function(expect)
 	const m = pagedMachine()
 	const cpu = m.cpu

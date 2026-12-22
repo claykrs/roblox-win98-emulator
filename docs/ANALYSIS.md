@@ -21,6 +21,7 @@ below is done; details of each fix are in the [engineering log](ENGINEERING-LOG.
 | 16-bit protected-mode code (CAB unpacking during a driver install, `--bench 20000000 --bench-run 1`) | 1.9 M steps/s | 4.1 M/s |
 | MS-DOS mode at the prompt (real-mode DOS and BIOS, `--bench 40000000 --bench-run 1`) | 2.3 M steps/s | 5.1 M/s |
 | Windows drivers and system files loading (protected mode, `--bench 40000000 --bench-run 1`) | 3.2 M steps/s | 4.6 M/s |
+| 3D Pipes screen saver (OpenGL in software, `--bench 8000000 --bench-run 1`) | 1.7 M steps/s | 3.5 M/s |
 | Mostly idle desktop (`lockstep.lua cold.snap.101200m`) | 3.5 M steps/s | 11.6 M/s |
 | Power-on to desktop, headless (Lune) | ~1 hour | ~15 min (~3.1 M steps/s over the whole boot) |
 | Power-on to desktop, Studio Play (30 ms per frame) | ~17 min at 1.3–1.4 M/s | ~13 min at 1.6–2.3 M/s; re-measured 2026-12-21: under 7 min on the Bochs disk, ~2.7 min on the Cirrus disk; 2026-12-22: under 2 min on the Cirrus disk, at ~2.8 M/s after the ring-change work |
@@ -65,6 +66,9 @@ The hot spots, largest first, and what replaced them:
 15. **Page-table bookkeeping** -> a frame that is no longer a page table is plain
    RAM again, and a changed entry drops only the TLB slots that used it.
 
+16. **x87 and MMX** -> decoded once and run from the cache, with the same code as the
+    interpreter: floating point 3 to 5 times as fast.
+
 Every cache path is checked against the interpreter: `tests/FastTests.lua`
 runs small programs both ways at every chunk size, and `tools/lockstep.lua`
 runs a Windows checkpoint on both and compares registers every chunk and all of
@@ -76,6 +80,7 @@ RAM periodically (identical over 15M steps on four checkpoints after the latest 
 CPU
 - [x] Decoded-instruction cache, 32-bit register file, data TLB, lazy flags, REP chunks.
 - [x] SHLD/SHRD OF, PUSHFD VM/RF, 32-bit BOUND, LEAVE stack size.
+- [x] Pentium MMX: CPUID, MMX, CMPXCHG8B, RDTSC, MSRs (checked against a real CPU).
 - [x] Undefined opcodes raise #UD everywhere instead of stopping the host;
       undeliverable faults double-fault and reset.
 

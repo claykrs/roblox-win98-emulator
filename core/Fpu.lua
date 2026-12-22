@@ -78,6 +78,8 @@ local blocked = false
 const Fpu = {}
 Fpu.__index = Fpu
 
+type Handler = (self: any, cpu: any, e: any) -> ()
+
 export type Fpu = typeof(setmetatable(
 	{} :: {
 		rSign: { number },
@@ -91,23 +93,34 @@ export type Fpu = typeof(setmetatable(
 		invalidCount: number,
 		stackFaultCount: number,
 		pendingMf: boolean,
-		lastOpcode: number,
 		instIP: number,
 		instCS: number,
 		dataIP: number,
 		dataDS: number,
 		fop: number,
 		canonical: boolean,
+		mmx: boolean, -- the last instruction here was an MMX one
 		reset: (self: Fpu) -> (),
 		st: (self: Fpu, index: number) -> number,
 		tagWord: (self: Fpu) -> number,
 		wait: (self: Fpu, cpu: any) -> (),
+		enterMmx: (self: Fpu) -> (),
+		emms: (self: Fpu) -> (),
 		execute: (self: Fpu, cpu: any, opcode: number, e: any) -> (),
+		run: (
+			self: Fpu,
+			cpu: any,
+			handler: Handler,
+			e: any,
+			ip: number,
+			cs: number,
+			ds: number,
+			fop: number
+		) -> (),
+		setControl: (self: Fpu, control: number) -> (),
 	},
 	Fpu
 ))
-
-type Handler = (self: Fpu, cpu: any, e: any) -> ()
 
 ---------------------------------------------------------------------
 -- 64-bit shifts on 32-bit limbs
@@ -2875,9 +2888,7 @@ local function executeControl(self: Fpu, cpu: any, opcode: number, e: any)
 	if self.pendingMf then
 		cpu:fault(16)
 	elseif e.mod ~= 3 and opcode == 0xD9 and reg == 5 then -- FLDCW
-		const control = cpu:read16(cpu:linear(e.seg, e.off, 2))
-		self.control = bor(band(control, CONTROL_BITS), CONTROL_FIXED)
-		refreshPending(self)
+		self:setControl(cpu:read16(cpu:linear(e.seg, e.off, 2)))
 	elseif e.mod ~= 3 and opcode == 0xD9 and reg == 4 then
 		fldenv(self, cpu, e)
 	elseif e.mod ~= 3 and opcode == 0xDD and reg == 4 then
@@ -2890,7 +2901,7 @@ end
 function Fpu.reset(self: Fpu)
 	self.invalidCount = 0
 	self.stackFaultCount = 0
-	self.lastOpcode = 0
+	self.mmx = false
 	for index = 0, 7 do
 		self.rSign[index] = 0
 		self.rExp[index] = 0
@@ -2913,6 +2924,29 @@ function Fpu.tagWord(self: Fpu): number
 	return word
 end
 
+-- What every MMX instruction but EMMS does to the x87 state: TOP is 0 and no
+-- register is empty.
+function Fpu.enterMmx(self: Fpu)
+	if not self.canonical then
+		canonicalize(self)
+	end
+	setTop(self, 0)
+	for index = 0, 7 do
+		if self.tags[index] == TAG_EMPTY then
+			self.tags[index] = tagFor(self.rExp[index], self.rHi[index], self.rLo[index])
+		end
+	end
+	self.mmx = true
+end
+
+function Fpu.emms(self: Fpu)
+	setTop(self, 0)
+	for index = 0, 7 do
+		self.tags[index] = TAG_EMPTY
+	end
+	self.mmx = false
+end
+
 function Fpu.wait(self: Fpu, cpu: any)
 	if self.pendingMf then
 		cpu:fault(16)
@@ -2920,8 +2954,7 @@ function Fpu.wait(self: Fpu, cpu: any)
 end
 
 function Fpu.execute(self: Fpu, cpu: any, opcode: number, e: any)
-	blocked = false
-	self.lastOpcode = opcode
+	self.mmx = false
 	if not self.canonical then
 		canonicalize(self)
 	end
@@ -2936,14 +2969,60 @@ function Fpu.execute(self: Fpu, cpu: any, opcode: number, e: any)
 		cpu:fault(16)
 		return
 	end
-	self.instIP = cpu.opIP
-	self.instCS = cpu.cs
-	self.fop = (opcode - 0xD8) * 256 + mod * 64 + reg * 8 + e.rm
-	if mod ~= 3 then
+	self:run(
+		cpu,
+		handler,
+		e,
+		cpu.opIP,
+		cpu.cs,
+		if mod ~= 3 then cpu[e.seg] else 0,
+		(opcode - 0xD8) * 256 + mod * 64 + reg * 8 + e.rm
+	)
+end
+
+-- Run a decoded instruction that execute() or core/Fast.lua has cleared to run:
+-- no exception is pending. `cpu` only has to provide the memory access.
+function Fpu.run(
+	self: Fpu,
+	cpu: any,
+	handler: Handler,
+	e: any,
+	ip: number,
+	cs: number,
+	ds: number,
+	fop: number
+)
+	blocked = false
+	self.mmx = false
+	self.instIP = ip
+	self.instCS = cs
+	self.fop = fop
+	if e.mod ~= 3 then
 		self.dataIP = e.off
-		self.dataDS = cpu[e.seg]
+		self.dataDS = ds
 	end
 	handler(self, cpu, e)
+end
+
+-- The handler of an instruction that needs nothing of the CPU but its memory
+-- operand; core/Fast.lua keeps it with the decoded instruction and calls run().
+function Fpu.handlerFor(opcode: number, mod: number, reg: number): Handler?
+	const key = (opcode - 0xD8) * 8 + reg + 1
+	if mod ~= 3 then
+		return OPS[key] or nil
+	elseif
+		(opcode == 0xDA and reg < 4) -- FCMOVcc
+		or ((opcode == 0xDB or opcode == 0xDF) and (reg == 5 or reg == 6)) -- FCOMI
+	then
+		return nil
+	end
+	return OPS[key + REGISTER] or nil
+end
+
+-- FLDCW with no exception pending.
+function Fpu.setControl(self: Fpu, control: number)
+	self.control = bor(band(control, CONTROL_BITS), CONTROL_FIXED)
+	refreshPending(self)
 end
 
 function Fpu.new()

@@ -7,7 +7,7 @@
 -- code over and over, so this module decodes an instruction once into a closure
 -- that has its registers, displacement and immediate bound as upvalues, and
 -- keeps the closures per physical code page. Anything it does not know (system
--- instructions, task switches, x87) is executed by Cpu.executeStep, so the two
+-- instructions, task switches) is executed by Cpu.executeStep, so the two
 -- always agree:
 --
 --   * Registers live in one buffer (`cpu.regs`), shared with Cpu.
@@ -23,6 +23,9 @@
 -- One step is one instruction, exactly as with executeStep, so device timing
 -- and checkpoints do not depend on which path ran. All state is in upvalues,
 -- which keeps it out of checkpoints.
+
+const Fpu = require("./Fpu")
+const Mmx = require("./Mmx")
 
 const band, bor, bxor, bnot, lshift, rshift =
 	bit32.band, bit32.bor, bit32.bxor, bit32.bnot, bit32.lshift, bit32.rshift
@@ -3820,6 +3823,175 @@ function Fast.new(
 		end
 	end
 	B0F[0x02], B0F[0x03] = descriptorPart, descriptorPart
+
+	-- x87 and MMX. Their code is shared with the interpreter: Fpu and Mmx see the
+	-- memory operand through this stand-in for the CPU, where an address is the
+	-- offset in segment `opSeg`.
+	local opSeg = 0
+	const operand = {
+		linear = function(_self: any, _name: string, off: number, size: number): number
+			if off + size - 1 > rf64(S, opSeg + 16) or off < rf64(S, opSeg + 8) then
+				settle()
+				cpu:linear(SEG_NAMES[opSeg / 24 + 1], off, size) -- faults
+			end
+			return off
+		end,
+		read8 = function(_self: any, off: number): number
+			return rd8(opSeg, off)
+		end,
+		read16 = function(_self: any, off: number): number
+			return rd16(opSeg, off)
+		end,
+		read32 = function(_self: any, off: number): number
+			return rd32(opSeg, off)
+		end,
+		write8 = function(_self: any, off: number, v: number)
+			wr8(opSeg, off, v)
+		end,
+		write16 = function(_self: any, off: number, v: number)
+			wr16(opSeg, off, v)
+		end,
+		write32 = function(_self: any, off: number, v: number)
+			wr32(opSeg, off, v)
+		end,
+		readRM32 = function(_self: any, e: any): number
+			return if e.mod == 3 then r32(R, e.rm * 4) else rd32(opSeg, e.off)
+		end,
+		writeRM32 = function(_self: any, e: any, v: number)
+			if e.mod == 3 then
+				w32(R, e.rm * 4, v)
+			else
+				wr32(opSeg, e.off, v)
+			end
+		end,
+	}
+
+	-- Not now: CR0.EM or TS is set, or an x87 exception is waiting.
+	local function fpuBusy(fpu: any): boolean
+		return band(cpu.cr0, 0xC) ~= 0 or fpu.pendingMf or not fpu.canonical
+	end
+
+	local function x87(start: number, op: number): Op?
+		modrm()
+		const mod, reg, rm = mMod, mReg, mRm
+		const len = dp - start
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		const handler = Fpu.handlerFor(op, mod, reg)
+		if not cpu.fpu then
+			return nil
+		elseif handler then
+			const fop = (op - 0xD8) * 256 + mod * 64 + reg * 8 + rm
+			const name = SEG_NAMES[sg / 24 + 1]
+			const e = { mod = mod, reg = reg, rm = rm, seg = name, off = 0 }
+			if mod == 3 then
+				return function()
+					const fpu = cpu.fpu
+					if fpuBusy(fpu) then
+						slow()
+						return
+					end
+					fpu:run(operand, handler, e, ip, cpu.cs, 0, fop)
+					ip += len
+				end
+			end
+			return function()
+				const fpu = cpu.fpu
+				if fpuBusy(fpu) then
+					slow()
+					return
+				end
+				opSeg = sg
+				e.off = band(r32(R, b) + r32(R, x) * s + d, m)
+				fpu:run(operand, handler, e, ip, cpu.cs, cpu[name], fop)
+				ip += len
+			end
+		elseif op == 0xDF and mod == 3 and reg == 4 and rm == 0 then -- FNSTSW AX
+			return function()
+				if band(cpu.cr0, 0xC) ~= 0 then
+					slow()
+					return
+				end
+				const fpu = cpu.fpu
+				fpu.mmx = false
+				w16(R, 0, fpu.status)
+				ip += len
+			end
+		elseif mod ~= 3 and op == 0xD9 and (reg == 5 or reg == 7) then -- FLDCW, FNSTCW
+			return function()
+				const fpu = cpu.fpu
+				if fpuBusy(fpu) then
+					slow()
+					return
+				end
+				const off = band(r32(R, b) + r32(R, x) * s + d, m)
+				if reg == 5 then
+					fpu:setControl(rd16(sg, off))
+				else
+					wr16(sg, off, fpu.control)
+				end
+				fpu.mmx = false
+				ip += len
+			end
+		end
+		return nil
+	end
+	for op = 0xD8, 0xDF do
+		B[op] = x87
+	end
+	B[0x9B] = function(start: number): Op? -- FWAIT
+		const len = dp - start
+		return function()
+			if cpu.fpu and not cpu.fpu.pendingMf and band(cpu.cr0, 0xA) ~= 0xA then
+				ip += len
+			else
+				slow()
+			end
+		end
+	end
+
+	local function mmx(start: number, op: number): Op?
+		if not cpu.fpu then
+			return nil
+		elseif op == 0x77 then -- EMMS
+			const len = dp - start
+			return function()
+				const fpu = cpu.fpu
+				if fpuBusy(fpu) then
+					slow()
+					return
+				end
+				fpu:emms()
+				ip += len
+			end
+		end
+		modrm()
+		const e = { mod = mMod, reg = mReg, rm = mRm, seg = "", off = 0, imm = 0 }
+		if op >= 0x71 and op <= 0x73 then
+			if mMod ~= 3 or mReg == 0 or mReg % 2 == 1 or (op == 0x73 and mReg == 4) then
+				return nil -- undefined
+			end
+			e.imm = next8()
+		end
+		const len = dp - start
+		const sg, b, x, s, d, m = eSeg, eB, eX, eS, eD, eM
+		const memory = mMod ~= 3
+		return function()
+			const fpu = cpu.fpu
+			if fpuBusy(fpu) then
+				slow()
+				return
+			end
+			if memory then
+				opSeg = sg
+				e.off = band(r32(R, b) + r32(R, x) * s + d, m)
+			end
+			Mmx.execute(fpu, operand, op, e)
+			ip += len
+		end
+	end
+	for _, op in Mmx.CODES do
+		B0F[op] = mmx
+	end
 
 	-- CMC/CLC/STC/CLD/STD
 	local function flagOp(clear: number, set: number, flip: number): Builder

@@ -1,6 +1,6 @@
 --!native
 --!strict
--- Cpu.lua -- 8086/286/386/486 integer core (bit32 only, no native bitwise ops).
+-- Cpu.lua -- 8086/286/386/486/Pentium MMX integer core (bit32 only, no native bitwise ops).
 -- `regs` holds EAX ECX EDX EBX ESP EBP ESI EDI as little-endian dwords, so AX/AL/AH
 -- are narrower reads of the same slot (8-bit reg i<4 low / i>=4 high). `r[1..8]`
 -- and `rHi[1..8]` are views of the low and high words for tools, tests and
@@ -8,22 +8,26 @@
 -- to 64 KiB on every fetch.
 
 const Fast = require("./Fast")
+const Mmx = require("./Mmx")
 
 const band, bor, bxor, bnot, lshift, rshift =
 	bit32.band, bit32.bor, bit32.bxor, bit32.bnot, bit32.lshift, bit32.rshift
 
 const CF, PF, AF, ZF, SF, TF, IFF, DFF, OFLG = 1, 4, 16, 64, 128, 256, 512, 1024, 2048
+const ARITH_FLAGS = 0x8D5 -- CF PF AF ZF SF OF
 const RF = 0x10000
 const VM = 0x20000
 const NT = 0x4000
 const AC = 0x40000
+const ID = 0x200000 -- can be changed on a CPU that has CPUID
 const ALWAYS = 2
 const FLAGMASK = 4053 -- CF|PF|AF|ZF|SF|TF|IF|DF|OF (0xFD5)
-const FLAGMASK_386 = bor(FLAGMASK, 0x7000, RF, VM, AC) -- 386: IOPL/NT/RF/VM/AC
+const FLAGMASK_386 = bor(FLAGMASK, 0x7000, RF, VM, AC, ID) -- 386: IOPL/NT/RF/VM/AC/ID
 const FIXEDFLAGS = bor(0xF000, ALWAYS) -- bits 15-12 plus bit 1 read as 1 on 8086
 const FIXEDFLAGS_286 = ALWAYS -- 286 real mode: bits 12-15 read as 0
 
 const CR0_PE = 0x00000001
+const CR0_MP = 0x00000002
 const CR0_EM = 0x00000004
 const CR0_TS = 0x00000008
 -- ET reads as 1 on a 486 (and on a 386 with a 387); Win9x checks it to
@@ -31,6 +35,8 @@ const CR0_TS = 0x00000008
 const CR0_ET = 0x00000010
 const CR0_WP = 0x00010000
 const CR0_PG = 0x80000000
+const CR4_TSD = 0x00000004 -- RDTSC only at CPL 0
+const CR4_PCE = 0x00000100 -- RDPMC at any CPL
 
 -- Paging TLB entry layout: bits 1-20 hold the frame (phys>>12 for 4 KiB pages,
 -- phys>>22 for 4 MiB pages), bit 0 records that the PTE dirty bit is already
@@ -159,11 +165,15 @@ export type Cpu = {
 	-- is built.
 	opIP: number,
 	opSP: number,
+	opFlags: number,
 	opActive: boolean,
 	opCS: number,
 	faultIP: number?,
 	faultCS: number?,
 	tsc: number,
+	tscLo: number,
+	tscHi: number,
+	msr: { [number]: number }, -- two halves per register
 	lastIoStringDest: number,
 	lastIoStringCount: number,
 	lastIoStringPort: number,
@@ -450,11 +460,15 @@ function Cpu.new(mem: any, io: Io?, config: any?): Cpu
 	self.descCache = {}
 	self.opIP = 0
 	self.opSP = 0
+	self.opFlags = 0
 	self.opActive = false
 	self.opCS = 0
 	self.faultIP = nil
 	self.faultCS = nil
 	self.tsc = 0
+	self.tscLo = 0
+	self.tscHi = 0
+	self.msr = {}
 	self.lastIoStringDest = 0
 	self.lastIoStringCount = 0
 	self.lastIoStringPort = 0
@@ -549,6 +563,8 @@ end
 local function rewindStackForFault(self: any)
 	if self.opActive then
 		buffer.writeu32(self.regs, 16, self.opSP)
+		-- An ADC to memory restarts with the carry it started with.
+		self.flags = bor(band(self.flags, bnot(ARITH_FLAGS)), band(self.opFlags, ARITH_FLAGS))
 	end
 end
 
@@ -748,7 +764,7 @@ end
 -- page-table walk only runs on a miss. Hits re-check U/S and R/W (and the 4 MiB
 -- reserved-bit condition) against the current access and CR0.WP, so every #PF
 -- carries the same error-code bits an uncached walk would produce. 4 MiB pages
--- require CR4.PSE, which this 486-class core leaves disabled, but accepting a
+-- require CR4.PSE, which CPUID does not offer, but accepting a
 -- present 4 MiB PDE is useful for guests that set it by hand.
 function Cpu.translatePage(
 	self: Cpu,
@@ -978,12 +994,21 @@ function Cpu.write8(self: Cpu, addr: number, value: number, supervisor: boolean?
 	end
 end
 
+-- A store across two pages takes the faults of both before it changes a byte:
+-- the restarted instruction may read its operand again.
+local function probeStraddle(self: Cpu, addr: number, supervisor: boolean?)
+	const user = not supervisor and isUser(self)
+	C_translatePage(self, addr, true, user, false)
+	C_translatePage(self, band(bor(addr, 0xFFF) + 1, 0xFFFFFFFF), true, user, false)
+end
+
 function Cpu.write16(self: Cpu, addr: number, value: number, supervisor: boolean?): ()
 	if band(self.cr0, CR0_PG) == 0 then
 		self.mem:write16(addr, value)
 		return
 	end
 	if band(addr, 0xFFF) == 0xFFF then
+		probeStraddle(self, addr, supervisor)
 		C_write8(self, addr, band(value, 0xFF), supervisor)
 		if not self.aborting then
 			C_write8(self, addr + 1, band(rshift(value, 8), 0xFF), supervisor)
@@ -1020,6 +1045,7 @@ function Cpu.write32(self: Cpu, addr: number, value: number, supervisor: boolean
 		return
 	end
 	if band(addr, 0xFFF) > 0xFFC then
+		probeStraddle(self, addr, supervisor)
 		C_write16(self, addr, band(value, 0xFFFF), supervisor)
 		if not self.aborting then
 			C_write16(self, addr + 2, band(rshift(value, 16), 0xFFFF), supervisor)
@@ -1128,9 +1154,13 @@ function Cpu.reset(self: Cpu)
 	self.faultCS = nil
 	self.opIP = 0
 	self.opSP = 0
+	self.opFlags = 0
 	self.opActive = false
 	self.opCS = 0
 	self.tsc = 0
+	self.tscLo = 0
+	self.tscHi = 0
+	self.msr = {}
 	self.intCounts = {}
 	self.gdtr = { base = 0, limit = 0 }
 	self.idtr = { base = 0, limit = 0 }
@@ -3184,7 +3214,9 @@ H[0x9A] = function(cpu: any) -- CALL far imm
 	cpu:farCall(cs, ip, true)
 end
 H[0x9B] = function(cpu: any) -- WAIT/FWAIT observes a pending x87 #MF
-	if cpu.fpu then
+	if band(cpu.cr0, bor(CR0_MP, CR0_TS)) == bor(CR0_MP, CR0_TS) then
+		cpu:fault(7) -- #NM: the pending error belongs to another task
+	elseif cpu.fpu then
 		cpu.fpu:wait(cpu)
 	end
 end
@@ -5258,7 +5290,7 @@ H0F[0xB1] = function(cpu: any)
 end
 
 -- 0F 18-1F hintable-NOP family (P6+; treated as modrm-consuming no-ops so
--- newer toolchains' multi-byte NOPs run on this 486-class CPU).
+-- newer toolchains' multi-byte NOPs run on this Pentium-class CPU).
 for nop = 0x18, 0x1F do
 	H0F[nop] = function(cpu: any)
 		C_modrm(cpu)
@@ -5268,38 +5300,142 @@ end
 H0F[0x0B] = function(cpu: any): ()
 	invalidOpcode(cpu, ("#UD: UD2 at %04X:%08X"):format(cpu.cs, cpu.ip))
 end
+-- A Pentium MMX (P55C) without the features this core does not model: VME, DE,
+-- PSE and MCE. Without a coprocessor it has no MMX either.
 H0F[0xA2] = function(cpu: any) -- CPUID
 	const leaf = C_rr32(cpu, 0)
+	local eax, ebx, ecx, edx = 0, 0, 0, 0
 	if leaf == 0 then
-		C_wr32(cpu, 0, 1)
-		C_wr32(cpu, 3, 0x756E6547) -- "Genu"
-		C_wr32(cpu, 2, 0x49656E69) -- "ineI"
-		C_wr32(cpu, 1, 0x6C65746E) -- "ntel"
+		eax, ebx, edx, ecx = 1, 0x756E6547, 0x49656E69, 0x6C65746E -- "GenuineIntel"
 	elseif leaf == 1 then
-		C_wr32(cpu, 0, 0x00000400) -- 486-class signature
-		C_wr32(cpu, 3, 0)
-		C_wr32(cpu, 1, 0)
-		local edx = 0x00000010 -- TSC (RDTSC is implemented)
+		eax = 0x00000543 -- family 5, model 4, stepping 3
+		edx = 0x00000130 -- TSC, MSR, CMPXCHG8B
 		if cpu.fpu then
-			edx = bor(edx, 0x00000001) -- FPU present
+			edx = bor(edx, 0x00800001) -- FPU, MMX
 		end
-		C_wr32(cpu, 2, edx)
-	elseif leaf == 0x80000000 then
-		C_wr32(cpu, 0, 0x80000000)
-		C_wr32(cpu, 3, 0)
-		C_wr32(cpu, 1, 0)
-		C_wr32(cpu, 2, 0)
+	end
+	C_wr32(cpu, 0, eax)
+	C_wr32(cpu, 1, ecx)
+	C_wr32(cpu, 2, edx)
+	C_wr32(cpu, 3, ebx)
+end
+
+-- The time-stamp counter counts retired instructions. WRMSR moves it by an
+-- offset, since cpu.tsc itself also paces the devices. The offset is kept in
+-- halves: one double cannot hold 64 bits.
+local function timeStamp(cpu: any): (number, number)
+	const lo = cpu.tsc % 2 ^ 32 + cpu.tscLo
+	return lo % 2 ^ 32, (cpu.tsc // 2 ^ 32 + cpu.tscHi + lo // 2 ^ 32) % 2 ^ 32
+end
+
+H0F[0x31] = function(cpu: any) -- RDTSC
+	if band(cpu.cr[4] or 0, CR4_TSD) ~= 0 and privilegeDenied(cpu) then
+		return
+	end
+	const lo, hi = timeStamp(cpu)
+	C_wr32(cpu, 0, lo)
+	C_wr32(cpu, 2, hi)
+end
+
+-- Model-specific registers of the P55C. The machine-check, cache-test and
+-- performance-counter registers hold what is written and count nothing.
+const MSR_TSC = 0x10
+const MSRS: { [number]: boolean } = {}
+for index = 0x00, 0x13 do
+	MSRS[index] = index ~= 0x03 and index ~= 0x0A and index ~= 0x0F and index ~= MSR_TSC
+end
+
+H0F[0x30] = function(cpu: any) -- WRMSR
+	if privilegeDenied(cpu) then
+		return
+	end
+	const index, lo, hi = C_rr32(cpu, 1), C_rr32(cpu, 0), C_rr32(cpu, 2)
+	if index == MSR_TSC then
+		const low = lo - cpu.tsc % 2 ^ 32
+		cpu.tscLo = low % 2 ^ 32
+		cpu.tscHi = (hi - cpu.tsc // 2 ^ 32 + low // 2 ^ 32) % 2 ^ 32
+	elseif MSRS[index] then
+		cpu.msr[index * 2] = lo
+		cpu.msr[index * 2 + 1] = hi
 	else
-		C_wr32(cpu, 0, 0)
-		C_wr32(cpu, 3, 0)
-		C_wr32(cpu, 1, 0)
-		C_wr32(cpu, 2, 0)
+		cpu:fault(13, 0)
 	end
 end
 
-H0F[0x31] = function(cpu: any) -- RDTSC (monotonic instruction count)
-	C_wr32(cpu, 0, band(cpu.tsc or 0, 0xFFFFFFFF))
-	C_wr32(cpu, 2, band(rshift(cpu.tsc or 0, 32), 0xFFFFFFFF))
+H0F[0x32] = function(cpu: any) -- RDMSR
+	if privilegeDenied(cpu) then
+		return
+	end
+	const index = C_rr32(cpu, 1)
+	local lo, hi
+	if index == MSR_TSC then
+		lo, hi = timeStamp(cpu)
+	elseif MSRS[index] then
+		lo, hi = cpu.msr[index * 2] or 0, cpu.msr[index * 2 + 1] or 0
+	else
+		cpu:fault(13, 0)
+		return
+	end
+	C_wr32(cpu, 0, lo)
+	C_wr32(cpu, 2, hi)
+end
+
+H0F[0x33] = function(cpu: any) -- RDPMC
+	if band(cpu.cr[4] or 0, CR4_PCE) == 0 and privilegeDenied(cpu) then
+		return
+	end
+	const index = C_rr32(cpu, 1)
+	if index > 1 then
+		cpu:fault(13, 0)
+		return
+	end
+	C_wr32(cpu, 0, cpu.msr[(0x12 + index) * 2] or 0)
+	C_wr32(cpu, 2, band(cpu.msr[(0x12 + index) * 2 + 1] or 0, 0xFF)) -- 40-bit counters
+end
+
+H0F[0xC7] = function(cpu: any) -- CMPXCHG8B m64
+	const e = C_modrm(cpu)
+	if e.reg ~= 1 or e.mod == 3 then
+		invalidOpcode(cpu, "bad 0F C7 /" .. e.reg)
+	end
+	const address = C_linear(cpu, e.seg, e.off, 8)
+	const lo, hi = C_read32(cpu, address), C_read32(cpu, address + 4)
+	const equal = lo == C_rr32(cpu, 0) and hi == C_rr32(cpu, 2)
+	-- The memory operand is written either way, so it has to be writable. Both
+	-- halves take their page faults before anything changes.
+	C_write32(cpu, address + 4, hi)
+	C_write32(cpu, address, if equal then C_rr32(cpu, 3) else lo)
+	if equal then
+		C_write32(cpu, address + 4, C_rr32(cpu, 1))
+	else
+		C_wr32(cpu, 0, lo)
+		C_wr32(cpu, 2, hi)
+	end
+	C_setbits(cpu, ZF, equal)
+end
+
+-- MMX. CR0.EM makes it undefined; TS and pending x87 errors work as for x87.
+for _, code in Mmx.CODES do
+	H0F[code] = function(cpu: any)
+		const fpu = cpu.fpu
+		if not fpu or band(cpu.cr0, CR0_EM) ~= 0 then
+			invalidOpcode(cpu, "MMX without a coprocessor")
+		elseif band(cpu.cr0, CR0_TS) ~= 0 then
+			cpu:fault(7) -- #NM
+		elseif fpu.pendingMf then
+			cpu:fault(16)
+		elseif code == 0x77 then
+			fpu:emms()
+		else
+			const e: any = C_modrm(cpu)
+			if code >= 0x71 and code <= 0x73 then
+				e.imm = C_fetch8(cpu)
+			end
+			if not Mmx.execute(fpu, cpu, code, e) then
+				invalidOpcode(cpu, ("bad 0F %02X"):format(code))
+			end
+		end
+	end
 end
 
 H0F[0xAF] = function(cpu: any) -- IMUL r, r/m
@@ -5553,6 +5689,7 @@ function Cpu.executeStep(self: Cpu): number
 	-- operand byte is fetched, so the fetch window is validated once here.
 	self.fwOk = fetchWindowValid(self, self.ip, self.ip)
 	self.opSP = buffer.readu32(self.regs, 16)
+	self.opFlags = self.flags
 	self.opActive = true
 	self.faultIP = nil
 	self.faultCS = nil

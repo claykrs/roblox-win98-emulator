@@ -7,6 +7,8 @@
 
 local Memory = require("../core/Memory")
 local Cpu = require("../core/Cpu")
+local Fpu = require("../core/Fpu")
+local Mmx = require("../core/Mmx")
 local Machine = require("../core/Machine")
 local Pic = require("../core/Pic")
 local Pit = require("../core/Pit")
@@ -64,6 +66,17 @@ add(ESCAPED, 0xAF)
 add(ESCAPED, 0xB2)
 add(ESCAPED, 0xB6, 0xB7)
 add(ESCAPED, 0xBA, 0xBF)
+-- x87 and MMX streams: mostly those, between enough integer code to move
+-- addresses around.
+local PLAIN_FPU, ESCAPED_FPU = {}, table.clone(Mmx.CODES)
+for _ = 1, 4 do
+	add(PLAIN_FPU, 0xD8, 0xDF)
+end
+add(PLAIN_FPU, 0x9B)
+add(PLAIN_FPU, 0x40, 0x4F)
+add(PLAIN_FPU, 0x88, 0x8B)
+add(PLAIN_FPU, 0xB8, 0xBF)
+table.insert(ESCAPED_FPU, 0xC7)
 
 local function build(slow, deps, hdd)
 	local m = Machine.new(deps or { Memory = Memory, Cpu = Cpu }, {
@@ -94,6 +107,33 @@ local function dump(m)
 	}
 	for i = 0, 7 do
 		out[#out + 1] = ("%08X"):format(buffer.readu32(c.regs, i * 4))
+	end
+	local f = c.fpu
+	if f then
+		for _, name in
+			{
+				"top",
+				"control",
+				"status",
+				"fop",
+				"instIP",
+				"instCS",
+				"dataIP",
+				"dataDS",
+				"pendingMf",
+			}
+		do
+			out[#out + 1] = ("%s=%s"):format(name, tostring(f[name]))
+		end
+		for i = 0, 7 do
+			out[#out + 1] = ("%d:%d%04X%08X%08X"):format(
+				f.tags[i],
+				f.rSign[i],
+				f.rExp[i],
+				f.rHi[i],
+				f.rLo[i]
+			)
+		end
 	end
 	return table.concat(out, " ")
 end
@@ -169,7 +209,7 @@ local function seed(m, code, regs, protected, flags)
 	cpu.halted = false
 end
 
-local function fuzz(protected, rounds, seedValue)
+local function fuzz(protected, rounds, seedValue, float)
 	return function(expect)
 		local state = seedValue
 		local function draw(n)
@@ -177,18 +217,21 @@ local function fuzz(protected, rounds, seedValue)
 			state = state * 48271 % 2147483647
 			return state // 7 % n
 		end
-		local fast, slow = build(false), build(true)
+		local deps = if float then { Memory = Memory, Cpu = Cpu, Fpu = Fpu } else nil
+		local fast, slow = build(false, deps), build(true, deps)
+		local plain = if float then PLAIN_FPU else PLAIN
+		local escaped = if float then ESCAPED_FPU else ESCAPED
 		local code = buffer.create(SIZE)
 		local before = buffer.create(RAM)
 		for round = 1, rounds do
 			local at = 0
 			while at < SIZE - 8 do
-				if draw(6) == 0 then
+				if draw(if float then 3 else 6) == 0 then
 					buffer.writeu8(code, at, 0x0F)
-					buffer.writeu8(code, at + 1, ESCAPED[draw(#ESCAPED) + 1])
+					buffer.writeu8(code, at + 1, escaped[draw(#escaped) + 1])
 					at += 2
 				else
-					buffer.writeu8(code, at, PLAIN[draw(#PLAIN) + 1])
+					buffer.writeu8(code, at, plain[draw(#plain) + 1])
 					at += 1
 				end
 				for _ = 1, draw(4) do
@@ -262,6 +305,7 @@ local function program(spec)
 		local deps = {
 			Memory = Memory,
 			Cpu = Cpu,
+			Fpu = if spec.float then Fpu else nil,
 			Pic = if spec.irq then Pic else nil,
 			Ide = if spec.disk then Ide else nil,
 		}
@@ -665,6 +709,8 @@ return {
 	},
 	{ name = "random 16-bit real mode", run = fuzz(false, 150, 20261) },
 	{ name = "random 32-bit protected mode", run = fuzz(true, 150, 777) },
+	{ name = "random x87 and MMX, real mode", run = fuzz(false, 150, 4051, true) },
+	{ name = "random x87 and MMX, protected mode", run = fuzz(true, 150, 8087, true) },
 	{
 		name = "cache: size-prefixed near call, jmp, ret and jcc",
 		run = program({
@@ -971,6 +1017,46 @@ return {
 				expect(buffer.readu32(m.cpu.regs, 24) == 0x66 + 5, "five calls of the new page")
 			end,
 			slowMax = 4,
+		}),
+	},
+	{
+		name = "cache: x87 and MMX run from the cache",
+		run = program({
+			float = true,
+			code = {
+				[0x00] = "DB E3 C7 06 00 01 07 00", -- fninit; [100] = 7
+				[0x08] = "D9 2E 20 01 DF 06 00 01 DC C8", -- fldcw [120]; fild [100]; square it
+				[0x12] = "DD 1E 08 01 9B DF E0", -- fstp qword [108]; fwait; fnstsw ax
+				[0x19] = "0F 6F 06 08 01 0F 71 F0 04", -- movq mm0,[108]; psllw mm0,4
+				[0x22] = "0F FD 06 08 01 0F 7F 06 10 01", -- paddw mm0,[108]; movq [110],mm0
+				[0x2C] = "0F 77 D9 E8 DD 1E 18 01 F4", -- emms; fld1; fstp qword [118]
+			},
+			setup = function(m)
+				m.mem:write16(REAL_DS + 0x120, 0x027F)
+			end,
+			check = function(expect, m)
+				-- 49.0 = 4048 8000 0000 0000
+				expect(m.mem:read32(REAL_DS + 0x10C) == 0x40488000, "7 * 7 = 49")
+				expect(m.mem:read32(REAL_DS + 0x114) == 0x44C88000, "MMX words")
+				expect(m.mem:read32(REAL_DS + 0x11C) == 0x3FF00000, "x87 after EMMS")
+			end,
+			slowMax = 2, -- FNINIT and the first x87 instruction
+		}),
+	},
+	{
+		name = "cache: x87 and MMX stores past the segment end write nothing",
+		run = program({
+			protected = true,
+			float = true,
+			code = {
+				[0x00] = "D9 E8 0F 6F C8", -- fld1; movq mm1, mm0
+				[0x05] = "0F 7F 0D FC FF 07 00 F4", -- movq [7FFFC], mm1: #GP, which halts
+			},
+			check = function(expect, m)
+				expect(m.mem:read32(0x7FFFC) == 0, "first half not written")
+				expect((m.cpu.intCounts[13] or 0) == 1, "#GP")
+			end,
+			slowMax = 2,
 		}),
 	},
 }

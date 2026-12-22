@@ -6,7 +6,7 @@
 ![Tests](https://img.shields.io/badge/assertions-4000%2B-brightgreen)
 ![Code style](https://img.shields.io/badge/style-StyLua-purple)
 
-**A full 486-class PC — CPU, chipset, disks, VGA, FPU — emulated in Luau, the
+**A full Pentium-class PC — CPU, chipset, disks, VGA, FPU — emulated in Luau, the
 scripting language of Roblox. It boots real SeaBIOS firmware and installs
 Windows 98 SE from the original CD.**
 
@@ -57,7 +57,7 @@ See [status](#status) for what is left.
 
 | Component | Emulation |
 | --- | --- |
-| CPU | 486 core: real / protected / virtual-8086 modes, paging + TLB, task switches, call gates, privilege checks, precise fault restart |
+| CPU | Pentium MMX (family 5, model 4) core with CPUID, MMX, `CMPXCHG8B`, `RDTSC` and MSRs: real / protected / virtual-8086 modes, paging + TLB, task switches, call gates, privilege checks, precise fault restart |
 | FPU | 80-bit x87 (190/190 precision-control vectors), CR0.ET/TS lazy switching |
 | Firmware | Real SeaBIOS + VGA BIOS images (QEMU builds), PCI BIOS, CMOS disk types |
 | Chipset | Dual 8259 PIC, 8254 PIT (all six modes, binary and BCD, read-back), MC146818 RTC (alarm + periodic IRQ8, configurable date), 8237 DMA, i440FX/PIIX3 PCI |
@@ -111,6 +111,7 @@ test (full write-ups in the [engineering log](docs/ENGINEERING-LOG.md)):
 | Windows 98 desktop | ✅ Explorer, taskbar, Start menu, Quick Launch, Welcome screen |
 | Windows 98 mouse | ✅ PS/2 mouse detected and installed; pointer and clicks work |
 | Windows 98 PCI devices | ✅ PCI bus enumerated; Standard PCI Graphics Adapter (VGA) (640×480, 16 colours: the most Windows 98 offers the Bochs card) and Intel 82371SB bus-master IDE installed |
+| Windows 98 processor | ✅ System Properties shows "GenuineIntel, Pentium(r) Processor" (`docs/images/win98-pentium.png`), and an MS-DOS Prompt program finds MMX through CPUID and gets correct sums from it. Every MMX operation gives the results of a real CPU |
 | Windows 98 high colour | ✅ with `video = "cirrus"` Plug and Play installs "Cirrus Logic 5446 PCI" from the CD, and Display Properties switches to 800×600, 1024×768 and 1280×1024 High Color, and True Color (24 bit), without a restart (`docs/images/win98-cirrus-800x600.png`, `win98-cirrus-1024x768.png`); text, icons and windows are drawn by the emulated BitBLT engine. Studio Play boots the same disk to the 800×600 desktop in ~1G steps (`docs/images/roblox-studio-cirrus.jpg`, `mkplace.py win98 --cirrus`, with the driver already installed on the disk) |
 | DOS graphics in Windows 98 | ✅ DOS programs draw in CGA modes 4 and 6, EGA 320×200 with smooth scrolling and a fixed status bar, mode X, and 80×50 or 40×25 text, full-screen or in a window; Alt+Enter switches between the two and back. Mode X is full-screen only: in a window Windows suspends the program with "You cannot run this graphics application in a window", and Alt+Enter resumes it (`docs/images/win98-dos-graphics.png`) |
 | OpenGL in Windows 98 | ✅ the 3D Pipes, 3D Maze and 3D Flying Objects screen savers draw lit and textured scenes through Microsoft's software OpenGL and the emulated FPU (`docs/images/win98-opengl.png`) |
@@ -181,10 +182,10 @@ floppy set for FreeDOS). The hard-disk image is created on first run.
 ## Layout
 
 ```
-core/     Machine, Cpu (486), Fpu, Memory, Vga, Ide, CueSheet, Pic, Pit, Cmos, Kbc,
+core/     Machine, Cpu (Pentium MMX), Fpu, Mmx, Memory, Vga, Ide, CueSheet, Pic, Pit, Cmos, Kbc,
           Dma, Fdc, Sb16, Opl3, Speaker, Ne2000, Isp, Uart, Lpt, Xms, Snapshot
 roblox/   Studio shell: EditableImage presenter, input bridge, UI
-tests/    30 suites, 4000+ assertions, run by CI on every push
+tests/    31 suites, 4000+ assertions, run by CI on every push
 tools/    build, CI gate, Win98 run/debug workbench
 docs/     architecture, Windows 98 notes, engineering log, milestone reports
 ```
