@@ -89,7 +89,7 @@ PCI/ACPI behavior.
 
 ## Sound
 
-- `Sb16`: DSP 4.05, mixer, 8-bit DMA 1 and 16-bit DMA 5, IRQ5. DMA moves in
+- `Sb16`: DSP 4.05, mixer, 8-bit DMA 1 and 16-bit DMA 5, IRQ5, ADPCM, direct DAC and ADC. DMA moves in
   guest time, so the DMA count is the play position and a block's interrupt
   comes when it has played. Recording mixes the CD, the FM chip and the
   microphone (`config.microphone(frames, rate)`, optional) as the mixer's input

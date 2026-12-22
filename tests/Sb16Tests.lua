@@ -223,13 +223,151 @@ T("sb16_rates_block_and_speaker", function(expect)
 	expect(sb.blockSize == 256, "block size=" .. sb.blockSize)
 	writeCommand(sb, 0xD1)
 	expect(sb.speakerOn, "speaker did not turn on")
-	writeCommand(sb, 0x10, { 0x80 })
-	expect(#frames == 1 and buffer.readu8(frames[1], 0) == 0x80, "direct DAC")
 	writeCommand(sb, 0xD3)
 	expect(not sb.speakerOn, "speaker did not turn off")
 	-- A DSP 4 keeps playing with the speaker "off"; only D8h reports it.
 	writeCommand(sb, 0x10, { 0x81 })
-	expect(#frames == 2, "speaker off muted a DSP 4")
+	for _ = 1, 20 do
+		sb:tick()
+	end
+	expect(#frames > 0 and buffer.readu8(frames[1], 0) == 0x81, "speaker off muted a DSP 4")
+end)
+
+T("the_direct_dac_holds_each_sample_for_its_time", function(expect)
+	const levels = {}
+	const sb = Sb16.new({
+		sink = function(samples, format)
+			expect(format.source == "dsp" and format.bits == 8, "format")
+			expect(math.abs(format.rate - 49715.9) < 0.1, "rate=" .. format.rate)
+			for index = 0, buffer.len(samples) - 1 do
+				table.insert(levels, buffer.readu8(samples, index))
+			end
+		end,
+	})
+	resetDsp(sb)
+	-- A sample every 256 PIT counts, the way a timer interrupt plays them.
+	for index = 0, 399 do
+		writeCommand(sb, 0x10, { if index % 2 == 0 then 0x40 else 0xC0 })
+		sb.tickCounts += 256
+		if sb.tickCounts == 1024 then
+			sb:tick()
+			sb.tickCounts = 0
+		end
+	end
+	for _ = 1, 200 do
+		sb:tick()
+	end
+	const changes = {}
+	for index = 2, #levels do
+		if levels[index] ~= levels[index - 1] then
+			table.insert(changes, index - 1)
+		end
+	end
+	expect(levels[1] == 0x40, "first level")
+	expect(#changes == 399, "level changes=" .. #changes)
+	for index, at in changes do
+		expect(math.abs(at - index * 256 / 24) <= 1, ("change %d at %d"):format(index, at))
+	end
+	-- The last level is held for a tenth of a second and no longer.
+	const tail = (#levels - changes[399]) / 49716
+	expect(tail > 0.09 and tail < 0.12, "tail=" .. tail)
+	const played = #levels
+	sb:tick()
+	expect(#levels == played, "the idle DAC keeps playing")
+end)
+
+T("adpcm_playback", function(expect)
+	const function play(command, bytes, autoinit)
+		const dma, memory = newDma()
+		const frames, sink = collectSink()
+		const sb = Sb16.new({ dma = dma, sink = sink })
+		resetDsp(sb)
+		for index, byte in bytes do
+			buffer.writeu8(memory, 0x0100FF + index, byte)
+		end
+		programPlayback(dma, 0x0100, #bytes - 1, 0x01, if autoinit then 0x59 else 0x49)
+		if autoinit then
+			writeCommand(sb, 0x48, { #bytes - 1, 0 })
+			writeCommand(sb, command)
+		else
+			writeCommand(sb, command, { #bytes - 1, 0 })
+		end
+		expect(sb:takeIrq(), ("%Xh: no IRQ"):format(command))
+		expect(sb.active == (autoinit == true), ("%Xh: active"):format(command))
+		const heard = {}
+		for _, frame in frames do
+			for index = 0, buffer.len(frame) - 1 do
+				table.insert(heard, buffer.readu8(frame, index))
+			end
+		end
+		return table.concat(heard, " "), sb
+	end
+	-- 4 bits: 7 -> +7 and a larger step, F -> -15, 7 -> +30, 7 -> +60 at the largest,
+	-- 0 -> +4 and back, 8 -> -2.
+	expect(play(0x75, { 0x80, 0x7F, 0x77, 0x08 }) == "135 120 150 210 214 212", "4-bit")
+	expect(play(0x7D, { 0x80, 0x7F, 0x77, 0x08 }, true) == "135 120 150 210 214 212", "auto-init")
+	-- 2 bits: 1 -> +1, 1 -> +3, 3 -> -6, 0 -> +4.
+	expect(play(0x17, { 0x80, 0x5C }) == "129 132 126 130", "2-bit")
+	expect(play(0x1F, { 0x80, 0x5C }, true) == "129 132 126 130", "2-bit auto-init")
+	-- 2.6 bits: 3 -> +3, 7 -> -7, and the two-bit code 1 -> 2 -> +10.
+	expect(play(0x77, { 0x80, 0x7D }) == "131 124 134", "2.6-bit")
+	-- Levels stop at the ends.
+	expect(play(0x75, { 0xFE, 0x77 }) == "255 255", "clamp")
+	-- Without a reference the next block goes on where the last one stopped.
+	const heard, sb = play(0x74, { 0x70 })
+	expect(heard == "135 136", "no reference: " .. heard)
+	sb.dma:out8(0x0A, 0x01)
+	sb.dma:out8(0x02, 0)
+	sb.dma:out8(0x02, 1)
+	sb.dma:out8(0x03, 0)
+	sb.dma:out8(0x03, 0)
+	writeCommand(sb, 0x74, { 0, 0 })
+	expect(sb.adpcmSample == 143 + 1, "carried on to " .. sb.adpcmSample)
+end)
+
+T("adpcm_takes_its_playing_time", function(expect)
+	const dma = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	programPlayback(dma, 0x0100, 999, 0x01, 0x49)
+	writeCommand(sb, 0x40, { 256 - 125 }) -- 8000 Hz
+	writeCommand(sb, 0x74, { 0xE7, 0x03 }) -- 2000 samples in 1000 bytes: 250 ms
+	local ticks = 0
+	while not sb:takeIrq() and ticks < 1000 do
+		sb:tick()
+		ticks += 1
+	end
+	const seconds = ticks * 1024 / 1193182
+	expect(math.abs(seconds - 0.25) < 0.006, "took " .. seconds)
+end)
+
+T("dma_identification_answers_in_memory", function(expect)
+	const dma, memory = newDma()
+	const sb = Sb16.new({ dma = dma })
+	resetDsp(sb)
+	-- Worked out from the table of increments: AAh - 106, then + 165 + 2, ...
+	const answers = {}
+	for _, value in { 0x00, 0x02, 0xFF, 0x80 } do
+		programPlayback(dma, 0x0100, 0, 0x01, 0x45)
+		writeCommand(sb, 0xE2, { value })
+		table.insert(answers, buffer.readu8(memory, 0x010100))
+	end
+	expect(table.concat(answers, " ") == "64 231 125 87", table.concat(answers, " "))
+	expect(sb.pendingNeeded == 0 and not sb.active, "left something behind")
+end)
+
+T("midi_bytes_are_not_commands", function(expect)
+	const sb = Sb16.new({})
+	resetDsp(sb)
+	expect(sb:in8(0x22A) == 0xAA, "reset")
+	writeCommand(sb, 0x38, { 0xE1 })
+	expect(sb:in8(0x22E) == 0, "38h ran its MIDI byte")
+	writeCommand(sb, 0x35, { 0xE1, 0xF2 })
+	expect(sb:in8(0x22E) == 0 and not sb.irqPending, "UART mode ran a MIDI byte")
+	resetDsp(sb)
+	expect(sb:in8(0x22A) == 0xAA, "reset out of UART mode")
+	writeCommand(sb, 0xE1)
+	expect(sb:in8(0x22A) == 4, "commands work again")
 end)
 
 T("dsp_write_status_reads_ready", function(expect)
@@ -658,6 +796,39 @@ T("recording_asks_the_host_for_the_microphone", function(expect)
 		sb:tick()
 	end
 	expect(buffer.readu8(memory, 0x01014F) == 0, "microphone switched off")
+end)
+
+T("direct_adc_reads_the_microphone_over_time", function(expect)
+	local position = 0 -- seconds
+	const sb = Sb16.new({
+		microphone = function(frames, rate)
+			const samples = buffer.create(frames * 2)
+			for frame = 0, frames - 1 do
+				position += 1 / rate
+				buffer.writei16(samples, frame * 2, 20000 * math.sin(position * 500 * 2 * math.pi))
+			end
+			return samples
+		end,
+	})
+	resetDsp(sb)
+	expect(sb:in8(0x22A) == 0xAA, "reset")
+	local low, high, crossings, last = 255, 0, 0, 0x80
+	for _ = 1, 4000 do -- every 256 counts: 0.86 s
+		sb.tickCounts += 256
+		if sb.tickCounts == 1024 then
+			sb:tick()
+			sb.tickCounts = 0
+		end
+		writeCommand(sb, 0x20)
+		const value = sb:in8(0x22A)
+		low, high = math.min(low, value), math.max(high, value)
+		if value >= 0x80 and last < 0x80 then
+			crossings += 1
+		end
+		last = value
+	end
+	expect(low < 52 and high > 204, ("range %d to %d"):format(low, high))
+	expect(math.abs(crossings - 429) <= 1, "crossings=" .. crossings)
 end)
 
 T("the_sink_gets_the_volume_with_the_samples", function(expect)

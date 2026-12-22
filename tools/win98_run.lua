@@ -17,6 +17,7 @@
 -- --com1-log PATH, --lpt-log PATH: write the bytes the guest sent to COM1 / LPT1
 -- to a file when the run ends (the END line always prints both totals).
 -- --wav PATH: write the sound the guest played, at its mixer volume, to PATH.dsp.wav, PATH.fm.wav, PATH.cd.wav and PATH.speaker.wav (gaps left out).
+-- Sound at another rate than the source's first goes to its own file, such as PATH.dsp-8000.wav.
 -- --insert-floppy PATH: put another 1.44 MB image in drive A: after loading.
 -- --mic PATH: a 16-bit mono WAV the guest hears on the microphone, over and over.
 -- --insert-cd PATH: change the CD after loading; an .iso or a .cue with audio tracks.
@@ -185,10 +186,15 @@ local function build()
 		audioSink = function(samples: buffer, format: any)
 			audioBytes += buffer.len(samples)
 			if opts.wav then
-				local part = wavParts[format.source]
+				local name = format.source
+				local part = wavParts[name]
+				if part and part.rate ~= format.rate then
+					name = ("%s-%d"):format(name, format.rate)
+					part = wavParts[name]
+				end
 				if not part then
 					part = { rate = format.rate }
-					wavParts[format.source] = part
+					wavParts[name] = part
 				end
 				table.insert(part, buffer.tostring(Sb16.mixdown(samples, format)))
 			end

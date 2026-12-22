@@ -316,6 +316,32 @@ T("pit_counter_and_irq", function(expect)
 	expect(pit.irqPending, "irqPending")
 end)
 
+T("pit_mode_3_counts_down_by_two_twice_per_period", function(expect)
+	const pit = Pit.new()
+	pit:out8(0x43, 0x36) -- channel 0, LSB/MSB, mode 3
+	pit:out8(0x40, 0xE8)
+	pit:out8(0x40, 0x03) -- divisor 1000
+	const function count()
+		pit:out8(0x43, 0x00)
+		const low = pit:in8(0x40)
+		return low + pit:in8(0x40) * 256
+	end
+	expect(count() == 1000, "loaded")
+	pit:advance(10)
+	expect(count() == 980, "10 clocks later")
+	pit:advance(489)
+	expect(count() == 2, "end of the first half")
+	pit:advance(1)
+	expect(count() == 1000 and not pit.irqPending, "second half")
+	expect(not pit:advance(499) and count() == 2, "end of the period")
+	expect(pit:advance(1) and count() == 1000, "IRQ and reload")
+	pit:out8(0x40, 0)
+	pit:out8(0x40, 0) -- the BIOS default, 65536
+	expect(count() == 0, "65536 reads as 0")
+	pit:advance(3)
+	expect(count() == 0xFFFA, "65536 less 6")
+end)
+
 T("pit_readback_latches_status_then_count", function(expect)
 	const pit = Pit.new()
 	pit:out8(0x43, 0xB0) -- channel 2, LSB/MSB, mode 0, binary

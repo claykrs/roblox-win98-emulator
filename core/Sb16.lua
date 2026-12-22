@@ -1,8 +1,8 @@
 --!strict
 -- Sb16.lua -- practical ISA Sound Blaster 16 subset.
 --
--- DSP commands, mixer registers, 8- and 16-bit DMA playback and the OPL3 FM
--- chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
+-- DSP commands, mixer registers, 8- and 16-bit PCM and ADPCM DMA playback, the
+-- direct DAC and ADC, and the OPL3 FM chip (core/Opl3.lua, injected). The sink receives what the guest plays as WAV
 -- samples with a Format saying where they come from and how loud the mixer sets
 -- them; Sb16.mixdown applies that, and adding the streams up is left to the
 -- host. DMA moves in guest time, driven by the machine's periodic tick.
@@ -21,15 +21,25 @@ const COPYRIGHT = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992."
 const DSP_RAM: { [number]: number } = { [0x0E] = 0xFF, [0x0F] = 0x07, [0x37] = 0x38 }
 
 const PARAM_COUNTS: { [number]: number } = {
+	[0x04] = 1, -- ASP mode
 	[0x05] = 2, -- ASP codec parameter
+	[0x08] = 1, -- ASP version
 	[0x0E] = 2, -- ASP register write
 	[0x0F] = 1, -- ASP register read
 	[0xF9] = 1, -- DSP internal RAM read
 	[0x10] = 1, -- direct DAC
 	[0x14] = 2, -- single-cycle 8-bit DMA
+	[0x16] = 2, -- single-cycle ADPCM, see ADPCM
+	[0x17] = 2,
 	[0x24] = 2, -- single-cycle 8-bit recording
+	[0x38] = 1, -- MIDI output
+	[0x74] = 2,
+	[0x75] = 2,
+	[0x76] = 2,
+	[0x77] = 2,
 	[0x80] = 2, -- silence
 	[0xE0] = 1, -- identification: answers the complement
+	[0xE2] = 1, -- DMA identification
 	[0xE4] = 1, -- write test register
 	[0x40] = 1, -- time constant
 	[0x41] = 2, -- output sample rate
@@ -45,6 +55,33 @@ local function paramCount(command: number): number
 	return PARAM_COUNTS[command] or 0
 end
 
+-- Creative's ADPCM: a code is a sign and a magnitude, coded as steps that grow
+-- after magnitudes of `up` or more and shrink after a 0. `units` holds half the
+-- step of each size after the first, whose step is 1.
+type Adpcm = { shifts: { number }, sign: number, up: number, units: { number } }
+const ADPCM_4: Adpcm = { shifts = { 4, 0 }, sign = 8, up = 5, units = { 1, 2, 4 } }
+const ADPCM_3: Adpcm = { shifts = { 5, 2, -1 }, sign = 4, up = 3, units = { 1, 2, 4, 5 } }
+const ADPCM_2: Adpcm = { shifts = { 6, 4, 2, 0 }, sign = 2, up = 1, units = { 1, 2, 4, 8, 16 } }
+-- The commands that play it. With `reference` the first byte is a plain sample
+-- the codes build on, and not heard.
+const ADPCM: { [number]: { codec: Adpcm, reference: boolean, autoinit: boolean } } = {
+	[0x16] = { codec = ADPCM_2, reference = false, autoinit = false },
+	[0x17] = { codec = ADPCM_2, reference = true, autoinit = false },
+	[0x1F] = { codec = ADPCM_2, reference = true, autoinit = true },
+	[0x74] = { codec = ADPCM_4, reference = false, autoinit = false },
+	[0x75] = { codec = ADPCM_4, reference = true, autoinit = false },
+	[0x76] = { codec = ADPCM_3, reference = false, autoinit = false },
+	[0x77] = { codec = ADPCM_3, reference = true, autoinit = false },
+	[0x7D] = { codec = ADPCM_4, reference = true, autoinit = true },
+	[0x7F] = { codec = ADPCM_3, reference = true, autoinit = true },
+}
+
+-- E2h answers by DMA: each bit of its parameter adds or subtracts its own
+-- value, with signs that change from call to call, and so does a constant.
+const IDENTIFICATION_SEED = 0xAA
+const IDENTIFICATION_NEGATIVE: { number } = { 0x96, 0xA5, 0x69, 0x5A }
+const IDENTIFICATION_CONSTANT: { number } = { -106, 165, -151, 90 }
+
 -- The machine calls tick() once per this many PIT input clocks.
 const COUNT_SECONDS = 1 / 1193182
 const TICK_COUNTS = 1024
@@ -55,6 +92,13 @@ const TICK_SECONDS = TICK_COUNTS * COUNT_SECONDS
 const SLICE_SECONDS = 1 / 250
 -- FM is rendered at the latest after this many frames.
 const FM_FRAMES = 512
+-- The direct DAC (10h) holds its level until the next one: a frame per this many
+-- PIT counts, in blocks of DAC_BLOCK. It falls silent DAC_TICKS after the last.
+const DAC_COUNTS = 24
+const DAC_BLOCK = 512
+const DAC_TICKS = math.ceil(0.1 / TICK_SECONDS)
+-- Direct ADC (20h) reads further apart than this do not belong together.
+const ADC_LIMIT = 0.1 / COUNT_SECONDS
 -- A source is recorded this much later than it plays, because it arrives in
 -- blocks (a CD sector is 13 ms), and at most INPUT_LIMIT of it waits.
 const INPUT_DELAY = 0.02
@@ -137,6 +181,21 @@ export type Sb16 = typeof(setmetatable(
 		inputs: { [string]: Input }, -- by source: "fm", "cd"
 		microphone: Microphone?,
 		silent: boolean, -- 80h: a block without DMA
+		adpcm: number?, -- the command that plays ADPCM, a key of ADPCM
+		adpcmReference: boolean, -- the next byte is the reference
+		adpcmSample: number,
+		adpcmStep: number, -- 0 or an index into the codec's units
+		clock: number, -- PIT counts up to the last tick
+		dacFormat: Format,
+		dacBlock: buffer,
+		dacFrames: number, -- frames waiting in dacBlock
+		dacCounts: number, -- how far into this tick they reach
+		dacTicks: number, -- ticks until the direct DAC stops; 0: it has
+		adcTime: number, -- clock of the last direct ADC read
+		lastAdc: number,
+		identification: number, -- E2h: the running value, and the calls so far
+		identifications: number,
+		midiUart: boolean, -- 34h-37h: every byte is MIDI until a reset
 		testRegister: number,
 		aspRegs: { [number]: number }, -- the DSP's ASP register file (0Eh/0Fh)
 		lastCommand: number,
@@ -417,7 +476,16 @@ function Sb16.new(config: Config?): Sb16
 	self.testRegister = 0
 	-- Power-on ASP registers as a DSP 4.05 reports them; a DSP reset keeps them.
 	self.aspRegs = { [0x05] = 0x01, [0x09] = 0xF8 }
-	self.lastDac = 0
+	self.clock = 0
+	self.dacFormat = {
+		source = "dsp",
+		rate = 1 / (DAC_COUNTS * COUNT_SECONDS),
+		channels = 1,
+		bits = 8,
+		left = 1,
+		right = 1,
+	}
+	self.dacBlock = buffer.create(DAC_BLOCK)
 	self:resetDsp()
 	return self
 end
@@ -452,7 +520,19 @@ function Sb16.resetDsp(self: Sb16)
 	self.recording = false
 	self.inputs = {}
 	self.silent = false
-	self.lastDac = 0
+	self.adpcm = nil
+	self.adpcmReference = false
+	self.adpcmSample = 0x80
+	self.adpcmStep = 0
+	self.lastDac = 0x80
+	self.dacFrames = 0
+	self.dacCounts = 0
+	self.dacTicks = 0
+	self.adcTime = -math.huge
+	self.lastAdc = 0x80
+	self.identification = IDENTIFICATION_SEED
+	self.identifications = 0
+	self.midiUart = false
 	if self.dma then
 		self.dma:request(self.dmaChannel, false)
 		if self.dma16Channel then
@@ -490,6 +570,9 @@ end
 
 local function dspWrite(self: Sb16, value: number)
 	value = band(value, 0xFF)
+	if self.midiUart then
+		return -- to the MIDI port, where nothing is connected
+	end
 	if self.pendingNeeded > 0 then
 		self.pendingParams[#self.pendingParams + 1] = value
 		self.pendingNeeded -= 1
@@ -515,6 +598,83 @@ local function dspWrite(self: Sb16, value: number)
 	end
 end
 
+local function flushDac(self: Sb16)
+	if self.dacFrames > 0 then
+		const samples = buffer.create(self.dacFrames)
+		buffer.copy(samples, 0, self.dacBlock, 0, self.dacFrames)
+		self.dacFrames = 0
+		emit(self, samples, self.dacFormat)
+	end
+end
+
+-- Plays the DAC's level up to `counts` into this tick.
+local function advanceDac(self: Sb16, counts: number)
+	local frames = (counts - self.dacCounts) // DAC_COUNTS
+	self.dacCounts += frames * DAC_COUNTS
+	while frames > 0 do
+		const run = math.min(frames, DAC_BLOCK - self.dacFrames)
+		buffer.fill(self.dacBlock, self.dacFrames, self.lastDac, run)
+		self.dacFrames += run
+		frames -= run
+		if self.dacFrames == DAC_BLOCK then
+			flushDac(self)
+		end
+	end
+end
+
+local function writeDac(self: Sb16, value: number)
+	if self.audible then
+		if self.dacTicks > 0 then
+			advanceDac(self, self.tickCounts)
+		else
+			self.dacCounts = self.tickCounts
+		end
+		self.dacTicks = DAC_TICKS
+	end
+	self.lastDac = value
+end
+
+-- One sample, recorded over the time since the last read.
+local function readAdc(self: Sb16): number
+	if self.active then
+		return self.lastAdc
+	end
+	const now = self.clock + self.tickCounts
+	local elapsed = now - self.adcTime
+	if elapsed <= 0 then
+		return self.lastAdc
+	end
+	self.adcTime = now
+	if not self.recording or elapsed > ADC_LIMIT then
+		self.recording = true
+		self.inputs = {}
+		elapsed = 1
+	end
+	self.sixteen = false
+	self.frameBytes = 1
+	self.format.channels = 1
+	self.format.rate = 1 / (elapsed * COUNT_SECONDS)
+	self.lastAdc = buffer.readu8(record(self, 1), 0)
+	return self.lastAdc
+end
+
+local function identify(self: Sb16, value: number)
+	const row = self.identifications % 4 + 1
+	const negative = IDENTIFICATION_NEGATIVE[row]
+	local sum = self.identification + IDENTIFICATION_CONSTANT[row]
+	sum += band(value, bit32.bnot(negative)) - band(value, negative)
+	self.identification = band(sum, 0xFF)
+	self.identifications += 1
+	const dma = self.dma
+	if dma then
+		const answer = buffer.create(1)
+		buffer.writeu8(answer, 0, self.identification)
+		dma:request(self.dmaChannel, true)
+		dma:write(self.dmaChannel, answer)
+		dma:request(self.dmaChannel, false)
+	end
+end
+
 -- Mode byte (DSP 4 commands): bit 4 signed samples, bit 5 stereo. Without one
 -- the mixer's 0Eh bit 1 selects stereo, as on the Sound Blaster Pro.
 local function startTransfer(
@@ -523,7 +683,8 @@ local function startTransfer(
 	autoinit: boolean,
 	sixteen: boolean?,
 	mode: number?,
-	recording: boolean?
+	recording: boolean?,
+	adpcm: number?
 )
 	const stereo = if mode
 		then band(mode, 0x20) ~= 0
@@ -540,7 +701,10 @@ local function startTransfer(
 	self.irqPending = false
 	self.recording = recording == true
 	self.silent = false
+	self.adpcm = adpcm
 	self.due = 0
+	flushDac(self)
+	self.dacTicks = 0
 	const format = self.format
 	format.rate = if self.rateIsBytes then self.sampleRate / channels else self.sampleRate
 	format.channels = channels
@@ -553,18 +717,24 @@ local function startTransfer(
 	end
 end
 
+-- ADPCM is always mono, and its length counts bytes.
+local function startAdpcm(self: Sb16, command: number, params: { number })
+	const kind = ADPCM[command]
+	const length = if kind.autoinit
+		then math.max(1, self.blockSize)
+		else word(params[1], params[2]) + 1
+	self.adpcmReference = kind.reference
+	startTransfer(self, length, kind.autoinit, false, 0, false, command)
+end
+
 function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	if command == 0xE1 then
 		queueByte(self, self.versionMajor)
 		queueByte(self, self.versionMinor)
 	elseif command == 0x10 then
-		self.lastDac = params[1] or 0
-		const sample = buffer.create(1)
-		buffer.writeu8(sample, 0, self.lastDac)
-		self.format.rate = 0
-		self.format.channels = 1
-		self.format.bits = 8
-		emit(self, sample, self.format)
+		writeDac(self, params[1])
+	elseif ADPCM[command] then
+		startAdpcm(self, command, params)
 	elseif command == 0x0E then
 		self.aspRegs[params[1]] = params[2]
 	elseif command == 0x0F then
@@ -591,7 +761,11 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 	elseif command == 0x2C or command == 0x98 or command == 0x99 then
 		startTransfer(self, math.max(1, self.blockSize), command ~= 0x99, false, nil, true)
 	elseif command == 0x20 then
-		queueByte(self, 0x80) -- direct ADC: silence
+		queueByte(self, readAdc(self))
+	elseif command >= 0x34 and command <= 0x37 then
+		self.midiUart = true
+	elseif command == 0x45 or command == 0x47 then
+		self.autoinit = true -- goes on after all
 	elseif command == 0x80 then
 		startTransfer(self, word(params[1], params[2]) + 1, false)
 		self.silent = true
@@ -606,6 +780,8 @@ function Sb16.executeCommand(self: Sb16, command: number, params: { number })
 		queueByte(self, if self.speakerOn then 0xFF else 0x00)
 	elseif command == 0xE0 then
 		queueByte(self, bit32.bnot(params[1]))
+	elseif command == 0xE2 then
+		identify(self, params[1])
 	elseif command == 0xE4 then
 		self.testRegister = params[1]
 	elseif command == 0xE8 then
@@ -646,6 +822,41 @@ local function toWav(self: Sb16, samples: buffer)
 	end
 end
 
+-- What the ADPCM bytes in `codes` stand for, as unsigned 8-bit samples.
+local function decodeAdpcm(self: Sb16, codes: buffer, codec: Adpcm): buffer
+	local first = 0
+	if self.adpcmReference then
+		self.adpcmReference = false
+		self.adpcmSample = buffer.readu8(codes, 0)
+		self.adpcmStep = 0
+		first = 1
+	end
+	const shifts, sign, units = codec.shifts, codec.sign, codec.units
+	const samples = buffer.create((buffer.len(codes) - first) * #shifts)
+	local level, step = self.adpcmSample, self.adpcmStep
+	local cursor = 0
+	for index = first, buffer.len(codes) - 1 do
+		const byte = buffer.readu8(codes, index)
+		for _, shift in shifts do
+			-- The third code of a 2.6-bit byte has two bits, its low one is 0.
+			const code = if shift < 0 then lshift(byte, 1) else rshift(byte, shift)
+			const magnitude = band(code, sign - 1)
+			const change = if step == 0 then magnitude else (2 * magnitude + 1) * units[step]
+			level =
+				math.clamp(if band(code, sign) ~= 0 then level - change else level + change, 0, 255)
+			if magnitude >= codec.up then
+				step = math.min(step + 1, #units)
+			elseif magnitude == 0 then
+				step = math.max(step - 1, 0)
+			end
+			buffer.writeu8(samples, cursor, level)
+			cursor += 1
+		end
+	end
+	self.adpcmSample, self.adpcmStep = level, step
+	return samples
+end
+
 -- Moves up to `limit` bytes (default: the rest of the block) between the DMA
 -- channel and the host. Returns the bytes moved; at the end of a block it
 -- raises the interrupt.
@@ -673,11 +884,14 @@ function Sb16.pump(self: Sb16, limit: number?): number
 				return 0
 			end
 		else
-			const samples = dma:read(channel, wanted)
+			local samples = dma:read(channel, wanted)
 			if not samples then
 				return 0
 			end
 			count = buffer.len(samples)
+			if self.adpcm then
+				samples = decodeAdpcm(self, samples, ADPCM[self.adpcm].codec)
+			end
 			-- A DSP 4 does not mute its output on D3h; D1h/D3h only change what
 			-- D8h reports. The Windows 98 driver never sends D1h.
 			toWav(self, samples)
@@ -716,6 +930,15 @@ local function flushFm(self: Sb16)
 end
 
 function Sb16.tick(self: Sb16): number
+	self.clock += TICK_COUNTS
+	if self.dacTicks > 0 then
+		advanceDac(self, TICK_COUNTS)
+		self.dacCounts -= TICK_COUNTS
+		self.dacTicks -= 1
+		if self.dacTicks == 0 then
+			flushDac(self)
+		end
+	end
 	const fm = self.fm
 	if fm then
 		fm:advance((TICK_COUNTS - self.fmCounts) * COUNT_SECONDS)
@@ -736,7 +959,10 @@ function Sb16.tick(self: Sb16): number
 	if rate <= 0 then
 		return self:pump()
 	end
-	const bytesPerSecond = rate * self.frameBytes
+	local bytesPerSecond = rate * self.frameBytes
+	if self.adpcm then
+		bytesPerSecond /= #ADPCM[self.adpcm].codec.shifts
+	end
 	-- A masked channel stalls the transfer; the clock does not save up for it.
 	self.due = math.min(self.due + TICK_SECONDS * bytesPerSecond, bytesPerSecond / 50 + 4)
 	const ready = math.floor(self.due / self.frameBytes) * self.frameBytes
@@ -883,6 +1109,7 @@ function Sb16.out8(self: Sb16, port: number, value: number)
 			self.pendingParams = {}
 			self.pendingNeeded = 0
 			self.active = false
+			self.midiUart = false
 			if self.dma then
 				self.dma:request(transferChannel(self), false)
 			end

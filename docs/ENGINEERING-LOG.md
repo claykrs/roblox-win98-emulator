@@ -565,7 +565,7 @@ branch with natural lowercase messages.
 - **PIT mode 3 ran at half its frequency:** the output toggled once per period instead of twice, so port 61h bit 5 and the read-back status were wrong. Mode 2 toggled too, instead of staying high until its last count. `Pit.output` now derives both from the count.
 - **Channel 2's gate (port 61h bit 0)** was ignored: low now pauses modes 0 and 4 and holds modes 2 and 3 high, and the rising edge restarts modes 2 and 3 and starts modes 1 and 5, which no longer start on the count write. Until the first write to port 61h the gate counts as high.
 - **Checked in Windows 98:** cold boot to the desktop as before. `debug` in an MS-DOS Prompt with `o 43 b6`, `o 42 a9`, `o 42 4`, `o 61 3`, and `o 61 0` a few seconds later: `win98_run --wav` records 5.9 s at 1000 Hz and nothing else on the speaker. `echo ^G` in the same window does not reach the speaker: Windows plays its default beep through the Sound Blaster instead (0.9 s in the `.dsp.wav` recording).
-- Not modelled: a new count in modes 2 and 3 takes effect at once instead of at the end of the half period, mode 3 count reads step by one instead of two, and the CT1745's PC speaker volume (3Bh) does nothing.
+- Not modelled: a new count in modes 2 and 3 takes effect at once instead of at the end of the half period, and the CT1745's PC speaker volume (3Bh) does nothing.
 
 ## Update (2026-12-21, Studio boot time and the disk bridge)
 - **Studio Play re-measured on the current build:** the Cirrus disk showed the taskbar and first icons after ~200 s, the README still said ~13 minutes. A third of the frames did nothing but wait for a disk block.
@@ -578,7 +578,7 @@ branch with natural lowercase messages.
 - **Timing:** a CD sector is 13 ms of sound and FM is rendered in blocks of 10 ms, but the recording DMA moves every 4 ms. Each source therefore passes a 20 ms delay line and is resampled to the recording rate, averaged over the step when that rate is lower.
 - **Microphone:** the host may supply one with `microphone(frames, rate)` in the machine's config, asked only when the DMA channel can take the samples. `win98_run --mic PATH` plays a WAV into it.
 - **Checked in Windows 98** with Sound Recorder and `win98_run --wav` of the playback: a 1 kHz microphone tone comes back as 2 s of 1000 Hz without a break, and a test CD's half-second notes (522, 659, 784 Hz) come back in order, each 0.5 s long. Recording Control selects every source after the driver is installed, so nothing had to be set first. MIDI recording is covered by a unit test only.
-- Not modelled: the direct-mode ADC (20h) still reads silence, there is no line-in source, and the microphone's automatic gain control (43h) does nothing. The Studio shell supplies no microphone.
+- Not modelled: there is no line-in source, and the microphone's automatic gain control (43h) does nothing. The Studio shell supplies no microphone.
 
 ## Update (2026-12-21, VGA modes for DOS programs)
 - **CGA modes 4, 5 and 6 were a solid colour:** the renderer took them for planar modes. They are now drawn from the B8000 window, two banks of 8 KiB, with 2 or 1 bits per pixel. That window stays plain RAM as in text mode, so changed lines are found by comparing.
@@ -587,3 +587,24 @@ branch with natural lowercase messages.
 - **Checked in Windows 98** with a small test program on a floppy, on the Cirrus disk: modes 4 and 6, a panned EGA playfield above a fixed bar, panned mode X, and 50-line and 40-column text (`docs/images/win98-dos-graphics.png`). Alt+Enter takes the mode 4 and EGA screens to a window, where Windows draws them itself, and back to full screen with panning and split intact.
 - `tests/VgaMode12Tests.lua` also writes around the edges of panned and split pictures and compares what the dirty rectangles repaint with a full redraw.
 - Not modelled: panning and split screens in text and CGA modes, 9-dot characters, planar graphics through the B0000/B8000 windows, and register changes in the middle of a frame.
+
+## Update (2026-12-21, Sound Blaster sound from DOS programs)
+- **Direct DAC (10h):** samples a program writes one at a time reached the sink as single bytes without a rate, so nothing could play them. The level is now held in guest time and handed over as 8-bit mono at 49716 Hz, until 0.1 s after the last write.
+- **ADPCM (16h, 17h, 1Fh, 74h-77h, 7Dh, 7Fh):** the 4, 2.6 and 2-bit formats were not known, and their length bytes ran as commands. They are decoded in `core/Sb16.lua` and take their playing time. Steps and bit order follow DOSBox's decoder.
+- **Direct ADC (20h)** returns the microphone, CD or FM music through the input mixer, over the time since the last read, instead of silence.
+- **Smaller commands:** E2h (DMA identification) writes its answer to memory, 45h/47h resume auto-init, and MIDI output (38h, UART modes 34h-37h) is swallowed, because no MIDI device is connected. The parameters of 04h and 08h no longer run as commands.
+- **PIT mode 3 count reads** step by two and pass through the count twice per period, as on the chip. A program timing itself with the BIOS's own timer setting measured half the time.
+- **Checked in Windows 98** with a small test program in an MS-DOS Prompt, which programs the card itself, and `win98_run --wav`:
+
+| Program | Result |
+| --- | --- |
+| 3 single 8-bit blocks (14h) of 4096 bytes at 8 kHz | 3 interrupts, 1.54 s at 1000 Hz |
+| 8 auto-init blocks (1Ch) of 2048 bytes | 8 interrupts, 2.05 s at 1000 Hz |
+| 64 auto-init 16-bit stereo blocks (B6h) at 22050 Hz | 64 interrupts, 1.49 s at 2756 Hz |
+| 2 blocks of 4-bit ADPCM (75h) | 2 interrupts, 1.02 s at 1000 Hz |
+| direct DAC, polled, 8000 samples | about 16,000 samples/s, a steady tone |
+| direct DAC from a 1000 Hz timer interrupt | tone about 10% low: Windows loses some of the interrupts |
+| direct ADC and 8-bit DMA recording (24h) of a 1 kHz tone | 491 and 512 cycles in half a second, at the same level |
+
+- **Limit:** a 4 kHz timer interrupt in a DOS box asks more of Windows than ~3 M guest steps/s can give. Windows then offers MS-DOS mode for the program ("SB may not run well unless it is run in MS-DOS mode").
+- `win98_run --wav` writes sound at another rate than the source's first to its own file, because one WAV has one rate.

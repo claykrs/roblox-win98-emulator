@@ -113,6 +113,17 @@ local function reloadValue(channel: Channel): number
 	return if channel.reload == 0 then 0x10000 else channel.reload
 end
 
+-- What a read of the count returns. Mode 3 counts down by two, once through for
+-- each half of the period.
+local function visibleCount(channel: Channel): number
+	const counter = channel.counter
+	if channel.mode ~= 3 then
+		return counter
+	end
+	const period = reloadValue(channel)
+	return band(if counter * 2 > period then counter * 2 - period else counter * 2, 0x1FFFE)
+end
+
 function Pit.advance(self: Pit, cycles: number): boolean
 	local irq = false
 	const channels = self.channels
@@ -190,7 +201,7 @@ function Pit.out8(self: Pit, port: number, value: number)
 				if band(value, lshift(2, index)) ~= 0 then
 					const target = self.channels[index + 1]
 					if latchCount and target.latched == nil then
-						target.latched = target.counter
+						target.latched = visibleCount(target)
 					end
 					if latchStatus and target.statusLatched == nil then
 						target.statusLatched = bor(
@@ -209,7 +220,7 @@ function Pit.out8(self: Pit, port: number, value: number)
 			-- Counter latch: freeze the count and keep the channel's mode,
 			-- access and BCD settings (a latched channel 2 keeps toggling 61h).
 			if channel.latched == nil then
-				channel.latched = channel.counter
+				channel.latched = visibleCount(channel)
 			end
 			channel.flipFlop = 0
 			return
@@ -262,7 +273,7 @@ function Pit.in8(self: Pit, port: number): number
 	if channel.latched ~= nil then
 		value = channel.latched :: number
 	else
-		value = channel.counter
+		value = visibleCount(channel)
 	end
 	local result
 	if channel.access == 1 then
