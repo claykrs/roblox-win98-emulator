@@ -864,3 +864,24 @@ branch with natural lowercase messages.
 - **A far CALL or JMP may name a task gate**, not only a TSS. `Cpu.farCall` follows the gate to its TSS and switches; before, it raised #GP.
 - **The checks before the switch are the CPU's:** the DPL of the gate (or of the TSS when it is named directly) against CPL and RPL gives #GP, as do a busy TSS, a selector in the LDT and one that is no TSS; a TSS that is not present gives #NP. The error code names the selector at fault, and the old task is still current, with EIP at the CALL or JMP.
 - **Checked:** `task_gate_far_transfer` and `task_switch_far_faults` in `tests/SystemTests.lua`; `tools/lockstep.lua` identical over 2.5 M steps on four checkpoints.
+
+## Update (2026-12-26, micro-ops)
+- **The common instructions no longer cost a function call.** `core/Fast.lua` ran every decoded instruction as a closure of its own. Measured in Luau's native code, on a synthetic program: 51-62 ns per instruction that way, 36-53 ns with the closures grouped in blocks, 26-35 ns when each returns its successor, and 11 ns when one loop runs packed instructions with the CPU's state in locals. So `encode` now also packs an instruction into 16 bytes, and `run` executes those itself: MOV, MOVZX/MOVSX, LEA, the ALU group, TEST, INC/DEC, shifts by a constant, PUSH, POP, LEAVE, Jcc, and near JMP, CALL and RET.
+- **The closures stay, and define what an instruction does.** The loop checks everything first (data TLB, segment limits, the CS limit, flags it can tell) and leaves an instruction it cannot finish to its closure before anything has changed.
+- **Segment register loads** write the CPU's fields by constant names; a computed name takes a slower path in Luau, six times per load.
+- **Result** (6 M steps, best of 2, old and new interleaved on a busy PC):
+
+| Workload | Before | After | |
+| --- | --- | --- | --- |
+| Internet Explorer starting | 1.12 s | 0.64 s | 1.75x |
+| CAB unpacking (16-bit protected mode) | 1.25 s | 0.78 s | 1.6x |
+| Desktop after a cold boot | 0.89 s | 0.57 s | 1.56x |
+| MS-DOS mode, `exit` to Windows | 0.95 s | 0.66 s | 1.44x |
+| Windows' kernel starting | 1.66 s | 1.18 s | 1.41x |
+| 3D Pipes | 1.68 s | 1.19 s | 1.41x |
+| MS-DOS Prompt | 0.60 s | 0.47 s | 1.28x |
+| Direct3D cube (mostly MMX) | 1.44 s | 1.31 s | 1.1x |
+| Cold boot, 460 M steps (Cirrus disk) | 94.7 s | 64.4 s | 1.47x |
+
+- **Checked:** `tools/lockstep.lua` identical over 2.5 M steps on eleven checkpoints; 12,000 random programs in ring 0, ring 3, 16-bit protected and V86 mode; the cold boot ends at the same instruction with the same log as before.
+- **A trap for benchmarks:** the old checkpoint `pr9` starts with 3.6 billion timer counts the Sound Blaster has yet to process, which take 2.4 s. Run a checkpoint for a few million steps and save it again before timing it.

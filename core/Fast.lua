@@ -17,6 +17,11 @@
 --   * Data accesses go through a 1024-entry read and write TLB per privilege
 --     level whose hits are plain RAM. Everything else (faults, MMIO, page
 --     tables, pages holding decoded code) takes Cpu.read*/write*.
+--   * The common instructions also have a packed form, a micro-op, that `run`
+--     executes in its own loop with the state in locals: no call, a few times as
+--     fast. Whatever a micro-op does not cover (a TLB miss, a segment limit, a
+--     rare flag) goes to the closure before anything has changed, so the
+--     closures alone define what an instruction does.
 --   * A store into a decoded instruction drops it: cached pages never enter the
 --     write TLB, and Cpu and Memory report every other store via mem.codeHook.
 --
@@ -63,6 +68,7 @@ type Page = {
 	map: buffer,
 	ops: { [number]: Op },
 	lengths: { [number]: number }, -- of those that ran near the end of a segment
+	uops: buffer, -- 16 bytes per op, see encode()
 	count: number,
 	base: number,
 }
@@ -132,7 +138,8 @@ function Fast.new(
 	-- ip + delta of their page and at physical address ip + physDelta.
 	local map = buffer.create(8192)
 	local ops: { [number]: Op } = {}
-	local page: Page = { map = map, ops = ops, lengths = {}, count = 0, base = 0 }
+	local page: Page =
+		{ map = map, ops = ops, lengths = {}, uops = buffer.create(16), count = 0, base = 0 }
 	local lo, hi, delta, physDelta = 1, 0, 0, 0
 	local ipMask = 0xFFFF
 	local csLimit = M32
@@ -969,6 +976,7 @@ function Fast.new(
 				map = buffer.create(8192),
 				ops = {},
 				lengths = {},
+				uops = buffer.create(512),
 				count = 0,
 				base = frame * 4096,
 			}
@@ -2316,15 +2324,45 @@ function Fast.new(
 	-- raised a fault that the guest now handles: the instruction is over. The
 	-- caller of an SS load starts the interrupt shadow (see stackLoaded).
 	local function setSeg(at: number, selector: number): boolean
-		const name = SEG_NAMES[at / 24 + 1]
 		const real = band(cpu.cr0, 1) == 0
 		if real or band(cpu.flags, 0x20000) ~= 0 then
-			cpu[name] = selector
-			cpu.segSel[name] = selector
-			cpu.segBase[name] = selector * 16
-			cpu.segLimit[name] = 0xFFFF
-			cpu.segAccess[name] = 0x93
-			cpu.segFlags[name] = 0
+			-- A field with a constant name costs a tenth of one with a computed name.
+			if at == SEG_DS then
+				cpu.ds = selector
+				cpu.segSel.ds = selector
+				cpu.segBase.ds = selector * 16
+				cpu.segLimit.ds = 0xFFFF
+				cpu.segAccess.ds = 0x93
+				cpu.segFlags.ds = 0
+			elseif at == 0 then
+				cpu.es = selector
+				cpu.segSel.es = selector
+				cpu.segBase.es = selector * 16
+				cpu.segLimit.es = 0xFFFF
+				cpu.segAccess.es = 0x93
+				cpu.segFlags.es = 0
+			elseif at == SEG_SS then
+				cpu.ss = selector
+				cpu.segSel.ss = selector
+				cpu.segBase.ss = selector * 16
+				cpu.segLimit.ss = 0xFFFF
+				cpu.segAccess.ss = 0x93
+				cpu.segFlags.ss = 0
+			elseif at == 96 then
+				cpu.fs = selector
+				cpu.segSel.fs = selector
+				cpu.segBase.fs = selector * 16
+				cpu.segLimit.fs = 0xFFFF
+				cpu.segAccess.fs = 0x93
+				cpu.segFlags.fs = 0
+			else
+				cpu.gs = selector
+				cpu.segSel.gs = selector
+				cpu.segBase.gs = selector * 16
+				cpu.segLimit.gs = 0xFFFF
+				cpu.segAccess.gs = 0x93
+				cpu.segFlags.gs = 0
+			end
 			wf64(S, at, selector * 16)
 			wf64(S, at + 8, 0)
 			wf64(S, at + 16, if real then math.huge else 0xFFFF)
@@ -2350,12 +2388,42 @@ function Fast.new(
 		then
 			const phys = r32(rtS, slot + 4) + band(addr, 0xFFF)
 			if r32(MEM, phys) == c.raw0 and r32(MEM, phys + 4) == c.raw4 then
-				cpu[name] = selector
-				cpu.segSel[name] = selector
-				cpu.segBase[name] = c.base
-				cpu.segLimit[name] = c.limit
-				cpu.segAccess[name] = c.access
-				cpu.segFlags[name] = c.flags
+				if at == SEG_DS then
+					cpu.ds = selector
+					cpu.segSel.ds = selector
+					cpu.segBase.ds = c.base
+					cpu.segLimit.ds = c.limit
+					cpu.segAccess.ds = c.access
+					cpu.segFlags.ds = c.flags
+				elseif at == 0 then
+					cpu.es = selector
+					cpu.segSel.es = selector
+					cpu.segBase.es = c.base
+					cpu.segLimit.es = c.limit
+					cpu.segAccess.es = c.access
+					cpu.segFlags.es = c.flags
+				elseif at == SEG_SS then
+					cpu.ss = selector
+					cpu.segSel.ss = selector
+					cpu.segBase.ss = c.base
+					cpu.segLimit.ss = c.limit
+					cpu.segAccess.ss = c.access
+					cpu.segFlags.ss = c.flags
+				elseif at == 96 then
+					cpu.fs = selector
+					cpu.segSel.fs = selector
+					cpu.segBase.fs = c.base
+					cpu.segLimit.fs = c.limit
+					cpu.segAccess.fs = c.access
+					cpu.segFlags.fs = c.flags
+				else
+					cpu.gs = selector
+					cpu.segSel.gs = selector
+					cpu.segBase.gs = c.base
+					cpu.segLimit.gs = c.limit
+					cpu.segAccess.gs = c.access
+					cpu.segFlags.gs = c.flags
+				end
 				cpu.segGen += 1
 				seenSeg = cpu.segGen
 				wf64(S, at, c.base)
@@ -2368,6 +2436,7 @@ function Fast.new(
 			end
 		end
 		settle()
+		const name = SEG_NAMES[at / 24 + 1]
 		if not cpu:loadSeg(name, selector) then
 			refresh()
 			return false
@@ -4772,6 +4841,214 @@ function Fast.new(
 		end
 	end
 
+	-- Pack the instruction decode() has just read into the 16 bytes at `at`, or
+	-- leave them 0 when only its closure can run it. Bytes: kind, length,
+	-- register, operation; base, index, segment (+ 128 with 16-bit addresses),
+	-- scale (+ 16 * operand size); displacement; immediate.
+	--   ALU a, b:  1 reg, reg    2 reg, imm   3 reg, [m]   4 [m], reg   5 [m], imm
+	--              6 and 7 are 4 and 5 without a result (CMP, TEST)
+	--   8 load     9 MOVZX/MOVSX from [m]    10 PUSH [m]  11 store reg  12 store imm
+	--   13 reg, reg   14 reg, imm   15 LEA    16 INC/DEC   17 MOVZX/MOVSX from reg
+	--   18 Jcc     19 JMP       20 PUSH reg   21 PUSH imm  22 POP       23 CALL
+	--   24 RET     25 LEAVE     26 SHL/SHR/SAR reg, imm      27 INC/DEC [m]
+	--   28 CALL    29 JMP, both to a register or [m] (operation 0)
+	local function encode(start: number, u: buffer, at: number)
+		wf64(u, at, 0)
+		const finish = dp
+		if rep ~= 0 or finish - start > 0x1000 - band(start, 0xFFF) then
+			return
+		end
+		dp = start
+		local op = next8()
+		while op == 0x66 or op == 0x67 or op == 0xF0 or SEG_OF_PREFIX[op] do
+			op = next8()
+		end
+		const size = if O32 then 4 else 2
+		local kind: number, reg: number, aux: number, w: number, imm: number = 0, 0, 0, size, 0
+		eB, eX, eS, eD, eSeg, eM = NO_REG, NO_REG, 1, 0, 0, M32
+		if op < 0x40 and band(op, 7) < 6 then
+			aux = rshift(op, 3)
+			const form = band(op, 7)
+			w = if band(form, 1) == 0 then 1 else size
+			if form >= 4 then
+				kind = 2
+				imm = if w == 1 then next8() else nextImm()
+			else
+				modrm()
+				reg = if w == 1 then reg8(mReg) else mReg * 4
+				if mMod == 3 then
+					kind = 1
+					eB = if w == 1 then reg8(mRm) else mRm * 4
+					if form < 2 then
+						reg, eB = eB, reg
+					end
+				elseif form >= 2 then
+					kind = 3
+				else
+					kind = if aux == 7 then 6 else 4
+				end
+			end
+		elseif op >= 0x40 and op < 0x50 then
+			kind, reg, aux = 16, band(op, 7) * 4, 4 + band(rshift(op, 3), 1)
+		elseif op >= 0x50 and op < 0x60 then
+			kind, reg = if op < 0x58 then 20 else 22, band(op, 7) * 4
+		elseif op == 0x68 or op == 0x6A then
+			kind = 21
+			imm = if op == 0x68 then nextImm() else band(nextS8(), if O32 then M32 else 0xFFFF)
+		elseif op >= 0x70 and op < 0x80 then
+			kind, aux = 18, band(op, 15)
+			eD = nextS8()
+		elseif op >= 0x80 and op < 0x84 then
+			modrm()
+			w = if band(op, 1) == 0 then 1 else size
+			aux = mReg
+			if op == 0x81 then
+				imm = nextImm()
+			elseif op == 0x83 then
+				imm = band(nextS8(), if O32 then M32 else 0xFFFF)
+			else
+				imm = next8()
+			end
+			if mMod == 3 then
+				kind, reg = 2, if w == 1 then reg8(mRm) else mRm * 4
+			else
+				kind = if aux == 7 then 7 else 5
+			end
+		elseif op == 0x84 or op == 0x85 then
+			modrm()
+			w = if op == 0x84 then 1 else size
+			aux = 8
+			reg = if w == 1 then reg8(mReg) else mReg * 4
+			if mMod == 3 then
+				kind = 1
+				eB = reg
+				reg = if w == 1 then reg8(mRm) else mRm * 4
+			else
+				kind = 6
+			end
+		elseif op >= 0x88 and op < 0x8C then
+			modrm()
+			w = if band(op, 1) == 0 then 1 else size
+			reg = if w == 1 then reg8(mReg) else mReg * 4
+			if mMod == 3 then
+				kind = 13
+				eB = if w == 1 then reg8(mRm) else mRm * 4
+				if op < 0x8A then
+					reg, eB = eB, reg
+				end
+			else
+				kind = if op < 0x8A then 11 else 8
+			end
+		elseif op == 0x8D then
+			modrm()
+			kind, reg = if mMod == 3 then 0 else 15, mReg * 4
+		elseif op >= 0xA0 and op < 0xA4 then
+			eD = if A32 then next32() else next16()
+			eSeg = if segOverride >= 0 then segOverride else SEG_DS
+			w = if band(op, 1) == 0 then 1 else size
+			kind = if op < 0xA2 then 8 else 11
+		elseif op == 0xA8 or op == 0xA9 then
+			kind, aux, w = 2, 8, if op == 0xA8 then 1 else size
+			imm = if w == 1 then next8() else nextImm()
+		elseif op >= 0xB0 and op < 0xC0 then
+			kind = 14
+			if op < 0xB8 then
+				w = 1
+				reg = reg8(band(op, 7))
+				imm = next8()
+			else
+				reg = band(op, 7) * 4
+				imm = nextImm()
+			end
+		elseif op == 0xC0 or op == 0xC1 or op == 0xD0 or op == 0xD1 then
+			modrm()
+			w = if band(op, 1) == 0 then 1 else size
+			imm = if op < 0xD0 then band(next8(), 31) else 1
+			if mMod == 3 and mReg >= 4 and imm ~= 0 and imm < w * 8 then
+				kind = 26
+				aux = if mReg == 6 then 4 else mReg
+				reg = if w == 1 then reg8(mRm) else mRm * 4
+			end
+		elseif op == 0xC2 or op == 0xC3 then
+			kind = 24
+			imm = if op == 0xC2 then next16() else 0
+		elseif op == 0xC6 or op == 0xC7 then
+			modrm()
+			w = if op == 0xC6 then 1 else size
+			imm = if w == 1 then next8() else nextImm()
+			if mMod == 3 then
+				kind, reg = 14, if w == 1 then reg8(mRm) else mRm * 4
+			else
+				kind = 12
+			end
+		elseif op == 0xC9 then
+			kind = 25
+		elseif op == 0xE8 or op == 0xE9 or op == 0xEB then
+			kind = if op == 0xE8 then 23 else 19
+			eD = if op == 0xEB then nextS8() else nextRel()
+		elseif op == 0xF6 or op == 0xF7 then
+			modrm()
+			if mReg == 0 then
+				w = if op == 0xF6 then 1 else size
+				imm = if w == 1 then next8() else nextImm()
+				aux = 8
+				kind, reg = if mMod == 3 then 2 else 7, if w == 1 then reg8(mRm) else mRm * 4
+			end
+		elseif op == 0xFE or op == 0xFF then
+			modrm()
+			if mMod == 3 then
+				if mReg <= 1 then
+					w = if op == 0xFE then 1 else size
+					kind, aux = 16, 4 + mReg
+					reg = if w == 1 then reg8(mRm) else mRm * 4
+				end
+			elseif mReg <= 1 then
+				w = if op == 0xFE then 1 else size
+				kind, aux = 27, 4 + mReg
+			elseif mReg == 6 and op == 0xFF then
+				kind = 10
+			end
+			if op == 0xFF and (mReg == 2 or mReg == 4) then
+				kind = if mReg == 2 then 28 else 29
+				if mMod == 3 then
+					aux = 1
+					eB, eX, eS, eD, eSeg, eM = NO_REG, NO_REG, 1, 0, 0, M32
+					reg = mRm * 4
+				end
+			end
+		elseif op == 0x0F then
+			op = next8()
+			if op >= 0x80 and op < 0x90 then
+				kind, aux = 18, band(op, 15)
+				eD = nextRel()
+			elseif op == 0xB6 or op == 0xB7 or op == 0xBE or op == 0xBF then
+				modrm()
+				reg = mReg * 4
+				aux = band(op, 1) + (if op >= 0xBE then 2 else 0)
+				kind = 9
+				if mMod == 3 then
+					kind = 17
+					eB = if band(op, 1) == 0 then reg8(mRm) else mRm * 4
+				end
+			end
+		end
+		-- The closure's decoding has to end at the same byte.
+		if kind ~= 0 and dp == finish then
+			w32(u, at, kind + (finish - start) * 256 + reg * 65536 + (aux :: number) * 16777216)
+			w32(
+				u,
+				at + 4,
+				eB
+					+ eX * 256
+					+ (eSeg + (if eM == M32 then 0 else 128)) * 65536
+					+ (eS + w * 16) * 16777216
+			)
+			w32(u, at + 8, band(eD, M32))
+			w32(u, at + 12, imm)
+		end
+		dp = finish
+	end
+
 	-- No decoded instruction at `ip`: move the window, decode, then execute.
 	-- `ip` is above `hi` for the last 15 bytes of a segment that ends in this
 	-- page. An instruction there runs from the cache too if all of it is inside.
@@ -4824,6 +5101,12 @@ function Fast.new(
 		p.count += 1
 		cached += 1
 		p.ops[p.count] = f
+		if p.count * 16 + 16 > buffer.len(p.uops) then
+			const grown = buffer.create(buffer.len(p.uops) * 2)
+			buffer.copy(grown, 0, p.uops)
+			p.uops = grown
+		end
+		encode(ip + physDelta, p.uops, p.count * 16)
 		if ip > hi then
 			p.lengths[p.count] = length
 		end
@@ -4867,19 +5150,638 @@ function Fast.new(
 			execOne()
 			pending()
 		end
-		while n < lim do
-			n += 1
-			if ip >= lo and ip <= hi then
-				const at = r16(map, (ip + delta) * 2)
-				if at ~= 0 then
-					ops[at]()
+		-- The state of the loop, in locals: a call may change all of it.
+		local xIp, xN, xLim = ip, n, lim
+		local xLo, xHi, xDelta = lo, hi, delta
+		local xMap: buffer = map
+		local xOps = ops
+		local U: buffer = page.uops
+		local xRT: buffer = RT
+		local xWT: buffer = WT
+		local k, a, b, raw, m = lk, la, lb, lraw, lm
+		const R: buffer = R
+		const S: buffer = S
+		const MEM: buffer = MEM
+		while xN < xLim do
+			xN += 1
+			local at = 0
+			if xIp >= xLo and xIp <= xHi then
+				at = r16(xMap, (xIp + xDelta) * 2)
+				const u = at * 16
+				const w0 = r32(U, u)
+				const kind = band(w0, 0xFF)
+				if kind == 0 then
+					-- the closure
+				elseif kind <= 7 then
+					-------------------------------------------- ALU
+					const w1 = r32(U, u + 4)
+					const reg = band(rshift(w0, 16), 0xFF)
+					const op = rshift(w0, 24)
+					const w = rshift(w1, 28)
+					local x, y = 0, 0
+					local phys = -1
+					local go = true
+					if kind <= 2 then
+						if w == 4 then
+							x = r32(R, reg)
+							y = if kind == 1 then r32(R, band(w1, 0xFF)) else r32(U, u + 12)
+						elseif w == 1 then
+							x = r8(R, reg)
+							y = if kind == 1 then r8(R, band(w1, 0xFF)) else r32(U, u + 12)
+						else
+							x = r16(R, reg)
+							y = if kind == 1 then r16(R, band(w1, 0xFF)) else r32(U, u + 12)
+						end
+					else
+						const sg = band(rshift(w1, 16), 0x7F)
+						const off = band(
+							r32(R, band(w1, 0xFF))
+								+ r32(R, band(rshift(w1, 8), 0xFF)) * band(rshift(w1, 24), 15)
+								+ r32(U, u + 8),
+							if band(w1, 0x800000) == 0 then M32 else 0xFFFF
+						)
+						const lin = rf64(S, sg) + off
+						const slot = band(rshift(lin, 9), 0x1FF8)
+						const T = if kind == 4 or kind == 5 then xWT else xRT
+						if
+							r32(T, slot) == rshift(lin + w - 1, 12)
+							and off + w - 1 <= rf64(S, sg + 16)
+							and off >= rf64(S, sg + 8)
+						then
+							phys = r32(T, slot + 4) + band(lin, 0xFFF)
+							if w == 4 then
+								x = r32(MEM, phys)
+								y = if kind == 5 or kind == 7 then r32(U, u + 12) else r32(R, reg)
+							elseif w == 1 then
+								x = r8(MEM, phys)
+								y = if kind == 5 or kind == 7 then r32(U, u + 12) else r8(R, reg)
+							else
+								x = r16(MEM, phys)
+								y = if kind == 5 or kind == 7 then r32(U, u + 12) else r16(R, reg)
+							end
+							if kind == 3 then
+								const t = x
+								x = y
+								y = t
+							end
+						else
+							go = false
+						end
+					end
+					if go then
+						if op == 7 or op == 5 then
+							raw = x - y
+							k = 2
+						elseif op == 8 or op == 4 then
+							raw = band(x, y)
+							k = 3
+						elseif op == 0 then
+							raw = x + y
+							k = 1
+						elseif op == 6 then
+							raw = bxor(x, y)
+							k = 3
+						elseif op == 1 then
+							raw = bor(x, y)
+							k = 3
+						else
+							const carry = if k == 1
+								then (if raw > m then 1 else 0)
+								elseif k == 3 then 0
+								elseif k == 2 or k == 6 then (if raw < 0 then 1 else 0)
+								else band(cpu.flags, 1)
+							if op == 2 then
+								raw = x + y + carry
+								k = 1
+							else
+								raw = x - y - carry
+								k = 6
+							end
+						end
+						a = x
+						b = y
+						m = if w == 4 then M32 elseif w == 1 then 0xFF else 0xFFFF
+						if op < 7 then
+							if kind <= 3 then
+								if w == 4 then
+									w32(R, reg, band(raw, M32))
+								elseif w == 1 then
+									w8(R, reg, band(raw, 0xFF))
+								else
+									w16(R, reg, band(raw, 0xFFFF))
+								end
+							elseif w == 4 then
+								w32(MEM, phys, band(raw, M32))
+							elseif w == 1 then
+								w8(MEM, phys, band(raw, 0xFF))
+							else
+								w16(MEM, phys, band(raw, 0xFFFF))
+							end
+						end
+						xIp += band(rshift(w0, 8), 0xFF)
+						continue
+					end
+				elseif kind <= 12 then
+					-------------------------------------------- moves with memory
+					const w1 = r32(U, u + 4)
+					const reg = band(rshift(w0, 16), 0xFF)
+					const w = rshift(w1, 28)
+					const sg = band(rshift(w1, 16), 0x7F)
+					const off = band(
+						r32(R, band(w1, 0xFF))
+							+ r32(R, band(rshift(w1, 8), 0xFF)) * band(rshift(w1, 24), 15)
+							+ r32(U, u + 8),
+						if band(w1, 0x800000) == 0 then M32 else 0xFFFF
+					)
+					const lin = rf64(S, sg) + off
+					const slot = band(rshift(lin, 9), 0x1FF8)
+					if off >= rf64(S, sg + 8) then
+						if kind >= 11 then
+							if
+								r32(xWT, slot) == rshift(lin + w - 1, 12)
+								and off + w - 1 <= rf64(S, sg + 16)
+							then
+								const phys = r32(xWT, slot + 4) + band(lin, 0xFFF)
+								if w == 4 then
+									w32(
+										MEM,
+										phys,
+										if kind == 11 then r32(R, reg) else r32(U, u + 12)
+									)
+								elseif w == 1 then
+									w8(MEM, phys, if kind == 11 then r8(R, reg) else r32(U, u + 12))
+								else
+									w16(
+										MEM,
+										phys,
+										if kind == 11 then r16(R, reg) else r32(U, u + 12)
+									)
+								end
+								xIp += band(rshift(w0, 8), 0xFF)
+								continue
+							end
+						elseif kind == 8 then
+							if
+								r32(xRT, slot) == rshift(lin + w - 1, 12)
+								and off + w - 1 <= rf64(S, sg + 16)
+							then
+								const phys = r32(xRT, slot + 4) + band(lin, 0xFFF)
+								if w == 4 then
+									w32(R, reg, r32(MEM, phys))
+								elseif w == 1 then
+									w8(R, reg, r8(MEM, phys))
+								else
+									w16(R, reg, r16(MEM, phys))
+								end
+								xIp += band(rshift(w0, 8), 0xFF)
+								continue
+							end
+						elseif kind == 9 then
+							const form = rshift(w0, 24)
+							const last = band(form, 1)
+							if
+								r32(xRT, slot) == rshift(lin + last, 12)
+								and off + last <= rf64(S, sg + 16)
+							then
+								const phys = r32(xRT, slot + 4) + band(lin, 0xFFF)
+								local v = if last == 0 then r8(MEM, phys) else r16(MEM, phys)
+								if form == 2 then
+									if v >= 0x80 then
+										v += 0xFFFFFF00
+									end
+								elseif form == 3 and v >= 0x8000 then
+									v += 0xFFFF0000
+								end
+								if w == 4 then
+									w32(R, reg, v)
+								else
+									w16(R, reg, band(v, 0xFFFF))
+								end
+								xIp += band(rshift(w0, 8), 0xFF)
+								continue
+							end
+						elseif
+							sp32
+							and r32(xRT, slot) == rshift(lin + w - 1, 12)
+							and off + w - 1 <= rf64(S, sg + 16)
+						then
+							const phys = r32(xRT, slot + 4) + band(lin, 0xFFF)
+							const sp = band(r32(R, SP_OFF) - w, M32)
+							const to = rf64(S, SEG_SS) + sp
+							const line = band(rshift(to, 9), 0x1FF8)
+							if
+								r32(xWT, line) == rshift(to + w - 1, 12)
+								and sp + w - 1 <= rf64(S, SEG_SS + 16)
+								and sp >= rf64(S, SEG_SS + 8)
+							then
+								const dest = r32(xWT, line + 4) + band(to, 0xFFF)
+								if w == 4 then
+									w32(MEM, dest, r32(MEM, phys))
+								else
+									w16(MEM, dest, r16(MEM, phys))
+								end
+								w32(R, SP_OFF, sp)
+								xIp += band(rshift(w0, 8), 0xFF)
+								continue
+							end
+						end
+					end
+				elseif kind == 18 then
+					-------------------------------------------- Jcc
+					const cc = rshift(w0, 24)
+					const base = rshift(cc, 1)
+					local v = false
+					local go = true
+					if base == 2 then
+						v = if k ~= 0 then band(raw, m) == 0 else band(cpu.flags, 64) ~= 0
+					elseif base == 1 or base == 3 then
+						v = if k == 2 or k == 6
+							then raw < 0
+							elseif k == 1 then raw > m
+							elseif k == 3 then false
+							else band(cpu.flags, 1) ~= 0
+						if base == 3 and not v then
+							v = if k ~= 0 then band(raw, m) == 0 else band(cpu.flags, 64) ~= 0
+						end
+					elseif k == 2 and base >= 6 then
+						const sign = rshift(m, 1) + 1
+						const p, q = bxor(a, sign), bxor(b, sign)
+						v = if base == 6 then p < q else p <= q
+					elseif k == 3 and base >= 6 then
+						const res = band(raw, m) -- OF is clear
+						v = res > rshift(m, 1) or (base == 7 and res == 0)
+					elseif k ~= 0 and base == 4 then
+						v = band(raw, m) > rshift(m, 1)
+					elseif k == 0 then
+						const f = cpu.flags
+						if base == 0 then
+							v = band(f, 0x800) ~= 0
+						elseif base == 4 then
+							v = band(f, 0x80) ~= 0
+						elseif base == 5 then
+							v = band(f, 4) ~= 0
+						else
+							v = (band(f, 0x80) ~= 0) ~= (band(f, 0x800) ~= 0)
+								or (base == 7 and band(f, 64) ~= 0)
+						end
+					else
+						go = false
+					end
+					if go then
+						xIp += band(rshift(w0, 8), 0xFF)
+						if v == (band(cc, 1) == 0) then
+							xIp = band(xIp + r32(U, u + 8), ipMask)
+						end
+						continue
+					end
+				elseif kind <= 17 then
+					-------------------------------------------- registers only
+					const w1 = r32(U, u + 4)
+					const reg = band(rshift(w0, 16), 0xFF)
+					const w = rshift(w1, 28)
+					if kind == 13 then
+						if w == 4 then
+							w32(R, reg, r32(R, band(w1, 0xFF)))
+						elseif w == 1 then
+							w8(R, reg, r8(R, band(w1, 0xFF)))
+						else
+							w16(R, reg, r16(R, band(w1, 0xFF)))
+						end
+					elseif kind == 14 then
+						if w == 4 then
+							w32(R, reg, r32(U, u + 12))
+						elseif w == 1 then
+							w8(R, reg, r32(U, u + 12))
+						else
+							w16(R, reg, r32(U, u + 12))
+						end
+					elseif kind == 15 then
+						const off = r32(R, band(w1, 0xFF))
+							+ r32(R, band(rshift(w1, 8), 0xFF)) * band(rshift(w1, 24), 15)
+							+ r32(U, u + 8)
+						if w == 4 then
+							w32(R, reg, band(off, if band(w1, 0x800000) == 0 then M32 else 0xFFFF))
+						else
+							w16(R, reg, band(off, 0xFFFF))
+						end
+					elseif kind == 16 then
+						-- INC and DEC keep CF, which has to be in cpu.flags for that.
+						if k == 1 or k == 2 or k == 3 or k == 6 then
+							const carry = if k == 1
+								then raw > m
+								elseif k == 3 then false
+								else raw < 0
+							cpu.flags = band(cpu.flags, 0xFFFFFFFE) + (if carry then 1 else 0)
+						end
+						k = rshift(w0, 24)
+						b = 1
+						if w == 4 then
+							a = r32(R, reg)
+							raw = if k == 4 then a + 1 else a - 1
+							m = M32
+							w32(R, reg, band(raw, M32))
+						elseif w == 1 then
+							a = r8(R, reg)
+							raw = if k == 4 then a + 1 else a - 1
+							m = 0xFF
+							w8(R, reg, band(raw, 0xFF))
+						else
+							a = r16(R, reg)
+							raw = if k == 4 then a + 1 else a - 1
+							m = 0xFFFF
+							w16(R, reg, band(raw, 0xFFFF))
+						end
+					else
+						const form = rshift(w0, 24)
+						local v = if band(form, 1) == 0
+							then r8(R, band(w1, 0xFF))
+							else r16(R, band(w1, 0xFF))
+						if form == 2 then
+							if v >= 0x80 then
+								v += 0xFFFFFF00
+							end
+						elseif form == 3 and v >= 0x8000 then
+							v += 0xFFFF0000
+						end
+						if w == 4 then
+							w32(R, reg, v)
+						else
+							w16(R, reg, band(v, 0xFFFF))
+						end
+					end
+					xIp += band(rshift(w0, 8), 0xFF)
+					continue
+				elseif kind == 19 then
+					-------------------------------------------- JMP
+					const target = band(xIp + band(rshift(w0, 8), 0xFF) + r32(U, u + 8), ipMask)
+					if target <= csLimit then
+						xIp = target
+						continue
+					end
+				elseif kind == 26 then
+					-------------------------------------------- shifts
+					const op = rshift(w0, 24)
+					const reg = band(rshift(w0, 16), 0xFF)
+					const w = rshift(r32(U, u + 4), 28)
+					const cnt = r32(U, u + 12)
+					const mask = if w == 4 then M32 elseif w == 1 then 0xFF else 0xFFFF
+					const x = if w == 4
+						then r32(R, reg)
+						elseif w == 1 then r8(R, reg)
+						else r16(R, reg)
+					-- AF stays what the last operation made it.
+					local f = band(cpu.flags, bnot(STATUS_FLAGS))
+						+ (
+							if k == 0
+								then band(cpu.flags, 16)
+								else band(bxor(a, b, band(raw, m)), 16)
+						)
+					local res
+					if op == 4 then
+						res = band(lshift(x, cnt), mask)
+						f += band(rshift(x, w * 8 - cnt), 1)
+						if cnt == 1 and band(bxor(x, res), rshift(mask, 1) + 1) ~= 0 then
+							f += 0x800
+						end
+					else
+						f += band(rshift(x, cnt - 1), 1)
+						if op == 5 then
+							res = rshift(x, cnt)
+							if cnt == 1 and x > rshift(mask, 1) then
+								f += 0x800
+							end
+						else
+							res = band(
+								bit32.arshift(
+									if x > rshift(mask, 1) then bor(x, bnot(mask)) else x,
+									cnt
+								),
+								mask
+							)
+						end
+					end
+					if res == 0 then
+						f += 64
+					elseif res > rshift(mask, 1) then
+						f += 128
+					end
+					cpu.flags = f + parity[band(res, 0xFF)]
+					k = 0
+					if w == 4 then
+						w32(R, reg, res)
+					elseif w == 1 then
+						w8(R, reg, res)
+					else
+						w16(R, reg, res)
+					end
+					xIp += band(rshift(w0, 8), 0xFF)
+					continue
+				elseif kind >= 27 then
+					-------------------------------------------- INC/DEC [m], CALL/JMP to a pointer
+					const w1 = r32(U, u + 4)
+					const w = rshift(w1, 28)
+					const op = rshift(w0, 24)
+					local phys = -1
+					if op ~= 1 then
+						const sg = band(rshift(w1, 16), 0x7F)
+						const off = band(
+							r32(R, band(w1, 0xFF))
+								+ r32(R, band(rshift(w1, 8), 0xFF)) * band(rshift(w1, 24), 15)
+								+ r32(U, u + 8),
+							if band(w1, 0x800000) == 0 then M32 else 0xFFFF
+						)
+						const lin = rf64(S, sg) + off
+						const slot = band(rshift(lin, 9), 0x1FF8)
+						const T = if kind == 27 then xWT else xRT
+						if
+							r32(T, slot) == rshift(lin + w - 1, 12)
+							and off + w - 1 <= rf64(S, sg + 16)
+							and off >= rf64(S, sg + 8)
+						then
+							phys = r32(T, slot + 4) + band(lin, 0xFFF)
+						end
+					end
+					if kind == 27 then
+						if phys >= 0 then
+							const x = if w == 4
+								then r32(MEM, phys)
+								elseif w == 1 then r8(MEM, phys)
+								else r16(MEM, phys)
+							if k == 1 or k == 2 or k == 3 or k == 6 then
+								const carry = if k == 1
+									then raw > m
+									elseif k == 3 then false
+									else raw < 0
+								cpu.flags = band(cpu.flags, 0xFFFFFFFE) + (if carry then 1 else 0)
+							end
+							k = op
+							a = x
+							b = 1
+							raw = if op == 4 then x + 1 else x - 1
+							if w == 4 then
+								m = M32
+								w32(MEM, phys, band(raw, M32))
+							elseif w == 1 then
+								m = 0xFF
+								w8(MEM, phys, band(raw, 0xFF))
+							else
+								m = 0xFFFF
+								w16(MEM, phys, band(raw, 0xFFFF))
+							end
+							xIp += band(rshift(w0, 8), 0xFF)
+							continue
+						end
+					elseif phys >= 0 or op == 1 then
+						const reg = band(rshift(w0, 16), 0xFF)
+						const target = if op == 1
+							then (if w == 4 then r32(R, reg) else r16(R, reg))
+							elseif w == 4 then r32(MEM, phys)
+							else r16(MEM, phys)
+						if target <= csLimit then
+							if kind == 29 then
+								xIp = target
+								continue
+							end
+							const sp = if sp32
+								then band(r32(R, SP_OFF) - w, M32)
+								else band(r16(R, SP_OFF) - w, 0xFFFF)
+							const lin = rf64(S, SEG_SS) + sp
+							const slot = band(rshift(lin, 9), 0x1FF8)
+							if
+								r32(xWT, slot) == rshift(lin + w - 1, 12)
+								and sp + w - 1 <= rf64(S, SEG_SS + 16)
+								and sp >= rf64(S, SEG_SS + 8)
+							then
+								const back = xIp + band(rshift(w0, 8), 0xFF)
+								const to = r32(xWT, slot + 4) + band(lin, 0xFFF)
+								if w == 4 then
+									w32(MEM, to, back)
+								else
+									w16(MEM, to, band(back, 0xFFFF))
+								end
+								if sp32 then
+									w32(R, SP_OFF, sp)
+								else
+									w16(R, SP_OFF, sp)
+								end
+								xIp = target
+								continue
+							end
+						end
+					end
 				else
-					miss()
+					-------------------------------------------- stack
+					const w = rshift(r32(U, u + 4), 28)
+					const wide = sp32
+					const reg = band(rshift(w0, 16), 0xFF)
+					const nextIp = xIp + band(rshift(w0, 8), 0xFF)
+					if kind == 22 or kind >= 24 then
+						const from = if kind == 25 then 20 else SP_OFF
+						const sp = if wide then r32(R, from) else r16(R, from)
+						const lin = rf64(S, SEG_SS) + sp
+						const slot = band(rshift(lin, 9), 0x1FF8)
+						if
+							r32(xRT, slot) == rshift(lin + w - 1, 12)
+							and sp + w - 1 <= rf64(S, SEG_SS + 16)
+							and sp >= rf64(S, SEG_SS + 8)
+						then
+							const phys = r32(xRT, slot + 4) + band(lin, 0xFFF)
+							const v = if w == 4 then r32(MEM, phys) else r16(MEM, phys)
+							const up = sp + w + (if kind == 24 then r32(U, u + 12) else 0)
+							if kind ~= 24 or v <= csLimit then
+								if wide then
+									w32(R, SP_OFF, band(up, M32))
+								else
+									w16(R, SP_OFF, band(up, 0xFFFF))
+								end
+								if kind == 24 then
+									xIp = v
+									continue
+								end
+								const to = if kind == 25 then 20 else reg
+								if w == 4 then
+									w32(R, to, v)
+								else
+									w16(R, to, v)
+								end
+								xIp = nextIp
+								continue
+							end
+						end
+					else
+						const sp = if wide
+							then band(r32(R, SP_OFF) - w, M32)
+							else band(r16(R, SP_OFF) - w, 0xFFFF)
+						const target = if kind == 23
+							then band(nextIp + r32(U, u + 8), ipMask)
+							else nextIp
+						const lin = rf64(S, SEG_SS) + sp
+						const slot = band(rshift(lin, 9), 0x1FF8)
+						if
+							r32(xWT, slot) == rshift(lin + w - 1, 12)
+							and sp + w - 1 <= rf64(S, SEG_SS + 16)
+							and sp >= rf64(S, SEG_SS + 8)
+							and (kind ~= 23 or target <= csLimit)
+						then
+							const phys = r32(xWT, slot + 4) + band(lin, 0xFFF)
+							const v = if kind == 20
+								then r32(R, reg)
+								elseif kind == 21 then r32(U, u + 12)
+								else nextIp
+							if w == 4 then
+								w32(MEM, phys, v)
+							else
+								w16(MEM, phys, band(v, 0xFFFF))
+							end
+							if wide then
+								w32(R, SP_OFF, sp)
+							else
+								w16(R, SP_OFF, sp)
+							end
+							xIp = target
+							continue
+						end
+					end
 				end
+			end
+
+			-- Everything else runs outside the loop, on the shared state.
+			ip = xIp
+			n = xN
+			lk = k
+			la = a
+			lb = b
+			lraw = raw
+			lm = m
+			if at ~= 0 then
+				xOps[at]()
 			else
 				miss()
 			end
+			xIp = ip
+			xN = n
+			xLim = lim
+			xLo = lo
+			xHi = hi
+			xDelta = delta
+			xMap = map
+			xOps = ops
+			U = page.uops
+			xRT = RT
+			xWT = WT
+			k = lk
+			a = la
+			b = lb
+			raw = lraw
+			m = lm
 		end
+		ip = xIp
+		n = xN
+		lk = k
+		la = a
+		lb = b
+		lraw = raw
+		lm = m
 		if lk ~= 0 then
 			syncFlags()
 		end
