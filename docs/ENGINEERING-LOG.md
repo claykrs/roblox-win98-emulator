@@ -859,3 +859,8 @@ branch with natural lowercase messages.
 - **Cirrus disk:** the desktop is up 110 s after Play (0.25G steps), and the Start key opens the menu.
 - **Bochs disk, guest time measured for the first time:** 75-112% of real time in the first 35 seconds, then 100% on average up to the desktop; of 66 samples, one every 5 s, two were outside 90-110% (82% and 114%). The desktop with the Welcome window is there after 6 minutes (0.99G steps), including the time the two clock dialogs waited for Enter.
 - **A black screen with a cursor after about a quarter of an hour is not a hang.** Windows turns the monitor off when it is left alone, and that shows as an empty text screen. The same happens headless (`--timer-div 1`, about 14 minutes of guest time), and a key brings the desktop back. The address in the status line, `00E8:6A2A`, is the BIOS's "CPU idle" call, where an idle Windows halts.
+
+## Update (2026-12-26, task gates)
+- **A far CALL or JMP may name a task gate**, not only a TSS. `Cpu.farCall` follows the gate to its TSS and switches; before, it raised #GP.
+- **The checks before the switch are the CPU's:** the DPL of the gate (or of the TSS when it is named directly) against CPL and RPL gives #GP, as do a busy TSS, a selector in the LDT and one that is no TSS; a TSS that is not present gives #NP. The error code names the selector at fault, and the old task is still current, with EIP at the CALL or JMP.
+- **Checked:** `task_gate_far_transfer` and `task_switch_far_faults` in `tests/SystemTests.lua`; `tools/lockstep.lua` identical over 2.5 M steps on four checkpoints.

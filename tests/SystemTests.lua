@@ -742,6 +742,61 @@ T("task_switch_to_v86", function(expect)
 	expect(m.mem:read8(0x9010) == 0x5A, "DS is a paragraph")
 end)
 
+-- A far CALL or JMP may name a task gate instead of the TSS itself. The gate's
+-- DPL decides who may use it, not the TSS's.
+T("task_gate_far_transfer", function(expect)
+	for _, op in { 0x9A, 0xEA } do
+		const m = freshMachine()
+		const cpu = taskSwitchSetup(m)
+		writeDescriptor(m, 0x3030, 0, 0, 0x85, 0)
+		m.mem:write16(0x3032, 0x20)
+		putCode(m, 0x1005, { op, 0, 0, 0, 0, 0x30, 0, 0xB9, 0x33, 0x33, 0, 0, 0xF4 })
+		if op == 0x9A then
+			putCode(m, 0x2000, { 0xCF }) -- IRET
+		end
+		m:run(40)
+		if op == 0x9A then
+			expect(cpu:rr32(1) == 0x3333, string.format("back after CALL, ECX=%X", cpu:rr32(1)))
+			expect(m.mem:read16(0x5000) == 0x28, "CALL writes the back-link")
+			expect(m.mem:read8(0x3025) == 0x89, "B is free again")
+		else
+			expect(cpu:rr32(3) == 0x2222, string.format("JMP, EBX=%X", cpu:rr32(3)))
+			expect(cpu.tr == 0x20, string.format("TR=%X", cpu.tr))
+			expect(band(cpu.flags, NT_FLAG) == 0, "no NT after JMP")
+			expect(m.mem:read8(0x302D) == 0x89, "A is free after JMP")
+		end
+	end
+end)
+
+T("task_switch_far_faults", function(expect)
+	-- { vector, error code, selector, TSS access, gate access, the gate's TSS }
+	for index, case in
+		{
+			{ 13, 0x20, 0x20, 0x8B, 0x85, 0x20 }, -- a busy TSS
+			{ 13, 0x20, 0x30, 0x8B, 0x85, 0x20 }, -- the same through a gate
+			{ 13, 0x10, 0x30, 0x89, 0x85, 0x10 }, -- the gate names a data segment
+			{ 13, 0x24, 0x30, 0x89, 0x85, 0x24 }, -- a TSS is never in the LDT
+			{ 11, 0x20, 0x30, 0x09, 0x85, 0x20 }, -- the TSS is not present
+			{ 11, 0x30, 0x30, 0x89, 0x05, 0x20 }, -- the gate is not present
+			{ 13, 0x30, 0x33, 0x89, 0x85, 0x20 }, -- RPL 3 on a gate for ring 0
+			{ 13, 0x20, 0x23, 0x89, 0x85, 0x20 }, -- and on the TSS
+		}
+	do
+		const m = freshMachine()
+		const cpu = taskSwitchSetup(m)
+		m.mem:write8(0x3025, case[4])
+		writeDescriptor(m, 0x3030, 0, 0, case[5], 0)
+		m.mem:write16(0x3032, case[6])
+		writeDescriptor(m, 0x6000 + case[1] * 8, 8, 0x1800, 0x8E, 0)
+		putCode(m, 0x1800, { 0x59, 0x5A, 0xF4 }) -- POP ECX; POP EDX; HLT
+		putCode(m, 0x1005, { 0xEA, 0, 0, 0, 0, case[3], 0, 0xF4 })
+		m:run(40)
+		expect(cpu:rr32(1) == case[2], string.format("case %d: code %X", index, cpu:rr32(1)))
+		expect(cpu:rr32(2) == 0x1005, string.format("case %d: EIP %X", index, cpu:rr32(2)))
+		expect(cpu.tr == 0x28, string.format("case %d: TR %X", index, cpu.tr))
+	end
+end)
+
 T("task_gate_exception", function(expect)
 	const m = freshMachine()
 	const cpu = taskSwitchSetup(m)

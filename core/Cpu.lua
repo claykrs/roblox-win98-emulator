@@ -1447,10 +1447,31 @@ function Cpu.farCall(self: Cpu, selector: number, offset: number, isCall: boolea
 		return
 	end
 	const gateType = band(desc.access, 0x1F)
-	if gateType == 0x01 or gateType == 0x03 or gateType == 0x09 or gateType == 0x0B then
-		-- Far CALL/JMP to a TSS: hardware task switch. CALL nests (back-link
-		-- + NT), JMP replaces the task outright.
-		self:taskSwitch(selector, if isCall then "call" else "jmp")
+	if
+		gateType == 0x05
+		or gateType == 0x01
+		or gateType == 0x03
+		or gateType == 0x09
+		or gateType == 0x0B
+	then
+		-- Far CALL/JMP to a TSS or through a task gate that names one: hardware
+		-- task switch. CALL nests (back-link + NT), JMP replaces the task outright.
+		-- Only the first descriptor's DPL counts; a gate may lead to an inner TSS.
+		const code = band(selector, 0xFFFC)
+		if band(rshift(desc.access, 5), 3) < math.max(C_cpl(self), band(selector, 3)) then
+			guestFault(self, 13, code, ("#GP: task %04X is privileged"):format(selector))
+		end
+		const tss = if gateType == 0x05 then band(desc.raw2, 0xFFFF) else selector
+		const tssDesc = if band(tss, 0xFFFC) ~= 0 and band(tss, 4) == 0
+			then readDescriptor(self, tss)
+			else nil
+		const tssType = if tssDesc then band(tssDesc.access, 0x1F) else 0
+		if not tssDesc or (tssType ~= 0x01 and tssType ~= 0x09) then
+			guestFault(self, 13, band(tss, 0xFFFC), ("#GP: %04X is not a free TSS"):format(tss))
+		elseif band(tssDesc.access, 0x80) == 0 then
+			guestFault(self, 11, band(tss, 0xFFFC), ("#NP: TSS %04X"):format(tss))
+		end
+		self:taskSwitch(tss, if isCall then "call" else "jmp")
 		return
 	end
 	if gateType ~= 0x04 and gateType ~= 0x0C then
